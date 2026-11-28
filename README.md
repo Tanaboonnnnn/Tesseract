@@ -44,7 +44,7 @@ A useful course should teach from the lesson itself: explain the concept, work t
 
 ### Ask an AI to prepare a course
 
-1. **`classroom_format`** reads the current authoring rules and examples.
+1. **`classroom_format`** reads the current authoring rules and examples. New or revised MCP drafts require animated 3D illustrations in Learn and any illustrated Lab steps. Labeled charts and plots stay flat for data or functions. Existing courses remain readable.
 2. **`submit_course_draft`** validates and stages a v2 draft. Each lesson needs an objective, a prediction and recap, explanatory text first, at least one typed Learn visual, and at least one Check question.
 3. **`get_draft_status`** checks the receipt using the same request ID. **Staged** means ready for review, not published.
 

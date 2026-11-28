@@ -57,7 +57,7 @@
 .classroom-reading__article .prose-note :is(h1,h2,h3,h4) {color:var(--class-ink);font-weight:700;line-height:1.37; margin:.35rem 0 .63rem;}
 .classroom-reading__article .prose-note :is(h1,h2,h3) {font-size:clamp(1.23rem,2.15vw,1.75rem);}
 .classroom-reading__article .prose-note strong {color:var(--class-brand);}
-.classroom-reading__article .prose-note :is(a,code) {color:var(--class-brand);}
+.classroom-reading__article .prose-note a {color:var(--class-brand);}
 .classroom-reading__article :is(pre,blockquote) {max-width:100%;overflow-x:auto;}
 .classroom-reading__article .prose-note table {display:block;max-width:100%;overflow-x:auto;}
 .classroom-reading__visual > h3 {font-size:1.02rem;font-weight:700; margin:.2rem 0 .6rem;}

@@ -524,7 +524,9 @@ it("advertises and validates cross-subject scenes without creating a draft", asy
     expect(await call("validate_course_visual",{scene:{...scene,tracks:[{...scene.tracks[0],entity:"missing"}]}}))
       .toMatchObject({ok:false,issues:[{path:"tracks.0.entity"}]});
     expect(new ClassroomStore(store.dataDir).listDrafts()).toEqual([]);
-    format.example.lessons[0].blocks.push({type:"visual",visual:format.scene_example,fallback:"A point moves from left to right."});
+    expect(await call("validate_course_visual",{scene:{...scene,tracks:[]}}))
+      .toMatchObject({ok:false,issues:[{rule:"classroom-visual-motion",fix:expect.any(String)}]});
+    expect(format.example.lessons[0].blocks[1].visual).toEqual(format.scene_example);
     expect(await call("submit_course_draft",{request_id:"motion-fixture",bundle:format.example})).toMatchObject({ok:true,status:"staged"});
     expect(new ClassroomStore(store.dataDir).listPublished()).toEqual([]);
   }
@@ -597,7 +599,7 @@ it("authors ISO through only format output and stores a safe undoable visual",as
   expect(store.getVisual(course.id,"test-iso-network").type).toBe("iso");
 });
 
-it("stages validated Classroom ISO only in explicit v2 and never publishes from MCP",async()=>{
+it("validates legacy ISO, preserves v2 imports, and rejects it for new MCP authoring",async()=>{
   const {client,call,store}=await connect("remote-iso-course",{profile:"remote"});
   const authoring=await call("classroom_format",{iso_pack:"physics"});
   expect(authoring.supported_versions).toEqual([1,2]);
@@ -608,12 +610,15 @@ it("stages validated Classroom ISO only in explicit v2 and never publishes from 
   expect(await call("submit_course_draft",{request_id:"bad-iso-v2",bundle:malformed})).toMatchObject({ok:false,issues:expect.arrayContaining([expect.objectContaining({rule:"grid-aligned",fix:expect.any(String)})])});
   const v1={...bundle,schema_version:1};
   expect(await call("submit_course_draft",{request_id:"iso-not-v1",bundle:v1})).toMatchObject({ok:false});
-  const ok=await call("submit_course_draft",{request_id:"valid-iso-v2",bundle});
-  expect(ok).toMatchObject({ok:true,status:"staged"});
+  expect(await call("submit_course_draft",{request_id:"valid-iso-v2",bundle}))
+    .toMatchObject({ok:false,issues:[{rule:"classroom-visual-3d"}]});
   expect(await call("list_published_courses")).toEqual([]);
   expect((await client.listTools()).tools.map(t=>t.name)).not.toContain("publish_course");
   const db=new ClassroomStore(store.dataDir);
-  expect(db.getRevision(ok.revision_id)?.bundle).toMatchObject({schema_version:2});
+  expect(db.listDrafts()).toHaveLength(0);
+  const restored=db.submit({request_id:"historic-iso-import",bundle});
+  if(!restored.ok) throw Error(JSON.stringify(restored));
+  expect(db.getRevision(restored.revision_id)?.bundle).toMatchObject({schema_version:2});
 });
 
 it("teaches fresh MCP clients the enforced draft contract and returns actionable repairs", async () => {
@@ -669,9 +674,9 @@ it.each(["local", "remote", "classroom"] as const)(
       visual:{type:"lesson",id:"prose-wrapper",title:"Read the text",data:{blocks:[{kind:"text",md:"Count each interval."},
         {kind:"check",q:"Result?",a:"50 mL"}]}}};
     const weak={...structuredClone(complete),id:"second-lesson",title:"Read the lower mark",
-      blocks:[complete.blocks[0],prose],questions:[],
+      blocks:[complete.blocks[0]],questions:[],
       labs:[{...format.lab_authoring.example, visuals:[{...format.lab_authoring.step_visual_example}]}]};
-    const course={...format.example,lessons:[{...complete,blocks:[complete.blocks[0],tickTree]},weak]};
+    const course={...format.example,lessons:[complete,weak]};
     const request_id="missing-learn-check-01";
     expect(await call("submit_course_draft",{request_id,bundle:course})).toMatchObject({ok:false,issues:[
       {path:"bundle.lessons.1.blocks",rule:"lesson-learn-visual-required",fix:expect.any(String)},
@@ -684,7 +689,13 @@ it.each(["local", "remote", "classroom"] as const)(
     expect(await call("submit_course_draft",{request_id,bundle:course})).toMatchObject({ok:false,issues:[
       {path:"bundle.lessons.1.blocks",rule:"lesson-learn-visual-required"},
     ]});
-    weak.blocks.push({...tickTree,visual:{...tickTree.visual,id:"second-tick-tree"}});
+    for (const invalid of [tickTree,prose]) {
+      weak.blocks[1]=invalid;
+      expect(await call("submit_course_draft", {request_id, bundle:course})).toMatchObject({ok:false,issues:[
+        {path:"bundle.lessons.1.blocks.1.visual",rule:"classroom-visual-3d",fix:expect.stringContaining("include_scene_schema")},
+      ]});
+    }
+    weak.blocks[1] = complete.blocks[1];
     const good=await call("submit_course_draft",{request_id,bundle:course});
     expect(good).toMatchObject({ok:true,status:"staged"});
     expect(db.listDrafts()).toHaveLength(1);
@@ -786,6 +797,10 @@ it("validates optional typed Lab visuals against numbered steps without acceptin
   lab.visuals[0].visual={type:"html",id:"raw",title:"Raw HTML",data:{html:"<p>raw</p>"}};
   expect(await call("submit_course_draft",{request_id,bundle:example})).toMatchObject({ok:false});
   lab.visuals[0].visual=image;
+  expect(await call("submit_course_draft",{request_id,bundle:example})).toMatchObject({ok:false,issues:[
+    {path:"bundle.lessons.0.labs.0.visuals.0.visual",rule:"classroom-visual-3d"},
+  ]});
+  lab.visuals[0].visual={...documented.visual,id:image.id};
   const documentedCourse=structuredClone(example);
   documentedCourse.course_id="documented-lab-visual";
   documentedCourse.lessons[0].labs[0].visuals=[{...documented,visual:{...documented.visual,data:{}}}];

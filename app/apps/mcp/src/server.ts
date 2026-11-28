@@ -1,4 +1,4 @@
-import { SceneSchema, VISUAL_EXAMPLES as SCENE_EXAMPLES } from "@tesseract/core";
+import { SceneSchema } from "@tesseract/core";
 /**
  * MCP server: exposes the Store to AI clients (SPEC §5).
  * Every write goes through Store, so it is validated and logged with the agent name.
@@ -12,6 +12,8 @@ import {
   ClassroomSubmitSchema,
   ClassroomBundleSchema,
   CLASSROOM_MAX_REQUEST_BYTES,
+  CLASSROOM_VISUAL_AUTHORING,
+  checkClassroomAuthoringVisual,
   classroomLesson,
   classroomOutline,
   classroomSummary,
@@ -190,27 +192,42 @@ const COURSE_AUTHORING = [
   { tool: "submit_course_draft", purpose: "Stage a draft for owner review; this never publishes." },
   { tool: "get_draft_status", purpose: "Verify a receipt or recover after uncertainty using the original request ID." },
 ] as const;
-const COURSE_AUTHORING_NOTE = `Course authoring: ${COURSE_AUTHORING.map(step => step.tool).join(" → ")}. Read the rules, submit once with a stable request ID, then check that same ID when you need to verify the receipt or the outcome is uncertain. A staged draft is not published. If rejected, apply the supplied fixes. Unknown status is not proof of no execution; never automatically replay a write.
+const COURSE_AUTHORING_NOTE = `Visuals: timed 3D explainers; flat chart/plot only for actual data or a mathematical function. Course authoring: ${COURSE_AUTHORING.map(step => step.tool).join(" → ")}. Read the rules, submit once with a stable request ID, then check that same ID when you need to verify the receipt or the outcome is uncertain. A staged draft is not published. If rejected, apply the supplied fixes. Unknown status is not proof of no execution; never automatically replay a write.
 `;
 const CLASSROOM_FIRST_NOTE = `
 - Do not substitute a Learning Map, add_topic, or save_visual for a Classroom draft. Those only maintain existing Learning content; new Learning Maps are not created through this connection. The owner can still use the app to create or edit a separate Learning Map.`;
 const LEARNING_MAP_CREATORS = new Set(["create_course", "create_roadmap"]);
 
-const CLASSROOM_EXAMPLE = {
-  schema_version: 2, course_id: "liter-water-example", title: "Reading a measuring jug", language: "en",
-  sources: [{ id: "ref", title: "Illustrative only", url: "https://example.com/reference", accessed_on: "2026-01-01", rights: "reference-only", summary: "Placeholder citation: replace with a source you checked when authoring a real course." }],
-  lessons: [{ id: "intro", title: "Read the scale", objective: "Use tick marks to determine a volume in milliliters.", source_ids: ["ref"],
-    blocks: [
-      { type: "text", markdown: "## Find the interval\nIf four equal intervals separate 100 mL from 300 mL, each interval represents 50 mL. Count intervals, not marks." },
-      { type: "visual", fallback: "The reading starts at 100 mL and rises by 50 mL at each of four intervals, ending at 300 mL.",
-        visual: {id:"scale-intervals", title:"Volume by interval", type:"chart", data:{
-          kind:"line", x:{label:"Intervals above start"}, y:{label:"mL"},
-          series:[{id:"volume",label:"Volume",points:[[0,100],[1,150],[2,200],[3,250],[4,300]]}],
-        }},
-      },
+const CLASSROOM_SCENE_EXAMPLE = {
+  id:"package-route", title:"How a package moves between stations", type:"scene",
+  data:{
+    schema_version:1, style:"minimal-technical", duration_ms:4600,
+    panels:[{id:"route",kind:"mesh",stage:"explainer",label:"Trace the transfer"}],
+    entities:[
+      {id:"intake",panel:"route",kind:"box",label:"Intake",x:2,y:3,z:0,width:2,depth:2,height:.55,appearance:"slab",label_offset:[-40,-28]},
+      {id:"dispatch",panel:"route",kind:"box",label:"Dispatch",x:9,y:3,z:0,width:2,depth:2,height:.55,appearance:"slab",label_offset:[44,-28]},
+      {id:"belt",panel:"route",kind:"path",label:"Transfer rail",x:0,y:0,z:.55,points:[[3,4,0],[10,4,0]]},
+      {id:"parcel",panel:"route",kind:"point",label:"Parcel",x:3,y:4,z:.55,tone:"primary"},
     ],
-    guidance: {question:"What reading would you get two intervals above 100 mL?",takeaways:["Find the value per interval before reading the scale."]},
-    questions: [{ id: "reason", type: "explain", prompt: "Why divide the difference by the number of intervals?", rubric: ["Connect equal intervals to equal portions of the total difference."], model_answer: "The intervals partition the total difference into equal portions." }] }],
+    beats:[
+      {id:"start",at_ms:0,label:"Queue",text:"The parcel waits at Intake.",focus:["intake"]},
+      {id:"transfer",at_ms:850,label:"Transfer",text:"The parcel follows the rail. It has not arrived yet.",focus:["belt"]},
+      {id:"arrived",at_ms:3500,label:"Arrive",text:"Dispatch receives the parcel after transfer.",focus:["dispatch"]},
+    ],
+    tracks:[{entity:"parcel",property:"x",easing:"ease-in-out",frames:[{at_ms:0,value:3},{at_ms:850,value:3},{at_ms:3500,value:10}]}],
+  },
+} as const;
+
+const CLASSROOM_EXAMPLE = {
+  schema_version: 2, course_id: "transfer-example", title: "Follow a package transfer", language: "en",
+  sources: [{ id: "ref", title: "Illustrative only", url: "https://example.com/reference", accessed_on: "2026-01-01", rights: "reference-only", summary: "Placeholder citation: replace with a source you checked when authoring a real course." }],
+  lessons: [{ id: "intro", title: "Transfer is not arrival", objective: "Distinguish a package in transit from one received at its destination.", source_ids: ["ref"],
+    blocks: [
+      { type: "text", markdown: "## Track the handoff\nIntake can release a package before Dispatch has received it. Between those events the package is in transit." },
+      { type: "visual", fallback: "The parcel leaves Intake, travels along the rail, and reaches Dispatch.", visual:CLASSROOM_SCENE_EXAMPLE },
+    ],
+    guidance: {question:"If Intake is empty, has Dispatch necessarily received the package?",takeaways:["Release and receipt are distinct events."]},
+    questions: [{ id: "reason", type: "explain", prompt: "How can Intake be empty while Dispatch has not received the package?", rubric: ["Identify the parcel in transit between the stations."], model_answer: "The package has left Intake and is still on the rail." }] }],
 } as const;
 
 function classroomServer(store: Store): McpServer {
@@ -223,7 +240,7 @@ function classroomServer(store: Store): McpServer {
 
 function classIsoFormat(pack:string) {
   const {examples:_examples,...format}=isoFormat(pack);
-  return {...format,requires_schema_version:2};
+  return {...format,requires_schema_version:2,scope:"Reference for existing ISO visuals and local imports only; new MCP drafts use the 3D scene policy."};
 }
 // Bound the temporary wire representation before parsing. The normalized input
 // still goes through the original 256 KiB request, authoring, and revision gates.
@@ -238,24 +255,24 @@ function registerDraftTools(server: McpServer, store: Store) {
   server.registerTool("classroom_format", { description: "Course authoring 1/3: read draft rules and a valid example before writing. Detailed schemas on request.", inputSchema: { include_schema: z.boolean().optional(), include_scene_schema: z.boolean().optional(), iso_pack:z.string().max(64).optional() }, annotations: READ }, ({ include_schema, include_scene_schema, iso_pack }) => ok({
     authoring_workflow: COURSE_AUTHORING,
     supported_versions:[1,2], authoring_version:2,
-    authoring_rules:{schema_version:2, required_lesson_fields:["objective","guidance.question","guidance.takeaways"], first_block:"text", min_learn_visuals:1, min_check_questions:1, publish:"owner only", repairs:"A rejected draft is not stored. Apply issues[].fix at issues[].path before resubmitting."},
+    authoring_rules:{schema_version:2, required_lesson_fields:["objective","guidance.question","guidance.takeaways"], first_block:"text", min_learn_visuals:1, min_check_questions:1, visual_policy:CLASSROOM_VISUAL_AUTHORING, publish:"owner only", repairs:"A rejected draft is not stored. Apply issues[].fix at issues[].path before resubmitting."},
     ...(iso_pack!==undefined?{iso: classIsoFormat(iso_pack)}:{}),
     ...(include_schema ? { schema: z.toJSONSchema(ClassroomBundleSchema, { io: "input", unrepresentable: "any" }), schema_scope: "Bundle shape including historical revisions; authoring_rules also apply to new MCP submissions." } : {}),
-    ...(include_scene_schema ? {scene_schema: z.toJSONSchema(SceneSchema, { io:"input" }), scene_example: SCENE_EXAMPLES.scene.example} : {}),
-    scene: "Optional scene visual, v1. Use one focus per beat and a text fallback. Combine diagram, plot, inspect and optional mesh panels without subject-specific templates. Use a single mesh panel with stage=explainer for orthographic SVG; supply world X/Y/Z, positive solid dimensions, optional label offsets, and separate a fault beat from its reaction. Request include_scene_schema for the full contract; validate_course_visual checks only scene data, without storing it.",
+    ...(include_scene_schema ? {scene_schema: z.toJSONSchema(SceneSchema, { io:"input" }), scene_example: CLASSROOM_SCENE_EXAMPLE} : {}),
+    scene: "Default: one mesh panel with stage=explainer. Use world X/Y/Z and positive solid dimensions. Keep one focus per beat, a fixed viewpoint, no overlaid labels, and a text fallback. Show the actual process with continuous spatial keyframes (not fades or step-only highlights). Keep enough time to see a cause and its result. Request include_scene_schema for the full contract and validate_course_visual for preflight.",
     lesson_layout: "The reader controls navigation, tabs and placement. Learn renders blocks in their authored order, with visuals inline after the explanation they support. Do not design page chrome or introduce layout markup.",
-    lesson_structure: "For new lessons author schema_version 2 and guidance: {question: a prediction, takeaways: [1–4 short statements]}. Start blocks with an explanation and give major text blocks Markdown headings. Then include at least one typed Learn visual that explains that concept, with an accessible fallback; a static diagram is fine when motion adds nothing. Lab visuals and text-only or self-check-only lesson wrappers do not count. Add at least one Check item in questions; the opening prediction is separate. The reader places objective, outline, ordered blocks, prediction, recap and Lab / Check actions in that order. Old bundles without guidance stay readable.",
+    lesson_structure: "For new lessons author schema_version 2 and guidance: {question: a prediction, takeaways: [1–4 short statements]}. Start blocks with an explanation and give major text blocks Markdown headings. Then include at least one Learn visual that explains the concept with an accessible fallback. Follow visual_policy for every illustration. Lab visuals do not count toward the Learn minimum. Add at least one Check item in questions; the opening prediction is separate. The reader places objective, outline, ordered blocks, prediction, recap and Lab / Check actions in that order. Old bundles without guidance stay readable.",
     lesson_guidance_example: CLASSROOM_EXAMPLE.lessons[0].guidance,
     example: CLASSROOM_EXAMPLE, limits: { max_bytes: CLASSROOM_MAX_REQUEST_BYTES, max_bundle_text_bytes: MAX_BUNDLE_TEXT_BYTES, max_lessons: 24 },
     submission: "Pass bundle as an object, or JSON text encoded once. For a new course omit base_revision. Use get_course_revision_anchor for published courses; preserve a pending draft unless asked to revise it. For an unpublished draft you were asked to revise, use its latest known receipt revision_id as base_revision. Recover a receipt with get_draft_status and the original request_id. Use a new request_id for changed content. On STALE_REVISION verify the latest revision; do not create a duplicate course. No file:// source URLs.",
     blocks: { text: "{type, markdown}", visual: "{type, visual: typed Panya/Tesseract renderer data, fallback}" },
     questions: { single: "{id,type,prompt,choices,correct:[one zero-based index],explanation}", explain: "{id,type,prompt,rubric,model_answer}", multi: "{id,type,prompt,choices,correct,explanation}" },
     labs: "{title,platform,environment,prerequisites,steps,expected,cleanup?,visuals?}",
-    lab_authoring:{step_visual_example:{after_step:1,visual:{id:"scale-bars",title:"Compare two scale readings",type:"chart",data:{kind:"bar",x:{label:"Reading"},y:{label:"mL"},series:[{id:"volume",label:"Volume",points:[[1,100],[2,200]]}]}},fallback:"Reading 1 is 100 mL and reading 2 is 200 mL."},step_visuals:"Optional visuals: [{after_step: existing 1-based step, visual: typed visual data, fallback: accessible text}]. At most one per step and eight per lab; visual IDs are unique across the lesson. Explain the action first, then add a visual only if it helps. No raw HTML or remote image URLs.",required:["title","platform","environment","prerequisites","steps","expected"],
+    lab_authoring:{step_visual_example:{after_step:1,visual:{id:"scale-bars",title:"Compare two scale readings",type:"chart",data:{kind:"bar",x:{label:"Reading"},y:{label:"mL"},series:[{id:"volume",label:"Volume",points:[[1,100],[2,200]]}]}},fallback:"Reading 1 is 100 mL and reading 2 is 200 mL."},step_visuals:"Optional visuals: [{after_step: existing 1-based step, visual: typed visual data, fallback: accessible text}]. At most one per step and eight per lab; visual IDs are unique across the lesson. Explain the action first. Visuals are optional in Lab but must follow the same 3D or chart/plot policy. No raw HTML or remote image URLs.",required:["title","platform","environment","prerequisites","steps","expected"],
       guidance:"Labs are optional. Use one concise action title, list only real setup requirements, give one executable learning action per numbered step, and describe an observable result. Put cleanup in its own field. Use an empty prerequisites list when nothing is needed. Keep steps plain text; the app presents the layout.",
       example:{title:"Read a measuring scale",platform:"both",environment:"offline",prerequisites:["A measuring jug"],steps:["Read the numbered marks and count the intervals between them."],expected:"You can explain the value of one interval."}},
   }));
-  server.registerTool("submit_course_draft", { description: "Course authoring 2/3: stage, never publish. Read classroom_format first. Stages v2 only: each lesson needs an objective, text first, prediction, recap, and a Learn visual and Check question. Labs need separate titles. Same ID and payload return the same receipt. Never publishes. Pass bundle as an object, or once-encoded JSON object text if required by the client.", inputSchema: {
+  server.registerTool("submit_course_draft", { description: "Course authoring 2/3: stage, never publish. Read classroom_format first. Stages v2 only: each lesson needs an objective, text first, prediction, recap, and a Learn visual and Check question. All illustrations: animated 3D except chart/plot for data or functions. Labs need separate titles. Same ID and payload return the same receipt. Never publishes. Pass bundle as an object, or once-encoded JSON object text if required by the client.", inputSchema: {
     ...ClassroomSubmitSchema.shape,
     bundle: z.union([z.looseObject({}), z.string()]).describe("Course bundle object (preferred), or JSON text encoding that object exactly once."),
   }, annotations: WRITE },
@@ -283,9 +300,11 @@ function registerDraftTools(server: McpServer, store: Store) {
       const receipt = c.getReceipt(request_id);
       return receipt ? { request_id, status: "staged", receipt } : { request_id, status: "unknown" };
     }));
-  server.registerTool("validate_course_visual", {description:"Optional authoring helper: validate scene data without staging a draft. Not required for other visual types.",inputSchema:{scene:z.unknown()},annotations:READ}, ({scene}) => {
+  server.registerTool("validate_course_visual", {description:"Optional preflight: validate 3D Classroom scene data and motion without staging a draft. Not required for chart or plot.",inputSchema:{scene:z.unknown()},annotations:READ}, ({scene}) => {
     const result=SceneSchema.safeParse(scene);
-    return ok(result.success ? {ok:true,scene_version:result.data.schema_version} : {ok:false,issues:result.error.issues.slice(0,30).map(x=>({path:x.path.join("."),message:x.message}))});
+    if (!result.success) return ok({ok:false,issues:result.error.issues.slice(0,30).map(x=>({path:x.path.join("."),message:x.message}))});
+    const issues = checkClassroomAuthoringVisual({type:"scene",data:result.data}, "scene");
+    return ok(issues.length ? {ok:false,issues} : {ok:true,scene_version:result.data.schema_version});
   });
   server.registerTool("get_draft_receipt", { description: "Compatibility helper for receipt lookup. Prefer get_draft_status in new workflows.", inputSchema: { request_id: ClassroomSubmitSchema.shape.request_id }, annotations: READ },
     ({ request_id }) => run(() => c.getReceipt(request_id) ?? { ok: false, status: "not_found" }));

@@ -1,13 +1,16 @@
 import { useMemo } from "react";
 import type { Scene } from "@tesseract/core";
-import { sampleScene } from "@tesseract/core/pure";
+import { projectExplainer, sampleScene } from "@tesseract/core/pure";
 import "./explainer-stage.css";
 
 type Vec = readonly [number, number, number];
 type Entity = ReturnType<typeof sampleScene>["entities"][number];
 type Beat = Scene["beats"][number];
 const UNIT = 40;
-const iso = ([x,y,z]:Vec) => [(x-y)*UNIT*Math.sqrt(3)/2,(x+y)*UNIT/2-z*UNIT] as const;
+const iso = (at:Vec) => {
+  const [x,y] = projectExplainer(at);
+  return [x*UNIT,y*UNIT] as const;
+};
 const points = (p:readonly Vec[]) => p.map(v=>iso(v).join(",")).join(" ");
 const fill = (token:string) => `var(--iso-${token})`;
 

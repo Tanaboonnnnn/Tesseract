@@ -7,6 +7,7 @@ import { z } from "zod";
 import { BrainError } from "./errors.ts";
 import { VisualSchema } from "./visuals.ts";
 import { validateIso } from "./iso.ts";
+import { hasExplainerMotion } from "./scene-model.ts";
 
 const id = z.string().max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
 const text = (max = 500) => z.string().trim().min(1).max(max);
@@ -138,6 +139,41 @@ function storedBundle(body:string):ClassroomBundle{
   return result.data;
 }
 type Receipt = { ok: true; status: "staged"; course_id: string; revision_id: string } | { ok: false; issues: ClassroomIssue[] };
+export const CLASSROOM_VISUAL_AUTHORING = {
+  default_type: "scene",
+  panel: { kind: "mesh", stage: "explainer" },
+  spatial_properties: ["x","y","z"],
+  minimum_motion_ms: 300,
+  chart_exceptions: ["chart","plot"] as const,
+  applies_to: ["Learn","Lab"],
+  guide: "Use a timed 3D explainer for every illustration in a new or revised MCP draft. Flat chart or plot is allowed only when the idea is quantitative data or a mathematical function. Use labeled axes and real values or a clearly identified worked example, not a flowchart disguised as data.",
+} as const;
+export const CLASSROOM_VISUAL_REPAIR = "Use classroom_format(include_scene_schema: true). Add a scene visual with one mesh panel (stage: explainer), positive solid dimensions, and a visible solid moving in x, y or z over at least 300 ms with linear or ease-in-out keyframes. Use chart or plot only for quantitative data or a mathematical function.";
+type AuthoringVisual = Exclude<z.output<typeof VisualSchema>, { type: "scene" }> | { type: "scene"; data: import("./scene.ts").Scene };
+export function checkClassroomAuthoringVisual(visual: AuthoringVisual, path:string): ClassroomIssue[] {
+  if (visual.type === "chart" || visual.type === "plot") {
+    const labeled = visual.data.x.label.trim() && visual.data.y.label.trim();
+    const hasData = visual.type === "chart" || visual.data.traces.some(trace =>
+      !["arrow","text","region","hline","vline"].includes(trace.kind) &&
+      (trace.kind !== "heatmap" || !!(trace.expr || trace.z?.some(row => row.length))));
+    return labeled && hasData ? [] : [{
+      code:"VALIDATION",path:path+".data",rule:"classroom-chart-data",
+      message:"A flat Classroom chart needs two labeled axes and a quantitative series or function, not annotations alone.",
+      fix:"Name both axes (include units when applicable) and plot data or a function. For a process illustration, use a timed 3D scene instead.",
+    }];
+  }
+  if (visual.type !== "scene" || visual.data.panels.length !== 1 ||
+      visual.data.panels[0]?.kind !== "mesh" || visual.data.panels[0].stage !== "explainer") return [{
+    code:"VALIDATION",path,rule:"classroom-visual-3d",
+    message:"This illustration must use a 3D explainer stage. Flat visuals are limited to chart and plot.",
+    fix:CLASSROOM_VISUAL_REPAIR,
+  }];
+  return hasExplainerMotion(visual.data, CLASSROOM_VISUAL_AUTHORING.minimum_motion_ms) ? [] : [{
+    code:"VALIDATION",path,rule:"classroom-visual-motion",
+    message:"This 3D stage has no sustained, visible change in an object's position. Highlights, fades and discrete jumps do not count.",
+    fix:CLASSROOM_VISUAL_REPAIR,
+  }];
+}
 function authoringIssues(bundle: ClassroomBundle): ClassroomIssue[] {
   if (bundle.schema_version !== 2) return [{
     code:"VALIDATION", path:"bundle.schema_version", rule:"authoring-version",
@@ -150,19 +186,20 @@ function authoringIssues(bundle: ClassroomBundle): ClassroomIssue[] {
     message:"Lesson "+lesson.id+" is missing a prediction and recap.",
     fix:"Add guidance: {question: a short prediction prompt, takeaways: an array of 1-4 short recap points}. See classroom_format for an example.",
     }]),
-    ...(lesson.blocks.some((block) => block.type === "visual" && (
-      block.visual.type !== "lesson" || block.visual.data.blocks.some((part) =>
-        part.kind === "formula" || part.kind === "trace" || part.kind === "motion" || part.kind === "plot" || part.kind === "sim")
-    )) ? [] : [{
+    ...(lesson.blocks.some(block => block.type === "visual") ? [] : [{
       code:"VALIDATION", path:"bundle.lessons."+index+".blocks", rule:"lesson-learn-visual-required",
       message:"Lesson "+lesson.id+" needs an instructional visual in Learn.",
-      fix:"After the opening explanation, add a typed visual block with accessible fallback text (see classroom_format.example). Lab visuals and lesson wrappers with only text or self-checks do not count.",
+      fix:"After the opening explanation, add a typed visual block with accessible fallback text. Lab visuals do not count. "+CLASSROOM_VISUAL_REPAIR,
     }]),
+    ...lesson.blocks.flatMap((block,j) => block.type === "visual"
+      ? checkClassroomAuthoringVisual(block.visual, "bundle.lessons."+index+".blocks."+j+".visual") : []),
     ...(lesson.questions.length ? [] : [{
       code:"VALIDATION", path:"bundle.lessons."+index+".questions", rule:"lesson-check-question-required",
       message:"Lesson "+lesson.id+" needs at least one question in Check.",
       fix:"Add a single, multi, or explain entry to this lesson's questions array. The opening prediction and inline self-checks do not count. See classroom_format.questions.",
     }]),
+    ...lesson.labs.flatMap((lab,number) => (lab.visuals ?? []).flatMap(({visual},j) =>
+      checkClassroomAuthoringVisual(visual, "bundle.lessons."+index+".labs."+number+".visuals."+j+".visual"))),
     ...lesson.labs.flatMap((lab,number)=>lab.title?[]:[{
       code:"VALIDATION",path:"bundle.lessons."+index+".labs."+number+".title",rule:"lab-title-required",
       message:"Lab "+(number+1)+" in lesson "+lesson.id+" needs its own title.",

@@ -248,14 +248,18 @@
 .prose-note .wikilink-missing {
   @apply rounded border border-dashed border-slate-300 px-1 text-slate-400 dark:border-white/20;
 }
+/* Keep the ink paired with its own surface, independent of layout and palette. */
 .prose-note code {
-  @apply rounded bg-slate-100 px-1 py-0.5 font-mono text-[13px] dark:bg-white/10;
+  @apply rounded bg-slate-100 px-1 py-0.5 font-mono text-[13px] text-slate-900 dark:bg-slate-800 dark:text-slate-100;
 }
 .prose-note pre {
-  @apply overflow-x-auto rounded-lg bg-slate-950 p-4 text-[13px] text-slate-100;
+  @apply max-w-full overflow-x-auto rounded-lg border border-slate-300 bg-slate-50 p-4 text-[13px] text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100;
+  overflow-wrap: normal;
+  tab-size: 4;
 }
-.prose-note pre code {
-  @apply bg-transparent p-0;
+.prose-note pre code,
+.dark .prose-note pre code {
+  @apply bg-transparent p-0 text-inherit;
 }
 .prose-note blockquote {
   @apply border-l-2 border-accent-200 pl-4 text-slate-500 dark:border-sky-400/40;
