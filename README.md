@@ -4,7 +4,7 @@
 
 Tesseract is a **local-first workspace for learning and project work**. Keep courses, practice, projects, notes, and your schedule together on your computer. AI clients can help prepare materials through MCP; you review course drafts in the app and decide what goes into your Learning library.
 
-This guide covers [v0.6.6](https://github.com/Tanaboonnnnn/Tesseract/releases/tag/v0.6.6). [Installation](#install-and-update) · [Classroom](#classroom-learn--lab--check) · [MCP and phone access](#connect-ai-clients-and-phones) · [Backups](#workspace-data-and-backups)
+This guide covers [v0.6.7](https://github.com/Tanaboonnnnn/Tesseract/releases/tag/v0.6.7). [Installation](#install-and-update) · [Classroom](#classroom-learn--lab--check) · [MCP and phone access](#connect-ai-clients-and-phones) · [Backups](#workspace-data-and-backups)
 
 ## What you can do
 
@@ -54,7 +54,7 @@ Use the existing course ID and the correct base revision when updating. Use a ne
 
 ### Windows desktop
 
-Use **Node.js 24**. Download and extract the source archive from the [v0.6.6 release](https://github.com/Tanaboonnnnn/Tesseract/releases/tag/v0.6.6), or clone the repository. The Windows desktop experience uses Edge app mode and a local server, not a standalone installer.
+Use **Node.js 24**. Download and extract the source archive from the [v0.6.7 release](https://github.com/Tanaboonnnnn/Tesseract/releases/tag/v0.6.7), or clone the repository. The Windows desktop experience uses Edge app mode and a local server, not a standalone installer.
 
 For a **fresh workspace**, open PowerShell in the directory containing `app`:
 
