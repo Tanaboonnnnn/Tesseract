@@ -18,9 +18,17 @@ This guide covers [v0.6.6](https://github.com/Tanaboonnnnn/Tesseract/releases/ta
 | **Activity and Guide** | Inspect recent workspace changes, undo supported actions, and see how MCP tools interact with workspace data. |
 | **Appearance** | Choose Study Instrument, Fieldbook, or another [workspace layout](docs/DESIGN_LAYOUTS.md). Study Instrument groups navigation into Desk, Study, and System. Layout, colour, and Light/Dark/System settings are separate controls. |
 
-![Tesseract workspace layout and palette examples](docs/assets/screenshots/themes.png)
+## Tesseract in use
 
-The screenshot shows earlier layout examples using sample data. A new workspace starts empty; personal courses and files do not ship with the repo.
+**Study Instrument · Learning library (light)**
+
+![Tesseract v0.6.6 Learning library with Desk, Study, and System navigation](docs/assets/screenshots/tesseract-v066-instrument.webp)
+
+**Classroom · Learn tab with an inline TCP scene (dark)**
+
+![Tesseract v0.6.6 Classroom showing Learn, Lab, and Check tabs and an inline isometric TCP handshake](docs/assets/screenshots/tesseract-v066-classroom.webp)
+
+These screenshots were captured from the v0.6.6 application using a demonstration course. A new workspace starts empty; personal courses and files do not ship with the repo.
 
 ## Classroom: Learn / Lab / Check
 
