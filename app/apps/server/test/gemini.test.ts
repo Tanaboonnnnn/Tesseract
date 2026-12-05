@@ -2,10 +2,14 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { createServer as createMcp } from "@tesseract/mcp";
 import { Store } from "@tesseract/core";
 import { expect, it } from "vitest";
 import { createApp } from "../src/app.ts";
 import { geminiControl } from "../src/gemini/control.ts";
+import { inspectFunnel } from "../src/gemini/funnel.ts";
 import { geminiOrigin, startGeminiGateway } from "../src/gemini/gateway.ts";
 import { localMcpControl } from "../src/local-mcp.ts";
 
@@ -73,6 +77,15 @@ it("pairs with Google's redirect shape, restricts remote MCP, refreshes after re
     const list = await auth("/mcp",rpc("tools/list",tokens.access_token));
     const tools = (await list.json()).result.tools.map((x:{name:string})=>x.name);
     expect(tools).toEqual(expect.arrayContaining(["get_overview","classroom_format","submit_course_draft","get_draft_status"]));
+    const reference = createMcp(store,{profile:"remote"});
+    const client = new Client({name:"OpenAI profile comparison",version:"1"});
+    const [clientLink,serverLink] = InMemoryTransport.createLinkedPair();
+    try {
+      await reference.connect(serverLink);
+      await client.connect(clientLink);
+      const expected = (await client.listTools()).tools.map(tool=>tool.name).sort();
+      expect([...tools].sort()).toEqual(expected);
+    } finally { await client.close(); await reference.close(); }
     for(const blocked of ["create_course","publish_course","sync_calendar","delete_task","exec_command"]) expect(tools).not.toContain(blocked);
     expect((await auth("/mcp",rpc("tools/call",tokens.access_token,{name:"get_overview",arguments:{}}))).status).toBe(200);
     const call = async (name:string, args:unknown) => {
@@ -132,4 +145,18 @@ it("keeps host-only settings separate from Local MCP and a workspace copy",async
     expect(await gemini.state()).toMatchObject({on:false,authorized:false});
     expect(localMcp.state().on).toBe(true);
   } finally { await gemini.disconnect(); await localMcp.close(); rmSync(home,{recursive:true,force:true}); }
+});
+
+it("detects an exact Tesseract Funnel separately from an occupied or private port",()=>{
+  const status={BackendState:"Running",Self:{DNSName:"desk.example-tail.ts.net."}};
+  expect(inspectFunnel({BackendState:"NeedsLogin"},{})).toEqual({state:"not-connected"});
+  expect(inspectFunnel(status,null)).toEqual({state:"free",url:issuer+"/mcp"});
+  const host="desk.example-tail.ts.net:8443";
+  const route={TCP:{"8443":{HTTPS:true}},Web:{[host]:{Handlers:{"/":{Proxy:"http://127.0.0.1:43821"}}}}};
+  expect(inspectFunnel(status,route).state).toBe("conflict");
+  const exact={...route,AllowFunnel:{[host]:true}};
+  expect(inspectFunnel(status,exact).state).toBe("configured");
+  expect(inspectFunnel(status,{...exact,Web:{[host]:{Handlers:{"/":{Proxy:"http://127.0.0.1:4320"}}}}}).state).toBe("conflict");
+  expect(inspectFunnel(status,{Foreground:{id:route}}).state).toBe("conflict");
+  expect(inspectFunnel(status,{TCP:{"443":{HTTPS:true}}}).state).toBe("free");
 });

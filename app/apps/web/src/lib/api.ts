@@ -162,6 +162,7 @@ export const api = {
   deleteEntity: (kind: "projects" | "learning", id: string) => request<DeleteImpact>("DELETE", `/${kind}/${id}`),
   phone: () => request<PhoneInfo>("GET", "/phone"),
   setPhone: (on: boolean) => request<PhoneInfo & { switching?: boolean }>("POST", "/phone", { on }),
+  geminiFunnel: () => request<{state:"not-installed"|"not-connected"|"unavailable"|"configured"|"free"|"conflict";url?:string}>("GET","/gemini/funnel"),
   gemini: () => request<GeminiInfo>("GET", "/gemini"),
   geminiSwitch: (action:"pair"|"disconnect"|"retry",url?:string) => request<GeminiInfo>("POST","/gemini/"+action,{url}),
   localMcp: () => request<LocalMcpInfo>("GET", "/local-mcp"),

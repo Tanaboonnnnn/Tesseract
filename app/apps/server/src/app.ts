@@ -51,6 +51,7 @@ import type { GoogleService } from "@tesseract/gcal";
 import { MIN_WINDOW_OPACITY, type WindowControl } from "./window.ts";
 import type { RemoteControl } from "./remote.ts";
 import type { GeminiControl } from "./gemini/control.ts";
+import { detectFunnel } from "./gemini/funnel.ts";
 import { geminiOrigin } from "./gemini/gateway.ts";
 import type { LocalMcpControl } from "./local-mcp.ts";
 import type { PhoneControl } from "./phone.ts";
@@ -515,6 +516,12 @@ export function createApp(store: Store, options: AppOptions): Hono {
     if (denied) return denied;
     c.header("Cache-Control","no-store");
     return c.json(options.gemini ? {available:true,...await options.gemini.state()} : {available:false});
+  });
+  api.get("/gemini/funnel", async (c) => {
+    const denied = localOnly(c);
+    if (denied) return denied;
+    if (!options.gemini) return c.json({available:false},404);
+    return c.json(await detectFunnel());
   });
   api.post("/gemini/:action", bodyLimit({maxSize:2048}), async (c) => {
     const denied = localOnly(c);

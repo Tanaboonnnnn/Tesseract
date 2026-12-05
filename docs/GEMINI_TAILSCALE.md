@@ -5,7 +5,7 @@ Tesseract provides a separate, opt-in Gemini MCP gateway on the host computer. I
 ## Connect once
 
 1. Start Tesseract on the computer where its workspace lives. Sign in to Tailscale there, and make sure your tailnet permits HTTPS and Funnel.
-2. Run `tailscale funnel status`. Reserve **public port 8443** for Tesseract only; if another Funnel already uses it, do not replace it. Port 443 and other routes are not needed or modified.
+2. Select **Check Tailscale on this PC** in the Gemini card (or run `tailscale funnel status`). Reserve **public port 8443** for Tesseract only; if another Funnel already uses it, do not replace it. Port 443 and other routes are not needed or modified.
 3. Run the command shown in Tesseract **Settings → Gemini · Tailscale** on the same computer, using the Tailscale CLI:
 
    ```powershell

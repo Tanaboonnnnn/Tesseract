@@ -18,6 +18,7 @@ export function GeminiAccess() {
     setCredentials(credential);
     return safe;
   },onSuccess:(value)=>qc.setQueryData(["gemini"],value)});
+  const detect = useMutation({mutationFn:api.geminiFunnel,onSuccess:(found)=>{if(found.url&&found.state!=="conflict")setUrl(found.url);}});
   async function copy(value: string,label: string) {
     try { await navigator.clipboard.writeText(value);setCopied(label+" copied."); }
     catch { setCopied("Could not copy. Select and copy the field directly."); }
@@ -31,10 +32,21 @@ export function GeminiAccess() {
   return <div className="space-y-3 text-sm">
     <p className="muted">Gemini uses a separate, OAuth-protected HTTPS gateway. Local MCP and OpenAI Tunnel are unchanged. Gemini can use remote reads, limited edits and Classroom drafts, but cannot publish.</p>
     <p role="status" className="font-medium">{data.authorized?"Authorized":data.on?"Gateway running · awaiting Gemini authorization":"Gateway off"}</p>
-    <p className="text-xs muted">On this computer, check <code>tailscale funnel status</code>. Use this command only when port 8443 is free; never point Funnel at Local MCP or the web UI.</p>
+    <div className="flex flex-wrap items-center gap-2">
+      <Button onClick={()=>detect.mutate()} disabled={detect.isPending}>Check Tailscale on this PC</Button>
+      {detect.data&&<span role="status">{{
+        "not-installed":"Tailscale was not found.",
+        "not-connected":"Tailscale is not connected.",
+        unavailable:"Could not check automatically. Use tailscale funnel status.",
+        configured:"Dedicated Funnel route found. This does not verify public reachability.",
+        free:"Port 8443 is free. Run the Funnel command once.",
+        conflict:"Port 8443 is already in use. Do not replace the existing route.",
+      }[detect.data.state]}</span>}
+    </div>
+    <p className="text-xs muted">Use this command only when port 8443 is free. Never point Funnel at Local MCP or the web UI.</p>
     <div className="flex flex-wrap items-center gap-2">
       <code className="select-all break-all">{command}</code>
-      <Button onClick={()=>void copy(command,"Funnel command")}>Copy command</Button>
+      <Button disabled={detect.data?.state==="conflict"} onClick={()=>void copy(command,"Funnel command")}>Copy command</Button>
     </div>
     <label className="block">Funnel URL on port 8443
       <input className={fieldClass} placeholder="https://device.tailnet.ts.net:8443" value={data.url??url} readOnly={!!data.url} onChange={e=>setUrl(e.target.value)} onFocus={e=>e.target.select()}/>
