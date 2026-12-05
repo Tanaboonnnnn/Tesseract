@@ -19,6 +19,7 @@ import { googleService } from "@tesseract/gcal";
 import { createApp } from "./app.ts";
 import { windowControl } from "./window.ts";
 import { remoteControl } from "./remote.ts";
+import { geminiControl } from "./gemini/control.ts";
 import { localMcpControl, windowsLocalMcpPersistence } from "./local-mcp.ts";
 import { phoneAddresses, phoneControl } from "./phone.ts";
 
@@ -70,6 +71,7 @@ const extraHosts = (arg("--allow-host") ?? "").split(",").map((h) => h.trim()).f
 // Remote access (off by default): tunnel-client child process, stopped with the server.
 const remote = preview ? undefined : remoteControl({ dataDir: store.dataDir });
 const localMcp = preview ? undefined : localMcpControl(new Store({dataDir:store.dataDir,agent:"mcp-local-http",gitCommit:process.env.BRAIN_GIT_COMMIT==="1"}), flag("--desktop")?windowsLocalMcpPersistence(store.dataDir):undefined);
+const gemini = preview ? undefined : geminiControl(new Store({dataDir:store.dataDir,agent:"remote-gemini",gitCommit:process.env.BRAIN_GIT_COMMIT==="1"}));
 const windowCtl = preview ? undefined : windowControl();
 
 /** LAN mode (phone & tablet). Starts from --lan; the desktop switch changes it in-process. */
@@ -112,6 +114,7 @@ function buildApp() {
     window: windowCtl,
     remote,
     localMcp,
+    gemini,
     phone,
   });
 }
@@ -126,7 +129,7 @@ let lastRequest = Date.now();
 if (idleMinutes > 0) {
   setInterval(() => {
     // While remote access is on, ChatGPT needs this server even with the window closed.
-    if (Date.now() - lastRequest > idleMinutes * 60_000 && !remote?.state().on && !localMcp?.state().on) {
+    if (Date.now() - lastRequest > idleMinutes * 60_000 && !remote?.state().on && !localMcp?.state().on && !gemini?.running()) {
       console.log(`Idle for ${idleMinutes} min, exiting.`);
       process.exit(0);
     }
@@ -152,7 +155,7 @@ function listen() {
   return s as typeof s & { closeAllConnections?: () => void };
 }
 let server = listen();
-server.once("listening", () => { void localMcp?.restore(); });
+server.once("listening", () => { void localMcp?.restore(); void gemini?.restore(); });
 
 /** Phone switch: rebuild the app for the new mode and listen again on the new address — no process restart. */
 function relisten(lan: boolean) {

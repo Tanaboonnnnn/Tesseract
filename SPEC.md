@@ -450,6 +450,7 @@ List/get tools return compact summaries by default; `detail: true` for full data
   PC only. The runtime key uses Windows DPAPI or Linux Secret Service (no plaintext fallback for new setup);
   manual configurations remain supported. The API never returns keys; new logs retain fixed diagnostics only.
   Connected requires the official client's loopback readiness check. Setup: docs/REMOTE_ACCESS.md.
+- **Gemini via Tailscale Funnel:** disabled by default; separate OAuth-protected loopback gateway on 127.0.0.1:43821 with an owner-configured public HTTPS origin on port 8443. Uses the existing remote MCP tool allow-list, independently authorized as `remote-gemini`; only the local Settings UI can prepare pairing or revoke it. Per-workspace credential digests and the issuer are stored outside `data/`; the listener restores on launch and suspends idle exit while active. The main web UI, Local MCP and OpenAI Tunnel are unchanged. See docs/GEMINI_TAILSCALE.md.
   Measured (private memory): ~120 MB before → ~60 MB API only, ~70–95 MB with the app open (Phase 6 features included). Tauri/Electron rejected: no memory gain (same WebView2 + Node) or more (Chromium).
 
 ## 8. Tech stack

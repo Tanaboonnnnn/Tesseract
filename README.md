@@ -85,9 +85,10 @@ These are separate connections to the workspace, not interchangeable URLs.
 | **AI client on the same PC (stdio)** | Use the client configuration in [MCP setup](docs/MCP_SETUP.md), with the actual `app` and workspace paths. |
 | **Native client with a Streamable HTTP URL** | On the host: **Settings → Local MCP**. Use the bearer-header mode if your client supports it, or the private URL-only mode. The private URL itself is a credential. Windows can keep a saved URL for the same account and workspace path. See [Local MCP](docs/LOCAL-MCP.md). |
 | **ChatGPT cloud connector, including ChatGPT mobile** | On the host: **Settings → OpenAI Tunnel**. Set up the official tunnel client and a restricted runtime key, then connect it in ChatGPT. This is an outbound, scoped connection and does not require forwarding a local port. Refresh the connector and open a new ChatGPT chat if it still lists tools from an older build. See [OpenAI Tunnel setup](docs/REMOTE_ACCESS.md). |
+| **Gemini custom app** | On the host: **Settings → Gemini · Tailscale**. Pair the dedicated OAuth gateway over Tailscale Funnel. See [Gemini setup](docs/GEMINI_TAILSCALE.md). |
 | **Tesseract's own web UI on a phone or tablet** | Enable **Phone & tablet** on the host and pair with its QR. The phone uses the same live workspace while the host is reachable. The QR can copy the current layout and colours at pairing; it does not continuously sync device appearance. See [Phone & tablet access](docs/MOBILE.md). |
 
-Local MCP and OpenAI Tunnel can run at the same time with independent controls. Keep the local endpoint on loopback: never forward it or share its bearer token or private URL. A cloud connector sends the data its tools return through the cloud service. Publish, restore, and Classroom Trash management stay on the host.
+Local MCP, OpenAI Tunnel, and Gemini can run at the same time with independent controls. Keep the local endpoint on loopback: never forward it or share its bearer token or private URL. A cloud connector sends the data its tools return through the cloud service. Publish, restore, and Classroom Trash management stay on the host.
 
 ## Workspace data and backups
 

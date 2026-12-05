@@ -50,6 +50,8 @@ import {
 import type { GoogleService } from "@tesseract/gcal";
 import { MIN_WINDOW_OPACITY, type WindowControl } from "./window.ts";
 import type { RemoteControl } from "./remote.ts";
+import type { GeminiControl } from "./gemini/control.ts";
+import { geminiOrigin } from "./gemini/gateway.ts";
 import type { LocalMcpControl } from "./local-mcp.ts";
 import type { PhoneControl } from "./phone.ts";
 
@@ -70,6 +72,7 @@ export interface AppOptions {
   /** Remote access through OpenAI's tunnel (Phase 8a). Omit when not available. */
   remote?: RemoteControl;
   localMcp?: LocalMcpControl;
+  gemini?: GeminiControl;
   /** Phone & tablet (LAN) switch for the desktop app. Omit when not started by the launcher. */
   phone?: PhoneControl;
 }
@@ -504,6 +507,32 @@ export function createApp(store: Store, options: AppOptions): Hono {
       return c.json({available:true,...info});
     } catch {
       return c.json({error:"LOCAL_MCP",message:"Could not "+(action==="stop"?"stop":action==="remember-link"?"save the private link for":"start")+" Local MCP. Try again."},503);
+    }
+  });
+
+  api.get("/gemini", async (c) => {
+    const denied = localOnly(c);
+    if (denied) return denied;
+    c.header("Cache-Control","no-store");
+    return c.json(options.gemini ? {available:true,...await options.gemini.state()} : {available:false});
+  });
+  api.post("/gemini/:action", bodyLimit({maxSize:2048}), async (c) => {
+    const denied = localOnly(c);
+    if (denied) return denied;
+    c.header("Cache-Control","no-store");
+    const action = c.req.param("action"), gemini = options.gemini;
+    if (!gemini || (action!=="pair" && action!=="disconnect" && action!=="retry")) return c.json({available:false},404);
+    const input = await json(c);
+    let url: string | undefined;
+    if (action==="pair") {
+      try { url = geminiOrigin(input.url); }
+      catch { return c.json({error:"GEMINI",message:"Enter the Tailscale Funnel HTTPS URL on port 8443."},400); }
+    }
+    try {
+      if (action==="retry") { await gemini.restore(); return c.json({available:true,...await gemini.state()}); }
+      return c.json({available:true,...await (action==="disconnect"?gemini.disconnect():gemini.pair(url))});
+    } catch {
+      return c.json({error:"GEMINI",message:"Could not change Gemini access. Check the gateway port; disconnect before changing the URL."},409);
     }
   });
 

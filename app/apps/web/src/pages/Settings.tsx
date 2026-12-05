@@ -7,6 +7,7 @@ import { Check, Smartphone } from "lucide-react";
 import { useMemo, useState } from "react";
 import { renderSVG } from "uqr";
 import { Link } from "react-router";
+import { GeminiAccess } from "../components/GeminiAccess.tsx";
 import { RemoteAccess } from "../components/RemoteAccess.tsx";
 import { ThemeToggle } from "../components/ThemeToggle.tsx";
 import { TransparencySlider } from "../components/TransparencySlider.tsx";
@@ -46,6 +47,10 @@ export function Settings() {
         <SectionTitle>Local MCP</SectionTitle>
         <LocalMcpAccess />
         <LatestDraftReceipt />
+      </Card>
+      <Card className="mb-6">
+        <SectionTitle>Gemini · Tailscale</SectionTitle>
+        <GeminiAccess />
       </Card>
       <Card className="mb-6">
         <SectionTitle>OpenAI Tunnel</SectionTitle>
