@@ -160,3 +160,81 @@ it("detects an exact Tesseract Funnel separately from an occupied or private por
   expect(inspectFunnel(status,{Foreground:{id:route}}).state).toBe("conflict");
   expect(inspectFunnel(status,{TCP:{"443":{HTTPS:true}}}).state).toBe("free");
 });
+
+it("opens a dedicated route only from the local Settings button and removes only routes it creates", async ()=>{
+  const home = mkdtempSync(join(tmpdir(),"tesseract-gemini-button-"));
+  const data = join(home,"data");
+  mkdirSync(data);
+  const store = new Store({dataDir:data,agent:"test-gemini-button"});
+  const url = issuer+"/mcp";
+  let route: "configured"|"free"|"conflict" = "conflict";
+  const calls:string[]=[];
+  const gemini=geminiControl(store,home,0,{
+    detect:async ()=>({state:route,url}),
+    open:async (target)=>{
+      expect(target).toBe(url);
+      expect(gemini.running()).toBe(true);
+      expect(route).toBe("free");
+      calls.push("open"); route="configured";
+    },
+    close:async (target)=>{
+      expect(target).toBe(url);
+      calls.push("close"); route="free";
+    },
+  });
+  const host="localhost:4320";
+  const local=createApp(store,{allowedHosts:[host],gemini,remoteAddress:()=>"127.0.0.1"});
+  const lan=createApp(store,{allowedHosts:[host],gemini,remoteAddress:()=>"192.168.0.10"});
+  const post=(origin="http://"+host)=>({method:"POST",headers:{Host:host,Origin:origin,"Content-Type":"application/json"},body:"{}"});
+  const endpoint="http://"+host+"/api/gemini/enable";
+  try {
+    expect((await lan.request(endpoint,post())).status).toBe(403);
+    expect((await local.request(endpoint,post("https://foreign.test"))).status).toBe(403);
+    expect(calls).toEqual([]);
+    const conflict=await local.request(endpoint,post());
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({message:expect.stringContaining("already used")});
+    expect(gemini.running()).toBe(false);
+    expect(calls).toEqual([]);
+    route="free";
+    const result=await local.request(endpoint,post());
+    expect(result.status).toBe(200);
+    expect(result.headers.get("cache-control")).toBe("no-store");
+    expect(await result.json()).toMatchObject({available:true,on:true,authorized:false,url,credential:{pin:expect.any(String),client:expect.any(String),secret:expect.any(String)}});
+    expect(calls).toEqual(["open"]);
+    expect(await gemini.state()).not.toHaveProperty("credential");
+    await gemini.disconnect();
+    expect(calls).toEqual(["open","close"]);
+    expect(gemini.running()).toBe(false);
+    route="configured"; // pre-existing exact manual route
+    await gemini.enable();
+    await gemini.disconnect();
+    expect(calls).toEqual(["open","close"]);
+    expect(route).toBe("configured");
+  } finally {
+    await gemini.disconnect();
+    rmSync(home,{recursive:true,force:true});
+  }
+});
+
+it("does not publish a route if the authenticated loopback listener cannot bind", async ()=>{
+  const net = await import("node:net");
+  const occupying=net.createServer();
+  await new Promise<void>(resolve=>occupying.listen(0,"127.0.0.1",resolve));
+  const address=occupying.address();
+  if (!address || typeof address==="string") throw Error("Missing fixture listener");
+  const home=mkdtempSync(join(tmpdir(),"tesseract-gemini-occupied-"));
+  let publishes=0;
+  const gemini=geminiControl(new Store({dataDir:home,agent:"test-occupied"}),home,address.port,{
+    detect:async()=>({state:"free",url:issuer+"/mcp"}),
+    open:async()=>{publishes++;},
+    close:async()=>{},
+  });
+  try {
+    await expect(gemini.enable()).rejects.toThrow();
+    expect(publishes).toBe(0);
+  } finally {
+    await new Promise<void>((resolve,reject)=>occupying.close(e=>e?reject(e):resolve()));
+    rmSync(home,{recursive:true,force:true});
+  }
+});

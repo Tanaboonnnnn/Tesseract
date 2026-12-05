@@ -51,7 +51,7 @@ import type { GoogleService } from "@tesseract/gcal";
 import { MIN_WINDOW_OPACITY, type WindowControl } from "./window.ts";
 import type { RemoteControl } from "./remote.ts";
 import type { GeminiControl } from "./gemini/control.ts";
-import { detectFunnel } from "./gemini/funnel.ts";
+import { detectFunnel, GeminiSetupError } from "./gemini/funnel.ts";
 import { geminiOrigin } from "./gemini/gateway.ts";
 import type { LocalMcpControl } from "./local-mcp.ts";
 import type { PhoneControl } from "./phone.ts";
@@ -528,7 +528,7 @@ export function createApp(store: Store, options: AppOptions): Hono {
     if (denied) return denied;
     c.header("Cache-Control","no-store");
     const action = c.req.param("action"), gemini = options.gemini;
-    if (!gemini || (action!=="pair" && action!=="disconnect" && action!=="retry")) return c.json({available:false},404);
+    if (!gemini || (action!=="pair" && action!=="disconnect" && action!=="retry" && action!=="enable")) return c.json({available:false},404);
     const input = await json(c);
     let url: string | undefined;
     if (action==="pair") {
@@ -536,10 +536,12 @@ export function createApp(store: Store, options: AppOptions): Hono {
       catch { return c.json({error:"GEMINI",message:"Enter the Tailscale Funnel HTTPS URL on port 8443."},400); }
     }
     try {
+      if (action==="enable") return c.json({available:true,...await gemini.enable()});
       if (action==="retry") { await gemini.restore(); return c.json({available:true,...await gemini.state()}); }
       return c.json({available:true,...await (action==="disconnect"?gemini.disconnect():gemini.pair(url))});
-    } catch {
-      return c.json({error:"GEMINI",message:"Could not change Gemini access. Check the gateway port; disconnect before changing the URL."},409);
+    } catch (error) {
+      const message=error instanceof GeminiSetupError ? error.message : "Could not change Gemini access. Check the gateway port; disconnect before changing the URL.";
+      return c.json({error:"GEMINI",message},409);
     }
   });
 

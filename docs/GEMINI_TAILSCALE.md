@@ -4,6 +4,11 @@ Tesseract provides a separate, opt-in Gemini MCP gateway on the host computer. I
 
 ## Connect once
 
+1. Start Tesseract and sign in to Tailscale on the same computer. In **Settings → Gemini · Tailscale**, select **Open Gemini**. Tesseract checks port 8443, starts the authenticated gateway, creates the dedicated HTTPS Funnel if free, and displays the MCP URL and pairing details. It does not replace another route or edit port 443. If Tailscale itself needs sign-in or Funnel permission, follow its prompt or enable that permission, then select Open Gemini again.
+2. Select **Open Gemini connected apps**, create a custom app with the MCP URL, Client ID and Client Secret, and enter the pairing code on the Tesseract approval page. Select **Continue to Gemini**. This approval is required once by Gemini.
+
+### Manual setup and diagnostics
+
 1. Start Tesseract on the computer where its workspace lives. Sign in to Tailscale there, and make sure your tailnet permits HTTPS and Funnel.
 2. Select **Check Tailscale on this PC** in the Gemini card (or run `tailscale funnel status`). Reserve **public port 8443** for Tesseract only; if another Funnel already uses it, do not replace it. Port 443 and other routes are not needed or modified.
 3. Run the command shown in Tesseract **Settings → Gemini · Tailscale** on the same computer, using the Tailscale CLI:
@@ -21,7 +26,7 @@ Gemini uses the same limited remote tool profile as the OpenAI Tunnel, independe
 ## Restart and disconnect
 
 - Restart Tesseract on the same host and workspace to restore the dedicated listener. Existing OAuth authorization can refresh without re-pairing while its refresh token is still valid (rotating, 30 days of inactivity). Port, Tailscale DNS name and workspace path must stay the same. Tailscale must remain online and the app server must still be running.
-- **Disconnect Gemini** revokes tokens, stops the listener and removes its saved local pairing. It does not alter the Local MCP, OpenAI Tunnel or your Tailscale configuration. To also remove the public entry, verify the 8443 route still belongs to Tesseract, then run `tailscale funnel --bg --https=8443 http://127.0.0.1:43821 off` and check `tailscale funnel status`. Do not run a global Funnel reset. Remove the custom app in Gemini too if no longer needed.
+- **Disconnect Gemini** revokes tokens and stops the listener. If Open Gemini created the route and it still points only at this gateway, Disconnect also removes that exact route. Local MCP, OpenAI Tunnel and other Tailscale routes are unchanged. For a route set up manually, verify the 8443 route still belongs to Tesseract, then run `tailscale funnel --bg --https=8443 http://127.0.0.1:43821 off` and check `tailscale funnel status`. Do not run a global Funnel reset. Remove the custom app in Gemini too if no longer needed.
 - If `http://127.0.0.1:43821` is already in use, stop the conflicting listener or leave the feature off; don't forward to some other port. If the Gemini account does not expose Custom apps, the gateway cannot add that account capability.
 - The gateway only accepts MCP after bearer authorization and separates it from the browser Settings API. No secrets are included in the URL, and the local pairing file holds credential digests, not raw Client Secrets, PINs or access/refresh tokens.
 
