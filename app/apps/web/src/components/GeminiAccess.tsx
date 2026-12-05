@@ -3,7 +3,6 @@ import { useState } from "react";
 import { api } from "../lib/api.ts";
 import { Button, ErrorNote } from "./ui.tsx";
 
-const command = "tailscale funnel --bg --https=8443 http://127.0.0.1:43821";
 const fieldClass = "block w-full rounded border border-[var(--line)] bg-[var(--panel-solid)] p-2";
 export function GeminiAccess() {
   const status = useQuery({queryKey:["gemini"],queryFn:api.gemini,retry:false,refetchInterval:5000});
@@ -35,12 +34,13 @@ export function GeminiAccess() {
     <p className="muted">Gemini uses a separate, OAuth-protected HTTPS gateway. Local MCP and OpenAI Tunnel are unchanged. Gemini can use remote reads, limited edits and Classroom drafts, but cannot publish.</p>
     <p role="status" className="font-medium">{data.error?"Gemini needs attention":data.authorized?"Authorized":data.on?"Gateway running · awaiting Gemini authorization":"Gateway off"}</p>
     <div className="flex flex-wrap items-center gap-2">
-      {(!data.on||data.error)&&<Button onClick={()=>{setCopied("");control.mutate("enable");}} disabled={control.isPending}>
+      {(!data.on||data.error)&&!data.legacy&&<Button onClick={()=>{setCopied("");control.mutate("enable");}} disabled={control.isPending}>
         {control.isPending?"Opening Gemini…":"Open Gemini"}
       </Button>}
       <a className="underline" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noreferrer">Open Gemini connected apps</a>
     </div>
-    {(!data.on||data.error)&&<p className="text-xs muted">Open Gemini enables public HTTPS on port 8443 for the OAuth-protected gateway. It leaves other routes alone. The first connection still needs approval in Gemini.</p>}
+    {data.legacy&&<p role="status">This workspace uses the old 8443 address. Choose Disconnect Gemini, then Open Gemini to switch to the new HTTPS address. Use the new MCP URL in Gemini.</p>}
+    {(!data.on||data.error)&&!data.legacy&&<p className="text-xs muted">Open Gemini adds only dedicated Tesseract paths to public HTTPS on port 443. ComGu and other routes are unchanged. Gemini still requires first-time approval.</p>}
     <details><summary className="cursor-pointer muted">Manual setup and diagnostics</summary>
     <div className="space-y-3 pt-2">
     <div className="flex flex-wrap items-center gap-2">
@@ -48,19 +48,15 @@ export function GeminiAccess() {
       {detect.data&&<span role="status">{{
         "not-installed":"Tailscale was not found.",
         "not-connected":"Tailscale is not connected.",
-        unavailable:"Could not check automatically. Use tailscale funnel status.",
+        unavailable:"Could not check Tailscale automatically.",
         configured:"Dedicated Funnel route found. This does not verify public reachability.",
-        free:"Port 8443 is free. Run the Funnel command once.",
-        conflict:"Port 8443 is already in use. Do not replace the existing route.",
+        free:"The dedicated Gemini paths can be added safely.",
+        partial:"Some Gemini paths exist. Retry only if this workspace created them.",
+        conflict:"A private or conflicting route cannot be changed safely.",
       }[detect.data.state]}</span>}
     </div>
-    <p className="text-xs muted">Use this command only when port 8443 is free. Never point Funnel at Local MCP or the web UI.</p>
-    <div className="flex flex-wrap items-center gap-2">
-      <code className="select-all break-all">{command}</code>
-      <Button disabled={detect.data?.state==="conflict"} onClick={()=>void copy(command,"Funnel command")}>Copy command</Button>
-    </div>
-    <label className="block">Funnel URL on port 8443
-      <input className={fieldClass} placeholder="https://device.tailnet.ts.net:8443" value={data.url??url} readOnly={!!data.url} onChange={e=>setUrl(e.target.value)} onFocus={e=>e.target.select()}/>
+    <label className="block">Existing Tesseract Gemini URL
+      <input className={fieldClass} placeholder="https://device.tailnet.ts.net/tesseract-gemini/mcp" value={data.url??url} readOnly={!!data.url} onChange={e=>setUrl(e.target.value)} onFocus={e=>e.target.select()}/>
     </label>
     </div></details>
     <div className="flex flex-wrap gap-2">

@@ -9,11 +9,13 @@ import { Store } from "@tesseract/core";
 import { expect, it } from "vitest";
 import { createApp } from "../src/app.ts";
 import { geminiControl } from "../src/gemini/control.ts";
-import { inspectFunnel } from "../src/gemini/funnel.ts";
+import { inspectFunnel as inspectFunnelConfig, makeGeminiFunnel } from "../src/gemini/funnel.ts";
 import { geminiOrigin, startGeminiGateway } from "../src/gemini/gateway.ts";
 import { localMcpControl } from "../src/local-mcp.ts";
 
 const issuer = "https://desk.example-tail.ts.net:8443";
+const sharedIssuer = "https://desk.example-tail.ts.net/tesseract-gemini";
+const inspectFunnel=(status:unknown,config:unknown)=>inspectFunnelConfig(status,config,"legacy");
 const redirect = "https://oauth-redirect.googleusercontent.com/a/test-app";
 const form = (x: Record<string,string>, headers: Record<string,string> = {}) =>
   ({method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded",...headers},body:new URLSearchParams(x)});
@@ -193,7 +195,7 @@ it("opens a dedicated route only from the local Settings button and removes only
     expect(calls).toEqual([]);
     const conflict=await local.request(endpoint,post());
     expect(conflict.status).toBe(409);
-    expect(await conflict.json()).toMatchObject({message:expect.stringContaining("already used")});
+    expect(await conflict.json()).toMatchObject({message:expect.stringContaining("overlap")});
     expect(gemini.running()).toBe(false);
     expect(calls).toEqual([]);
     route="free";
@@ -237,4 +239,99 @@ it("does not publish a route if the authenticated loopback listener cannot bind"
     await new Promise<void>((resolve,reject)=>occupying.close(e=>e?reject(e):resolve()));
     rmSync(home,{recursive:true,force:true});
   }
+});
+
+it("publishes standard and Gemini metadata for a namespaced 443 issuer",async()=>{
+  const home=mkdtempSync(join(tmpdir(),"tesseract-gemini-shared-"));
+  const store=new Store({dataDir:home,agent:"shared-gemini-test"});
+  const g=await startGeminiGateway(store,{issuer:sharedIssuer,db:join(home,"pairing.json"),port:0});
+  const local="http://127.0.0.1:"+g.port;
+  const origin=new URL(sharedIssuer).origin;
+  const resource=sharedIssuer+"/mcp";
+  const prm="/.well-known/oauth-protected-resource/tesseract-gemini/mcp";
+  const as="/.well-known/oauth-authorization-server/tesseract-gemini";
+  try {
+    expect(geminiOrigin(resource)).toBe(sharedIssuer);
+    for(const bad of [origin+"/mcp",origin+"/comgu/mcp",origin+":444/tesseract-gemini/mcp",origin+"/tesseract-gemini/mcp?x=1"])
+      expect(()=>geminiOrigin(bad)).toThrow();
+    const unauth=await fetch(local+"/mcp",rpc("initialize"));
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("www-authenticate")).toContain(origin+prm);
+    for(const p of [prm,"/.well-known/oauth-protected-resource/mcp"]) {
+      const res=await fetch(local+p);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({resource,authorization_servers:[sharedIssuer]});
+    }
+    for(const p of [as,"/tesseract-gemini/.well-known/oauth-authorization-server","/.well-known/oauth-authorization-server"]) {
+      const res=await fetch(local+p);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({issuer:sharedIssuer,authorization_endpoint:sharedIssuer+"/authorize",token_endpoint:sharedIssuer+"/token"});
+    }
+    const c=await g.pairing.arm({manual:true});
+    const verifier=randomBytes(32).toString("base64url");
+    const params={response_type:"code",client_id:c.client,redirect_uri:redirect,state:"shared-state",resource,
+      code_challenge:createHash("sha256").update(verifier).digest("base64url"),code_challenge_method:"S256"};
+    const begin=await fetch(local+"/authorize?"+new URLSearchParams(params));
+    const html=await begin.text();
+    expect(begin.status).toBe(200);
+    expect(html).toContain('action="/tesseract-gemini/authorize"');
+    const confirmation=/name="confirmation" value="([^"]+)"/.exec(html)?.[1] ?? "";
+    const approved=await fetch(local+"/authorize",form({...params,confirmation,pin:c.pin},{Origin:origin}));
+    expect(approved.status).toBe(200);
+    const url=/href="([^"]+)"/.exec(await approved.text())?.[1]?.replaceAll("&amp;","&")??"";
+    const code=new URL(url).searchParams.get("code")??"";
+    const token=await fetch(local+"/token",form({grant_type:"authorization_code",client_id:c.client,
+      client_secret:c.secret,code,code_verifier:verifier,redirect_uri:redirect,resource}));
+    expect(token.status).toBe(200);
+    const {access_token}=await token.json() as {access_token:string};
+    const initialized=await fetch(local+"/mcp",rpc("initialize",access_token,{
+      protocolVersion:"2025-11-25",capabilities:{},clientInfo:{name:"Synthetic Gemini",version:"1"},
+    }));
+    expect((await initialized.json()).result.protocolVersion).toBe("2025-11-25");
+    const response=await fetch(local+"/mcp",rpc("tools/list",access_token));
+    expect(response.status).toBe(200);
+    expect((await response.json()).result.tools).toHaveLength(40);
+  } finally {await g.close();rmSync(home,{recursive:true,force:true});}
+});
+
+it("shares 443 without converting a private listener or writing any existing ComGu path",async()=>{
+  const host="desk.example-tail.ts.net:443";
+  const status={BackendState:"Running",Self:{DNSName:"desk.example-tail.ts.net."}};
+  const handlers:Record<string,{Proxy:string}>={"/":{Proxy:"http://127.0.0.1:18787"},"/preserve":{Proxy:"http://127.0.0.1:18888"}};
+  const config={TCP:{"443":{HTTPS:true}},Web:{[host]:{Handlers:handlers}},AllowFunnel:{[host]:true}};
+  const baseline=structuredClone(config);
+  const writes:string[][]=[];
+  const driver=makeGeminiFunnel(async args=>{
+    if(args.join(" ")==="status --json") return JSON.stringify(status);
+    if(args.join(" ")==="funnel status --json") return JSON.stringify(config);
+    expect(args.slice(0,3)).toEqual(["funnel","--bg","--https=443"]);
+    const mount=args[3]?.replace("--set-path=","")??"";
+    expect(mount).not.toBe("/");
+    expect(mount).not.toBe("/preserve");
+    writes.push(args);
+    if(args[5]==="off") delete handlers[mount];
+    else handlers[mount]={Proxy:args[4]!};
+    return "";
+  });
+  const url=sharedIssuer+"/mcp";
+  expect(await driver.detect()).toMatchObject({state:"free",url});
+  config.AllowFunnel[host]=false;
+  await expect(driver.open(url)).rejects.toThrow("private");
+  expect(writes).toHaveLength(0);
+  config.AllowFunnel[host]=true;
+  handlers["/tesseract-gemini"]={Proxy:"http://127.0.0.1:19999"};
+  expect((await driver.detect()).state).toBe("conflict");
+  await expect(driver.open(url)).rejects.toThrow("overlap");
+  expect(writes).toHaveLength(0);
+  delete handlers["/tesseract-gemini"];
+  await driver.open(url);
+  expect(writes).toHaveLength(3);
+  expect(writes[2]).toContain("--set-path=/tesseract-gemini");
+  expect((await driver.detect()).state).toBe("configured");
+  expect(handlers["/"]).toEqual(baseline.Web[host]!.Handlers["/"]);
+  expect(handlers["/preserve"]).toEqual(baseline.Web[host]!.Handlers["/preserve"]);
+  await driver.close(url);
+  expect(writes).toHaveLength(6);
+  expect(writes[3]).toContain("--set-path=/tesseract-gemini");
+  expect(config).toEqual(baseline);
 });

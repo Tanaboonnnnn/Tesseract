@@ -74,7 +74,7 @@ type LocalMcpPersistence = {canRemember?:true;remembered?:boolean;restoreError?:
 export type LocalMcpInfo = {available:false} | (LocalMcpPersistence & (
   {available:true;on:false} | {available:true;on:true;mode?:"header";url:string;token?:string} | {available:true;on:true;mode:"link";url?:string}
 ));
-export type GeminiInfo = {available:false} | {available:true;on:boolean;authorized:boolean;url?:string;error?:string;credential?:{client:string;secret:string;pin:string}};
+export type GeminiInfo = {available:false} | {available:true;on:boolean;authorized:boolean;legacy?:boolean;url?:string;error?:string;credential?:{client:string;secret:string;pin:string}};
 export type RemoteInfo = { available: false } | { available: true; on: boolean; until: string | null; verified?: boolean; protectedKey?: boolean; setup: { binary: boolean; key: boolean; tunnel: boolean }; error: string | null };
 export type GoogleInfo = {
   available: boolean;
@@ -162,7 +162,7 @@ export const api = {
   deleteEntity: (kind: "projects" | "learning", id: string) => request<DeleteImpact>("DELETE", `/${kind}/${id}`),
   phone: () => request<PhoneInfo>("GET", "/phone"),
   setPhone: (on: boolean) => request<PhoneInfo & { switching?: boolean }>("POST", "/phone", { on }),
-  geminiFunnel: () => request<{state:"not-installed"|"not-connected"|"unavailable"|"configured"|"free"|"conflict";url?:string}>("GET","/gemini/funnel"),
+  geminiFunnel: () => request<{state:"not-installed"|"not-connected"|"unavailable"|"configured"|"free"|"partial"|"conflict";url?:string}>("GET","/gemini/funnel"),
   gemini: () => request<GeminiInfo>("GET", "/gemini"),
   geminiSwitch: (action:"pair"|"disconnect"|"retry"|"enable",url?:string) => request<GeminiInfo>("POST","/gemini/"+action,{url}),
   localMcp: () => request<LocalMcpInfo>("GET", "/local-mcp"),

@@ -7,6 +7,7 @@ import type { Store } from "@tesseract/core";
 import { createPairing, type CodeRequest } from "./pairing.mjs";
 
 export const GEMINI_INTERNAL_PORT = 43821;
+export const GEMINI_HTTPS_PATH = "/tesseract-gemini";
 const host = "127.0.0.1";
 const maxMcpBody = 1024 * 1024;
 const callbackHosts = new Set([
@@ -18,10 +19,12 @@ export function geminiOrigin(input: unknown): string {
   if (typeof input !== "string" || input.length > 253) throw Error("Enter a Tailscale Funnel HTTPS URL.");
   const u = new URL(input.trim());
   if (u.protocol !== "https:" || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ts\.net$/.test(u.hostname)
-      || u.port !== "8443" || !["/", "/mcp"].includes(u.pathname) || u.username || u.password || u.hash || u.search) {
-    throw Error("Use https://<device>.<tailnet>.ts.net:8443 (with or without /mcp).");
+      || u.username || u.password || u.hash || u.search) {
+    throw Error("Enter a valid Tailscale Funnel HTTPS URL.");
   }
-  return u.origin;
+  if (!u.port && [GEMINI_HTTPS_PATH,GEMINI_HTTPS_PATH+"/",GEMINI_HTTPS_PATH+"/mcp"].includes(u.pathname)) return u.origin+GEMINI_HTTPS_PATH;
+  if (u.port==="8443" && ["/","/mcp"].includes(u.pathname)) return u.origin;
+  throw Error("Use the Tesseract Gemini HTTPS URL from Settings (never the ComGu URL).");
 }
 function googleCallback(value: string) {
   if (typeof value !== "string" || value.length > 512) return false;
@@ -62,7 +65,12 @@ function fields(params: URLSearchParams): Fields {
 }
 export async function startGeminiGateway(store: Store, { issuer, db, port = GEMINI_INTERNAL_PORT }: { issuer: string; db: string; port?: number }) {
   if (geminiOrigin(issuer) !== issuer) throw Error("Invalid issuer");
+  const origin = new URL(issuer).origin;
+  const mount = issuer.slice(origin.length);
   const resource = issuer + "/mcp";
+  const prm = "/.well-known/oauth-protected-resource";
+  const as = "/.well-known/oauth-authorization-server";
+  const discovery = origin+prm+mount+"/mcp";
   const pairing = await createPairing({ issuer, db, acceptRedirect: googleCallback, pinStyle: "grouped" });
   const formKey = randomBytes(32);
   const mac = (x: Fields, expires: string) => createHmac("sha256",formKey).update(JSON.stringify([expires,...names.map(k=>x[k]??"")])).digest("base64url");
@@ -78,7 +86,7 @@ export async function startGeminiGateway(store: Store, { issuer, db, port = GEMI
     return '<!doctype html><html lang="en"><meta charset="utf-8"><title>Connect Gemini to Tesseract</title>'+
       '<h1>Connect Gemini to Tesseract</h1><p>This grants access to the remote Tesseract tools, including workspace reads, limited edits and Classroom draft staging. It cannot publish courses, run commands, or control your computer.</p>'+
       (retry ? '<p role="alert">Pairing failed. Check the code or create a new one in Settings.</p>' : '')+
-      '<form method="post" action="/authorize">'+hidden+'<input type="hidden" name="confirmation" value="'+expires+'.'+mac(x,expires)+'">'+
+      '<form method="post" action="'+mount+'/authorize">'+hidden+'<input type="hidden" name="confirmation" value="'+expires+'.'+mac(x,expires)+'">'+
       '<label>Pairing code from Tesseract Settings <input name="pin" type="password" autocomplete="off" required></label> <button>Approve once</button></form></html>';
   }
   let localHost = "";
@@ -90,12 +98,16 @@ export async function startGeminiGateway(store: Store, { issuer, db, port = GEMI
       if (req.headersDistinct.origin && req.headersDistinct.origin.length !== 1) return reply(res,403,{error:"invalid_origin"});
       if (!req.url?.startsWith("/") || req.url.startsWith("//") || req.url.length > 4096 || /[\\]/.test(req.url.split("?")[0]!)) return reply(res,404,{error:"not_found"});
       const u = new URL(req.url,issuer);
-      if (u.origin !== issuer || u.pathname !== req.url.split("?")[0]) return reply(res,404,{error:"not_found"});
-      if (u.pathname === "/mcp" && !u.search) {
+      if (u.origin !== origin || u.pathname !== req.url.split("?")[0]) return reply(res,404,{error:"not_found"});
+      let route=u.pathname;
+      if (mount && route.startsWith(mount+"/")) route=route.slice(mount.length);
+      if (mount && route===prm+mount+"/mcp") route=prm+"/mcp";
+      if (mount && route===as+mount) route=as;
+      if (route === "/mcp" && !u.search) {
         if (req.headersDistinct.origin) return reply(res,403,{error:"browser_origin"});
         const token = /^Bearer ([\w-]{43})$/i.exec(req.headers.authorization ?? "")?.[1];
         if (req.headersDistinct.authorization?.length !== 1 || !token || !await pairing.verify(token))
-          return reply(res,401,{error:"unauthorized"}, { "WWW-Authenticate": 'Bearer resource_metadata="'+issuer+'/.well-known/oauth-protected-resource/mcp"' });
+          return reply(res,401,{error:"unauthorized"}, { "WWW-Authenticate": 'Bearer resource_metadata="'+discovery+'"' });
         if (req.method !== "POST") return reply(res,405,{error:"stateless_mcp"},{Allow:"POST"});
         if (req.headersDistinct["mcp-session-id"]) return reply(res,400,{error:"unexpected_session"});
         const rpc: unknown = JSON.parse(await body(req,"application/json",maxMcpBody));
@@ -108,21 +120,21 @@ export async function startGeminiGateway(store: Store, { issuer, db, port = GEMI
         await mcp.connect(transport);
         return await transport.handleRequest(req,res,rpc);
       }
-      if (req.method === "GET" && !u.search && ["/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp"].includes(u.pathname))
+      if (req.method === "GET" && !u.search && [prm,prm+"/mcp"].includes(route))
         return reply(res,200,{resource,authorization_servers:[issuer],scopes_supported:["mcp"],bearer_methods_supported:["header"]});
-      if (req.method === "GET" && !u.search && u.pathname === "/.well-known/oauth-authorization-server")
+      if (req.method === "GET" && !u.search && route === as)
         return reply(res,200,{issuer,authorization_endpoint:issuer+"/authorize",token_endpoint:issuer+"/token",
           response_types_supported:["code"],grant_types_supported:["authorization_code","refresh_token"],
           code_challenge_methods_supported:["S256"],token_endpoint_auth_methods_supported:["client_secret_basic","client_secret_post"],scopes_supported:["mcp"]});
-      if (req.method === "GET" && u.pathname === "/authorize") {
+      if (req.method === "GET" && route === "/authorize") {
         const x = fields(u.searchParams);
         const valid = await pairing.inspectAuthorization(authorizeParams(x));
         if (!Object.values(valid).every(Boolean)) throw Error("Invalid OAuth request");
         return reply(res,200,approval(x),policy);
       }
-      if (req.method === "POST" && !u.search && u.pathname === "/authorize") {
+      if (req.method === "POST" && !u.search && route === "/authorize") {
         const origin = req.headers.origin;
-        if (origin && origin !== issuer && origin !== "null") return reply(res,403,{error:"invalid_origin"});
+        if (origin && origin !== new URL(issuer).origin && origin !== "null") return reply(res,403,{error:"invalid_origin"});
         const x = fields(new URLSearchParams(await body(req,"application/x-www-form-urlencoded",8192)));
         const key = /^(\d{13})\.([\w-]{43})$/.exec(x.confirmation ?? "");
         if (!key || Date.now() >= Number(key[1]) || !timingSafeEqual(Buffer.from(key[2]!),Buffer.from(mac(x,key[1]!)))) throw Error("Invalid approval form");
@@ -135,7 +147,7 @@ export async function startGeminiGateway(store: Store, { issuer, db, port = GEMI
         next.searchParams.set("state",params.state);
         return reply(res,200,'<!doctype html><html lang="en"><meta charset="utf-8"><title>Tesseract approved</title><h1>Tesseract approved</h1><p><a rel="noreferrer" href="'+escape(next.href)+'">Continue to Gemini</a></p></html>',policy);
       }
-      if (req.method === "POST" && !u.search && u.pathname === "/token") {
+      if (req.method === "POST" && !u.search && route === "/token") {
         if (req.headersDistinct.origin) return reply(res,403,{error:"invalid_origin"});
         const x = fields(new URLSearchParams(await body(req,"application/x-www-form-urlencoded",8192)));
         let client = x.client_id ?? "", secret = x.client_secret ?? "", authMethod = "client_secret_post";

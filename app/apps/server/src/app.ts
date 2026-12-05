@@ -533,7 +533,7 @@ export function createApp(store: Store, options: AppOptions): Hono {
     let url: string | undefined;
     if (action==="pair") {
       try { url = geminiOrigin(input.url); }
-      catch { return c.json({error:"GEMINI",message:"Enter the Tailscale Funnel HTTPS URL on port 8443."},400); }
+      catch { return c.json({error:"GEMINI",message:"Copy the Tesseract Gemini HTTPS URL from Settings."},400); }
     }
     try {
       if (action==="enable") return c.json({available:true,...await gemini.enable()});

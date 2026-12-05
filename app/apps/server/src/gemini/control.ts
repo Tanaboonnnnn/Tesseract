@@ -39,7 +39,7 @@ export function geminiControl(store: Store, home = join(homedir(), ".tesseract")
     return result;
   }
   async function state() {
-    return { on: !!active, url: issuer ? issuer+"/mcp" : undefined, authorized: active ? await active.pairing.canResume() : false, error: problem };
+    return { on: !!active, url: issuer ? issuer+"/mcp" : undefined, authorized: active ? await active.pairing.canResume() : false, error: problem, legacy: !!issuer && new URL(issuer).port==="8443" };
   }
   async function restore() {
     return serial(async ()=>{
@@ -51,7 +51,7 @@ export function geminiControl(store: Store, home = join(homedir(), ".tesseract")
         if (issuer) active = await startGeminiGateway(store,{issuer,db,port});
         problem = undefined;
         if (active && issuer) {
-          const route=await funnel.detect();
+          const route=await funnel.detect(issuer);
           if (route.state!=="configured" || route.url!==issuer+"/mcp") {
             problem="Tailscale Funnel is not confirmed. Choose Open Gemini to reconnect.";
           }
@@ -95,7 +95,8 @@ export function geminiControl(store: Store, home = join(homedir(), ".tesseract")
       if (!active) active = await startGeminiGateway(store,{issuer:next,db,port});
       issuer = next;
       managed = saved?.managed??false;
-      if (found.state==="free") {
+      if (found.state==="partial" && !managed) throw new GeminiSetupError("Gemini routes are only partly configured and are not managed by this workspace. Nothing was overwritten.");
+      if (found.state==="free" || found.state==="partial") {
         save(next,true);
         managed = true;
         try { await funnel.open(found.url); }
@@ -119,7 +120,7 @@ export function geminiControl(store: Store, home = join(homedir(), ".tesseract")
       try { saved=config(); } catch { if (issuer) saved={issuer,managed}; }
       if (saved?.managed) {
         const expected=saved.issuer+"/mcp";
-        const found=await funnel.detect();
+        const found=await funnel.detect(saved.issuer);
         // Do not remove a route that has been taken over by something else.
         if (found.state!=="conflict") await funnel.close(expected);
       }

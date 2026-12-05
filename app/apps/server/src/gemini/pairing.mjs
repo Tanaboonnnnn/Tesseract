@@ -22,7 +22,7 @@ export async function createPairing({db,issuer,redirect=null,acceptRedirect,pinS
   const pinDigest = pin => digest(pinStyle==='grouped'?normalizeGroupedPin(pin):pin);
   const u=new URL(issuer);
   const c=redirect?new URL(redirect):null;
-  if(u.protocol!=='https:'||u.origin!==issuer||!db||(c?(c.protocol!=='https:'||c.username||c.password||c.hash):typeof acceptRedirect!=='function'))deny();
+  if(u.protocol!=='https:'||(issuer!==u.origin&&issuer!==u.origin+'/tesseract-gemini')||!db||(c?(c.protocol!=='https:'||c.username||c.password||c.hash):typeof acceptRedirect!=='function'))deny();
   const audience=issuer+'/mcp';
   const context={issuer,redirect};
   const blank=()=>({version:1,...context});
