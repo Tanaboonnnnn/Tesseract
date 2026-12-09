@@ -1,6 +1,7 @@
 use std::{
     env,
     ffi::OsString,
+    fs::{File, OpenOptions, TryLockError},
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -14,6 +15,61 @@ mod linux;
 mod windows;
 fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, s)
+}
+// The GUI prepares this marker in its synthetic fixture before invoking us. Never
+// create (or delete) it here: a direct invocation must not adopt an unmarked workspace.
+fn lock_workspace(data: &Path) -> io::Result<(PathBuf, File)> {
+    let canonical = data.canonicalize()?;
+    let marker = canonical.join(".tesseract-prototype-workspace");
+    let mark = marker.symlink_metadata()?;
+    if !mark.is_file() || mark.len() != 0 {
+        return Err(invalid(
+            "prototype workspace requires an empty regular marker",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    let file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        if mark.nlink() != 1 {
+            return Err(invalid(
+                "prototype workspace marker must not be hard linked",
+            ));
+        }
+        // flock the actual directory inode. Refreshing a marker cannot create
+        // a second lock target. Linux x86_64: O_DIRECTORY | O_NOFOLLOW.
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(0o200000 | 0o400000)
+            .open(&canonical)?
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        // LockFileEx needs a regular file. Do not follow reparse points and
+        // do not permit deletion/rename of the locked marker (no SHARE_DELETE).
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(0x00200000)
+            .share_mode(3)
+            .open(marker)?;
+        let meta = f.metadata()?;
+        if !meta.is_file() || meta.len() != 0 || meta.file_attributes() & 0x400 != 0 {
+            return Err(invalid(
+                "prototype workspace requires an empty regular marker, not a reparse point",
+            ));
+        }
+        f
+    };
+    file.try_lock().map_err(|err| match err {
+        TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another native server already owns this prototype workspace",
+        ),
+        TryLockError::Error(e) => {
+            io::Error::new(e.kind(), format!("cannot lock prototype workspace: {e}"))
+        }
+    })?;
+    Ok((canonical, file))
 }
 fn run() -> io::Result<i32> {
     let mut args = env::args_os().skip(1);
@@ -86,8 +142,9 @@ fn run() -> io::Result<i32> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW; piped protocol stdio still works.
     }
-    cmd.arg(entry).arg("--data").arg(data);
+    cmd.arg(entry).arg("--data");
     if !server {
+        cmd.arg(data);
         if let Some(a) = agent {
             cmd.arg("--agent").arg(a);
         }
@@ -105,7 +162,12 @@ fn run() -> io::Result<i32> {
             return Ok(cmd.status()?.code().unwrap_or(1));
         }
     }
-    cmd.arg("--desktop")
+    // Keep the OS handle alive until supervision returns. Linux fork shares the
+    // lock with the guardian, independent of the outer launcher; exec closes it
+    // in Node. Do not explicitly unlock this shared open-file description.
+    let (data, _workspace_guard) = lock_workspace(&data)?;
+    cmd.arg(data)
+        .arg("--desktop")
         .arg("--port")
         .arg(port.unwrap_or_else(|| OsString::from("4320")))
         .env("TESSERACT_SUPERVISED", "1")

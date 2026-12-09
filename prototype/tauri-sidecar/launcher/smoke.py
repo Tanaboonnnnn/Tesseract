@@ -2,6 +2,7 @@
 Private fixtures only; no network, install or credentials. No reliance on node in PATH.
 """
 import json, os, pathlib, signal, shutil, subprocess, sys, tempfile, time
+from workspace_smoke import check_workspace_lock
 launcher,node = map(lambda s: pathlib.Path(s).resolve(strict=True), sys.argv[1:])
 def until(f, timeout=8):
     stop=time.monotonic()+timeout
@@ -42,10 +43,13 @@ setTimeout(()=>process.exit(0),13000);""")
     env={"HOME":str(root),"USERPROFILE":str(root),"APPDATA":str(root),"LOCALAPPDATA":str(root),
          "TMPDIR":str(root),"TEMP":str(root),"TMP":str(root),"PATH":"",
          **{k:os.environ[k] for k in ("SystemRoot","WINDIR","ComSpec") if k in os.environ}}; common=["--resources",root,"--data",data]
+    marker = data/".tesseract-prototype-workspace"
+    marker.touch()
     modes=["quit","eof","kill-launcher","force"]
     if os.name!="nt":modes.append("kill-launcher-group")
     for mode in modes:
-        for f in data.iterdir():f.unlink()
+        for f in data.iterdir():
+            if f != marker: f.unlink()
         with subprocess.Popen([launcher,"server",*common],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=(mode=="kill-launcher-group"),env={**env,**({"IGNORE_QUIT":"1"} if mode=="force" else {})}) as p:
             until(lambda:(data/"pids").exists()); pids=json.loads((data/"pids").read_text())
             try:
@@ -67,3 +71,4 @@ setTimeout(()=>process.exit(0),13000);""")
     result=subprocess.run([launcher,"mcp-stdio",*common],input=b'{"jsonrpc":"2.0"}\n',capture_output=True,env=env,timeout=5)
     assert result.returncode==0 and result.stdout==b'{"jsonrpc":"2.0"}\n',result
     print("stdio bytes PASS")
+    check_workspace_lock(launcher, root, data, env)
