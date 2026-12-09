@@ -8,8 +8,8 @@
  *   Everything else (phone over LAN/Tailscale, or a local proxy like `tailscale serve`)
  *   must pair once with the access token (httpOnly cookie) or send `Authorization: Bearer`.
  */
-import { timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { serveStatic } from "@hono/node-server/serve-static";
@@ -361,6 +361,46 @@ export function createApp(store: Store, options: AppOptions): Hono {
     const id = courseId(title) || "course-" + Date.now().toString(36);
     if (classroom.hasCourse(id)) throw new BrainError("CONFLICT", "That course ID already has a draft or a published revision");
     return c.json(store.createLearning({ id, type: "course", title, phases: ["study"] }), 201);
+  });
+
+  // Tauri's ephemeral WebView is deliberately not the authority for resume state.
+  // Store only identifiers beside the workspace; title is re-derived from the live course.
+  const resumePath = join(store.dataDir, ".fieldbook-resume.json");
+  const validResume = (body: Record<string, unknown>) => {
+    const {course, lesson} = body;
+    if (typeof course !== "string" || typeof lesson !== "string" ||
+        course.length === 0 || course.length > 128 || lesson.length === 0 || lesson.length > 128) return null;
+    const live = classroom.getPublished(course)?.bundle.lessons.find(l => l.id === lesson);
+    return live ? {course, lesson, title: live.title} : null;
+  };
+  api.get("/classroom/resume", (c) => {
+    if (!options.desktop?.launchId || !isLocal(c)) return c.json({enabled:false, resume:null});
+    let resume: ReturnType<typeof validResume> = null;
+    try {
+      const stat = lstatSync(resumePath);
+      if (stat.isFile() && stat.size <= 1024) {
+        const record: unknown = JSON.parse(readFileSync(resumePath, "utf8"));
+        if (record && typeof record === "object" && !Array.isArray(record))
+          resume = validResume(record as Record<string, unknown>);
+      }
+    } catch (e) {
+      // A missing/malformed pointer must not make the course library unavailable.
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT" && !(e instanceof SyntaxError)) throw e;
+    }
+    return c.json({enabled:true, resume});
+  });
+  api.put("/classroom/resume", bodyLimit({ maxSize: 1024 }), async (c) => {
+    const denied = localOnly(c);
+    if (denied) return denied;
+    if (!options.desktop?.launchId) return c.json({enabled:false, resume:null});
+    const resume = validResume(await json(c));
+    if (!resume) throw new BrainError("VALIDATION", "Choose a lesson from a published course");
+    const temp = resumePath + "." + randomUUID() + ".tmp";
+    try {
+      writeFileSync(temp, JSON.stringify({course:resume.course, lesson:resume.lesson}), {flag:"wx", mode:0o600});
+      renameSync(temp, resumePath);
+    } finally { rmSync(temp, {force:true}); }
+    return c.json({enabled:true, resume});
   });
 
   api.get("/classroom/published", (c) => c.json(classroom.listPublished()));

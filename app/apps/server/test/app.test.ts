@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveDataDir, Store, VISUAL_EXAMPLES } from "@tesseract/core";
@@ -464,6 +464,49 @@ describe("classroom onboarding", () => {
       blocks: [{type:"text",markdown:"Fixture text"}], questions: [{id:"q",type:"single",prompt:"Pick A",choices:["A","B"],correct:[0],explanation:"Fixture answer."}] }]
   };
   const file = { format: "json", contents: Buffer.from(JSON.stringify(bundle)).toString("base64") };
+
+  it("keeps a validated resume pointer across desktop launches and never transfers it to a fresh workspace or remote caller", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tesseract-desktop-resume-"));
+    const other = mkdtempSync(join(tmpdir(), "tesseract-desktop-resume-other-"));
+    const path = "/api/classroom/resume";
+    const pick = {course:"course-fixture", lesson:"chapter-two", title:"must not be stored"};
+    const start = (dataDir:string, launchId = "first", address = "127.0.0.1") => {
+      const store = new Store({dataDir, agent:"resume-fixture"});
+      const app = createApp(store, {allowedHosts:[HOST], token:"fixture-paired", remoteAddress:()=>address,
+        desktop:{version:"test",build:"test",workspace:"test",launchId}});
+      return (method:string, path:string, body?:unknown, origin?:string) => app.request(path,{method,
+        headers:{host:HOST,authorization:"Bearer fixture-paired","content-type":"application/json",...(origin?{origin}:{})},
+        body:body===undefined?undefined:JSON.stringify(body)});
+    };
+    try {
+      const old = start(dir);
+      const content = {...bundle, lessons:[bundle.lessons[0], {...bundle.lessons[0],id:"chapter-two",title:"บทที่สอง"}]};
+      const uploaded = await old("POST","/api/classroom/import",{format:"json", contents:Buffer.from(JSON.stringify(content)).toString("base64"),confirm:true,request_id:"resume-fixture"});
+      expect(uploaded.status).toBe(201);
+      const rev = (await uploaded.json()).revision_id;
+      expect((await old("PUT",path,pick)).status).toBe(400); // draft
+      expect((await old("POST","/api/classroom/drafts/"+rev+"/publish",{})).status).toBe(200);
+      expect((await old("PUT",path,pick,"https://unrelated.example")).status).toBe(403);
+      expect((await old("PUT",path,{...pick,lesson:"bad"})).status).toBe(400);
+      expect((await old("PUT",path,pick)).status).toBe(200);
+      expect(JSON.parse(readFileSync(join(dir,".fieldbook-resume.json"),"utf8"))).toEqual({course:pick.course,lesson:pick.lesson});
+      const reopened = start(dir, "new-launch");
+      expect(await (await reopened("GET",path)).json()).toEqual({enabled:true,resume:{...pick,title:"บทที่สอง"}});
+      expect(await (await start(other)("GET",path)).json()).toEqual({enabled:true,resume:null});
+      // Offline full workspace copy, including hidden metadata, retains the pointer.
+      cpSync(dir,other,{recursive:true});
+      expect(await (await start(other,"copied-after-upgrade")("GET",path)).json()).toEqual({
+        enabled:true,resume:{...pick,title:"บทที่สอง"},
+      });
+      expect(await (await start(dir,"remote","192.0.2.3")("GET",path)).json()).toEqual({enabled:false,resume:null});
+      expect((await start(dir,"remote","192.0.2.3")("PUT",path,pick)).status).toBe(403);
+      expect((await reopened("POST","/api/classroom/trash/course/course-fixture",{trashed:true})).status).toBe(200);
+      expect(await (await reopened("GET",path)).json()).toEqual({enabled:true,resume:null});
+    } finally {
+      rmSync(dir,{recursive:true,force:true});
+      rmSync(other,{recursive:true,force:true});
+    }
+  });
 
   it("previews without writes, stages idempotently, publishes, tracks answers and links tasks", async () => {
     const { req }=setup();

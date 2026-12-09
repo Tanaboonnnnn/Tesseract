@@ -116,6 +116,8 @@ export type CourseDetail = Omit<CourseRevision, "published" | "previously_publis
 export type LessonOption = { ref: string; course: string; title: string; url: string };
 export type RelatedTask = { ref: string; project: string; projectTitle: string; title: string; status: string };
 export type CourseAttempt = { attempt_id: string; lesson_id: string; question_id: string; score: number | null };
+export type ClassroomResume = {course:string; lesson:string; title:string};
+export type ClassroomResumeState = {enabled:boolean; resume:ClassroomResume|null};
 export type CourseProgress = CourseAttempt & { revision_id: string; answer: string };
 
 export const api = {
@@ -136,6 +138,8 @@ export const api = {
   setMapFocus: (project: string, node: string | null) => request<ProjectMapView>("PUT", `/projects/${project}/map/focus`, { node }),
 
   newCourse: (title: string) => request<{ id: string }>("POST", "/learning", { title }),
+  classroomResume: () => request<ClassroomResumeState>("GET", "/classroom/resume"),
+  saveClassroomResume: (course: string, lesson: string) => request<ClassroomResumeState>("PUT", "/classroom/resume", {course, lesson}),
   publishedCourses: () => request<CourseRevision[]>("GET", "/classroom/published"),
   publishedCourse: (id: string) => request<CourseDetail>("GET", "/classroom/published/" + id),
   latestDraftReceipt: () => request<{status:"unknown"}|{status:"staged";revision_id:string}>("GET", "/classroom/latest-receipt"),

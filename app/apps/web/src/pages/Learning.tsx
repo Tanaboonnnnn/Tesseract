@@ -7,7 +7,7 @@ import { CourseActions, CourseDraftList } from "./Classroom.tsx";
 import { api } from "../lib/api.ts";
 import { useLayout } from "../lib/theme.ts";
 import { FieldbookCourseHero } from "../components/FieldbookCourseHero.tsx";
-import { mostRecentFieldbookCourse, usesReadingLayout } from "../lib/fieldbook-workspace.ts";
+import { usesReadingLayout } from "../lib/fieldbook-workspace.ts";
 
 const FILTERS = [
   { id: "all", label: "All" },
@@ -26,7 +26,7 @@ export function Learning() {
   return (
     <>
       <PageHeader title="Learning" subtitle={usesReadingLayout(layout)?"Return to a course or choose what to learn next.":undefined}/>
-      {usesReadingLayout(layout)&&courses.length>0&&<div className="mb-5"><FieldbookCourseHero course={mostRecentFieldbookCourse(courses)}/></div>}
+      {usesReadingLayout(layout)&&courses.length>0&&<div className="mb-5"><FieldbookCourseHero courses={courses}/></div>}
       <CourseActions />
       <div className="seg mb-5">
         {FILTERS.map((f) => (

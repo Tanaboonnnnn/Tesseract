@@ -10,7 +10,7 @@ import { useNow } from "../lib/now.ts";
 import { useLayout } from "../lib/theme.ts";
 import { REVIEW_REASON as REASON } from "../lib/labels.ts";
 import { FieldbookCourseHero } from "../components/FieldbookCourseHero.tsx";
-import { mostRecentFieldbookCourse, usesReadingLayout } from "../lib/fieldbook-workspace.ts";
+import { usesReadingLayout } from "../lib/fieldbook-workspace.ts";
 
 const SkillRadar = lazy(() => import("../components/SkillRadar.tsx").then((m) => ({ default: m.SkillRadar })));
 
@@ -56,7 +56,7 @@ function FieldbookHome({o}:{o:Overview}) {
   return <div className="fk-home">
     <PageHeader title="Your workspace" subtitle="Pick up where you left off, then plan what matters today."/>
     <div className="fk-columns">
-      <FieldbookCourseHero course={mostRecentFieldbookCourse(courses.data??[])}/>
+      <FieldbookCourseHero courses={courses.data??[]}/>
       <Today o={o}/>
     </div>
     <div className="fk-columns">

@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { seedClassroom, coursePath } from './classroom-fixture.mjs';
+import { seedClassroom, coursePath, olderCourseId, newerCourseId } from './classroom-fixture.mjs';
 import { probeClassroom } from './classroom-probe.mjs';
 
 assert.equal(process.platform,'win32','Requires Windows WebView2');
@@ -149,13 +149,20 @@ try {
     assert.equal(identity,(await json(origin+'/api/session')).desktop.launchId);
     return identity;
   }
+  const setFieldbook=()=>cdp.execute(()=>localStorage.setItem('sb-ui','fieldbook'));
+  const getContinue=()=>cdp.execute(()=>document.querySelector('[aria-label="Continue learning"] a')?.getAttribute('href'));
   const first=await launch();
+  await setFieldbook();
   const nav=await cdp.call('Page.navigate',{url:origin+coursePath});assert(!nav.errorText,nav.errorText);
   await until('lesson document',async()=>{
     try{return await cdp.execute(url=>location.href===url&&document.readyState==='complete',origin+coursePath);}
     catch(e){if(/context|navigat/i.test(e.message))return false;throw e;}
   });
   const result=await probeClassroom(cdp.execute);
+  await until('active lesson written to desktop workspace', async () => {
+    const saved=await json(origin+'/api/classroom/resume');
+    return saved.enabled&&saved.resume?.course===olderCourseId&&saved.resume?.lesson==='geometry';
+  });
   const version=await cdp.call('Browser.getVersion');
   const image=Buffer.from((await cdp.call('Page.captureScreenshot',{format:'png',fromSurface:true})).data,'base64');
   assert.equal(image.toString('hex',0,8),'89504e470d0a1a0a');assert(image.readUInt32BE(16)>100&&image.readUInt32BE(20)>100);
@@ -168,11 +175,23 @@ try {
   await until('graceful native Quit',()=>current.exitCode!==null);assert.equal(current.exitCode,0);
   await until('backend socket released after native Quit',()=>closedPort(appPort));
   await until('test debug socket released',()=>closedPort(debugPort));
-  const second=await launch();assert.notEqual(first,second);cdp.close();cdp=null;
+  const second=await launch();
+  assert.notEqual(first,second);
+  // Refresh after setting only the layout. The new WebView profile receives no legacy resume key.
+  assert.equal(await cdp.execute(()=>localStorage.getItem('tesseract:fieldbook:last-lesson')),null);
+  await setFieldbook();
+  const reloaded=await cdp.call('Page.navigate',{url:origin+'/?restart=1'});assert(!reloaded.errorText,reloaded.errorText);
+  const readContinue=async()=>{try{return await getContinue();}catch(e){if(/context|navigat/i.test(e.message))return null;throw e;}};
+  await until('Continue links to older course second chapter after native restart',async()=>await readContinue()===coursePath);
+  // Replace only the synthetic resume pointer with one to a deleted lesson, then reopen Home.
+  await fs.writeFile(path.join(data,'.fieldbook-resume.json'),JSON.stringify({course:olderCourseId,lesson:'deleted-fixture-lesson'}));
+  const stale=await cdp.call('Page.navigate',{url:origin+'/?restart=2'});assert(!stale.errorText,stale.errorText);
+  await until('stale resume selects a valid newer published course',async()=>await readContinue()==='/learning/classroom/'+newerCourseId);
+  cdp.close();cdp=null;
   assert(current.kill('SIGKILL'),'cannot crash owned shell');
   await until('backend socket released after shell crash',()=>closedPort(appPort));
   await until('test debug socket released after shell crash',()=>closedPort(debugPort));
-  console.log('PASS Windows native WebView2 fixture',JSON.stringify({os:os.version(),engine:version.product,lesson:coursePath,visual:result,configuredHwndOpacityAlpha:230,cleanQuit:true,reopen:true,crashRelease:true}));
+  console.log('PASS Windows native WebView2 fixture',JSON.stringify({os:os.version(),engine:version.product,lesson:coursePath,visual:result,configuredHwndOpacityAlpha:230,cleanQuit:true,reopen:true,resumedOlderSecondLesson:true,staleResumeFallback:true,crashRelease:true}));
 } catch(e) {primaryError=e;console.error('Owned shell diagnostics:',log);throw e;}
 finally {
   try {

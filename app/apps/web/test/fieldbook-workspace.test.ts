@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fieldbookPage } from "../src/lib/fieldbook-workspace.ts";
+import { fieldbookPage, fieldbookCourseLink, mostRecentFieldbookCourse } from "../src/lib/fieldbook-workspace.ts";
 import { parsePlaybackRate, remainingAfterPlayback, wallTimeAtRate } from "../src/components/visuals/playback-rate.ts";
 
 describe("Fieldbook workspace", () => {
@@ -9,6 +9,16 @@ describe("Fieldbook workspace", () => {
     expect(fieldbookPage("/skills")).toEqual({ title: "Skills", section: "progress", to: "/skills" });
     expect(fieldbookPage("/learning-other")).toEqual({ title: "Workspace", section: "workspace", to: "/" });
   });
+});
+
+it("prefers a validated desktop resume over a newer course and ignores unrelated or missing pointer", () => {
+  const a = {course_id:"course-a", created_at:"2026-11-01"};
+  const b = {course_id:"course-b", created_at:"2026-11-02"};
+  const pointer = {course:a.course_id,lesson:"chapter-two",title:"บทสอง"};
+  expect(mostRecentFieldbookCourse([b,a],pointer)).toBe(a);
+  expect(fieldbookCourseLink(a.course_id,pointer)).toEqual({to:"/learning/classroom/course-a#chapter-two",title:"บทสอง"});
+  expect(fieldbookCourseLink(b.course_id,pointer).to).toBe("/learning/classroom/course-b");
+  expect(mostRecentFieldbookCourse([b,a],null)).toBe(b);
 });
 
 describe("playback rate", () => {

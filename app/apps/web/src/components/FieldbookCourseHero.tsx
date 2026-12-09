@@ -1,9 +1,13 @@
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
-import { type CourseRevision } from "../lib/api.ts";
-import { fieldbookCourseLink } from "../lib/fieldbook-workspace.ts";
+import { api, type CourseRevision } from "../lib/api.ts";
+import { fieldbookCourseLink, mostRecentFieldbookCourse } from "../lib/fieldbook-workspace.ts";
 
-export function FieldbookCourseHero({course}:{course?: CourseRevision}) {
-  const saved = course ? fieldbookCourseLink(course.course_id) : undefined;
+export function FieldbookCourseHero({courses}:{courses:readonly CourseRevision[]}) {
+  const {data} = useQuery({queryKey:["classroom-resume"],queryFn:api.classroomResume});
+  const pointer = data?.enabled ? data.resume : undefined; // legacy browser remains localStorage-backed
+  const course = mostRecentFieldbookCourse(courses, pointer);
+  const saved = course ? fieldbookCourseLink(course.course_id, pointer) : undefined;
   return <section className="fk-feature" aria-label="Continue learning">
     <p className="fk-label">Continue learning</p>
     <h2>{course?.title ?? "Your learning library"}</h2>

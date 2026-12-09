@@ -27,13 +27,11 @@ function lastLesson():Resume|null {
     return value&&typeof value.course==="string"&&typeof value.lesson==="string"&&typeof value.title==="string"?value:null;
   } catch { return null; }
 }
-export function mostRecentFieldbookCourse<T extends {course_id:string; created_at:string}>(courses:readonly T[]):T|undefined {
-  const last=lastLesson();
+export function mostRecentFieldbookCourse<T extends {course_id:string; created_at:string}>(courses:readonly T[], last:Resume|null=lastLesson()):T|undefined {
   return courses.find(c=>c.course_id===last?.course)??[...courses].sort((a,b)=>b.created_at.localeCompare(a.created_at))[0];
 }
-export function fieldbookCourseLink(course:string) {
+export function fieldbookCourseLink(course:string,last:Resume|null=lastLesson()) {
   const to="/learning/classroom/"+encodeURIComponent(course);
-  const last=lastLesson();
   return last?.course===course?{to:to+"#"+encodeURIComponent(last.lesson),title:last.title}:{to,title:undefined};
 }
 

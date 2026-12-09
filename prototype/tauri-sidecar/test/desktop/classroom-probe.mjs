@@ -31,7 +31,7 @@ export async function probeClassroom(execute){
     const lift=document.querySelector('[aria-label="Isometric lift"]');
     lift.scrollIntoView({block:'center'}); lift.querySelector('.tess-scene-step').click();
   });
-  const before=await execute(()=>document.querySelector('[data-iso-entity="load"] polygon').getAttribute('points'));
+  const before=await execute(()=>document.querySelector('[aria-label="Isometric lift"] [data-iso-entity="load"] polygon').getAttribute('points'));
   await execute(()=>document.querySelectorAll('[aria-label="Isometric lift"] .tess-scene-step')[2].click());
   const after=await until('load polygon changes projection in the last step',()=>execute(prev=>{
     const lift=document.querySelector('[aria-label="Isometric lift"]');

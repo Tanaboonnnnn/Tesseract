@@ -182,26 +182,38 @@ export function RelatedTasks({id}: {id:string}) {
   </section>;
 }
 
+// Serialize lesson changes within the desktop window so a slower save for an
+// earlier chapter cannot overwrite a more recent navigation.
+let resumeWrites: Promise<unknown> = Promise.resolve();
 export function ClassroomPage({draft=false}:{draft?:boolean}) {
   const [layout]=useLayout();
   const {id=""} = useParams();
   const query = useQuery({queryKey:[draft?"classroom-draft":"classroom-course",id],queryFn:()=>draft?api.courseDraft(id):api.publishedCourse(id)});
   const { hash, search } = useLocation();
+  const qc=useQueryClient();
+  const resumeEnabled=useQuery({queryKey:["classroom-resume"],queryFn:api.classroomResume}).data?.enabled;
   const requested = new URLSearchParams(search).get("tab");
   const tab = requested === "lab" || requested === "check" ? requested : "learn";
   useEffect(()=>{
     if(draft||!usesReadingLayout(layout)||!query.data)return;
     const lessons=query.data.bundle.lessons;
     const lesson=lessons.find(l=>l.id===hash.slice(1))??lessons[0];
-    if(lesson) rememberFieldbookLesson({course:query.data.course_id,lesson:lesson.id,title:classroomTitle(lesson.title)});
-  },[draft,layout,query.data,hash]);
+    if (!lesson) return;
+    const course = query.data.course_id;
+    rememberFieldbookLesson({course,lesson:lesson.id,title:classroomTitle(lesson.title)});
+    if (resumeEnabled) {
+      resumeWrites = resumeWrites.then(async () => {
+        const state = await api.saveClassroomResume(course, lesson.id);
+        qc.setQueryData(["classroom-resume"], state);
+      }).catch(() => { /* never disrupt an open lesson; a later visit can retry */ });
+    }
+  },[draft,layout,query.data,hash,resumeEnabled,qc]);
   const revision = query.data?.revision_id ?? "";
   const progress = useQuery({
     queryKey:["classroom-progress",id,revision],
     queryFn:()=>api.courseProgress(id,revision),
     enabled:!draft && tab==="check" && !!revision,
   });
-  const qc=useQueryClient();
   const nav=useNavigate();
   const action=useMutation({
     mutationFn:(mode:"publish"|"restore")=>api.makeCourseCurrent(id,mode),
