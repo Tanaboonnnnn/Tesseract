@@ -15,7 +15,9 @@ vi.mock("node:fs",async(importOriginal)=>{
 let root="",src="",dst="";
 const NOTE="notes/why-typescript-monorepo.md", golden=fs.readFileSync(new URL("../../../../prototype/tauri-sidecar/test/migration/rc3-classroom.sql",import.meta.url),"utf8");
 beforeEach(()=>{
-  root=fs.mkdtempSync(path.join(os.tmpdir(),"private-transaction-fixture-"));src=path.join(root,"old");dst=path.join(root,"stage");
+  // The native handoff sends physical paths; Windows runner TEMP may be a DOS short spelling.
+  const physicalTemp=fs.realpathSync.native(os.tmpdir());
+  root=fs.mkdtempSync(path.join(physicalTemp,"private-transaction-fixture-"));src=path.join(root,"old");dst=path.join(root,"stage");
   fs.cpSync(new URL("../../../fixtures/sample-data/",import.meta.url),src,{recursive:true});fs.mkdirSync(path.join(src,".classroom"));
   const db=new DatabaseSync(path.join(src,".classroom/classroom.sqlite"));try{db.exec(golden);}finally{db.close();}
 });

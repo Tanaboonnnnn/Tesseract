@@ -22,7 +22,9 @@ const put=(rel:string,value:string|Buffer)=>{const file=path.join(source,rel);fs
 const tree=(root:string,p=""):Array<[string,string]>=>fs.readdirSync(path.join(root,p),{withFileTypes:true}).sort((a,b)=>a.name<b.name?-1:1).flatMap(e=>{
   const r=p?p+"/"+e.name:e.name;return e.isDirectory()?tree(root,r):[[r,hash(get(root,r))] as [string,string]];});
 beforeEach(()=>{
-  tmp=fs.mkdtempSync(path.join(os.tmpdir(),"tesseract-synthetic-import-test-"));source=path.join(tmp,"เก่า data");dest=path.join(tmp,"new เท่านั้น");
+  // The native handoff sends physical paths; Windows runner TEMP may be a DOS short spelling.
+  const physicalTemp=fs.realpathSync.native(os.tmpdir());
+  tmp=fs.mkdtempSync(path.join(physicalTemp,"tesseract-synthetic-import-test-"));source=path.join(tmp,"เก่า data");dest=path.join(tmp,"new เท่านั้น");
   fs.cpSync(sourceFixture,source,{recursive:true});fs.mkdirSync(path.join(source,".classroom"));edit(golden);
   put(receipt,JSON.stringify({course:"net-demo",lesson:"routing"}));
 });
