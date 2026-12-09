@@ -38,18 +38,37 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup override set stable
           rustc --version
+      - name: Install workspace dependencies
+        id: deps
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+      - name: Workspace typecheck
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        working-directory: app
+        run: npm run typecheck
       - name: Workspace tests
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         working-directory: app
         shell: bash
         run: |
-          npm ci --no-audit --no-fund
-          npm run typecheck
+          # Keep native DPAPI tests enabled; avoid concurrently launching PowerShell
+          # from multiple Vitest files on the Windows runner.
+          if [ "$RUNNER_OS" = Windows ]; then
+            export VITEST_MAX_WORKERS=1
+          fi
           npm test
       - name: Build and stage portable runtime
+        id: stage
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         run: node prototype/tauri-sidecar/stage.mjs
       - name: Clean-PATH packaged backend
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         run: node prototype/tauri-sidecar/test/backend-smoke.mjs prototype/tauri-sidecar/src-tauri/staged
+      - name: Preserve legacy courses on a disposable workspace copy
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        run: node prototype/tauri-sidecar/test/migration/workspace-copy-smoke.mjs
       - name: Owned-process cleanup and stdio
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         shell: bash
         run: |
           root=prototype/tauri-sidecar/src-tauri
@@ -58,14 +77,17 @@ jobs:
           else
             python3 "$root/../launcher/smoke.py" "$root/binaries/tesseract-sidecar-x86_64-unknown-linux-gnu" "$root/staged/node/node"
           fi
-      - name: Build native debug shell and run shell unit tests
+      - name: Build native debug shell
+        id: native
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         working-directory: prototype/tauri-sidecar/src-tauri
-        shell: bash
-        run: |
-          cargo build --locked
-          cargo test --locked
+        run: cargo build --locked
+      - name: Shell unit tests
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        working-directory: prototype/tauri-sidecar/src-tauri
+        run: cargo test --locked
       - name: Ubuntu native WebKit window and crash containment
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.native.outcome == 'success' }}
         run: xvfb-run -a dbus-run-session -- node prototype/tauri-sidecar/test/desktop/ubuntu-shell-smoke.mjs
       - name: Scope of this run
         if: always()

@@ -195,7 +195,23 @@ describe("local Streamable HTTP MCP", () => {
     expect((await send("[]")).status).toBe(400);
     expect((await send(body, { "Mcp-Session-Id": "no-session" })).status).toBe(400);
     expect((await send(body, { "Content-Type": "text/plain" })).status).toBe(415);
-    expect((await send(" ".repeat(1024 * 1024 + 1))).status).toBe(413);
+    // Verify that an oversized declaration is rejected before uploading any bytes.
+    // Uploading while the server closes the unread request can race a TCP reset.
+    const declared = await new Promise<number | undefined>((resolve, reject) => {
+      const req = request(url, {
+        method: "POST",
+        agent: false,
+        headers: { ...headers, "Content-Length": 1024 * 1024 + 1 },
+      }, (res) => {
+        res.resume();
+        res.once("end", () => resolve(res.statusCode));
+        res.once("error", reject);
+      });
+      req.once("error", reject);
+      req.setTimeout(3_000, () => req.destroy(new Error("No HTTP response to oversized Content-Length")));
+      req.end();
+    });
+    expect(declared, "oversized declared Content-Length").toBe(413);
     const chunked = await new Promise<number | undefined>((resolve, reject) => {
       const req = request(url, { method: "POST", headers }, (res) => {
         res.resume();

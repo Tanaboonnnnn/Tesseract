@@ -19,6 +19,9 @@ const winScript = (encrypt: boolean) =>
 function run(command: string, args: string[], input?: string): string {
   const res = spawnSync(command, args, { input, encoding: "utf8", windowsHide: true, timeout: 4_000, maxBuffer: 16_384 });
   // Do not expose subprocess errors or stdout/stderr on failure; they may contain secret-bearing text.
+  if ((res.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+    throw new Error("The operating system credential store timed out. Try again.");
+  }
   if (res.status !== 0 || res.error) throw fail();
   return res.stdout;
 }

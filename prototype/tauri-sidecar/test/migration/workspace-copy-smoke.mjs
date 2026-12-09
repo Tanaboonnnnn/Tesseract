@@ -1,0 +1,170 @@
+// Offline prototype regression, not a user-data migration utility. All data paths are owned temp dirs.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const resources = path.resolve(import.meta.dirname, '../../src-tauri/staged');
+const win = process.platform === 'win32';
+const runtime = path.join(resources, 'node', win ? 'node.exe' : 'node');
+const server = path.join(resources, 'backend/server.mjs');
+await Promise.all([runtime, server].map(p => fs.access(p)));
+const root = await fs.mkdtemp(path.join(tmpdir(), 'p5 migrate ทดสอบ '));
+const old = path.join(root, 'old installation', 'data'), candidate = path.join(root, 'new workspace');
+const home = path.join(root, 'synthetic profile'), empty = path.join(root, 'empty PATH');
+const sql = await fs.readFile(new URL('rc3-classroom.sql', import.meta.url), 'utf8');
+const dbName = p => path.join(p, '.classroom', 'classroom.sqlite');
+const sha = b => createHash('sha256').update(b).digest('hex');
+
+async function tree(dir, prefix = '') {
+  let out = [];
+  for (const e of await fs.readdir(path.join(dir, prefix), { withFileTypes: true })) {
+    const name = prefix ? prefix + '/' + e.name : e.name;
+    if (e.isDirectory()) { out.push([name + '/', '']); out.push(...await tree(dir, name)); }
+    else { assert.ok(e.isFile(), 'fixture must not contain links or special files'); out.push([name, sha(await fs.readFile(path.join(dir, name)))]); }
+  }
+  return out.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+}
+
+function inspect(dir) {
+  // readOnly is essential: a missing Classroom database must NOT be created or treated as empty.
+  const db = new DatabaseSync(dbName(dir), { readOnly: true });
+  try {
+    assert.deepEqual(db.prepare('PRAGMA integrity_check').all().map(r => r.integrity_check), ['ok']);
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+    const tables = ['revisions','published','history','attempts','journal'];
+    return Object.fromEntries(tables.map(t => [t, db.prepare('SELECT rowid AS fixture_rowid, * FROM ' + t + ' ORDER BY rowid').all()]));
+  } finally { db.close(); }
+}
+
+async function proveEqual(from, to) {
+  assert.deepEqual(inspect(to), inspect(from), 'Classroom rows or content differ');
+  assert.deepEqual(await tree(to), await tree(from), 'workspace bytes or directory layout differ');
+}
+
+// Detect the case prior progress cannot be recovered from the pre-upgrade snapshot.
+// Only the caller's all-new temp directories can reach here. There is no live rollback/file overwrite.
+function mayReturnToPriorSnapshot(originalState, activeState) {
+  return JSON.stringify(originalState) === JSON.stringify(activeState);
+}
+async function state(dir) { return { rows: inspect(dir), files: await tree(dir) }; }
+
+async function exerciseStagedSidecar(dir, operation) {
+  const reserve = createServer();
+  await new Promise((resolve,reject) => { reserve.once('error',reject); reserve.listen(0,'127.0.0.1',resolve); });
+  const port = reserve.address().port;
+  await new Promise(resolve => reserve.close(resolve));
+  const launchId = randomUUID(), origin = 'http://127.0.0.1:' + port;
+  const env = { PATH:empty, HOME:home, USERPROFILE:home, APPDATA:home, LOCALAPPDATA:home,
+    XDG_DATA_HOME:home, XDG_CONFIG_HOME:home, TEMP:root, TMP:root, TMPDIR:root,
+    ...(win ? { SystemRoot:process.env.SystemRoot, WINDIR:process.env.WINDIR } : {}),
+    TESSERACT_LAUNCH_ID:launchId, TESSERACT_SUPERVISED:'1',
+    TESSERACT_WEB_DIR:path.join(resources, 'web'), TESSERACT_MCP_ENTRY:path.join(resources, 'backend/mcp-stdio.mjs') };
+  const child = spawn(runtime,[server,'--desktop','--data',dir,'--port',String(port)],{env,cwd:home,windowsHide:true,stdio:['pipe','ignore','pipe']});
+  let diagnostic = '';
+  child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk.toString()).slice(-1400); });
+  child.stdin.on('error', () => {});
+  const done = new Promise((res,rej) => { child.once('error',rej); child.once('close',res); });
+  done.catch(() => {});
+  const request = async (endpoint, body) => {
+    const r = await fetch(origin+'/api/'+endpoint,{redirect:'error',signal:AbortSignal.timeout(2500),
+      ...(body ? {method:'POST', headers:{'content-type':'application/json',origin},body:JSON.stringify(body)} : {})});
+    assert.ok(r.ok, endpoint + ': HTTP ' + r.status); return r.json();
+  };
+  let ready = false;
+  try {
+    for (let i=0; i<100; i++) {
+      if (child.exitCode !== null || child.signalCode) throw new Error('Sidecar exited: '+diagnostic);
+      let session;
+      try { session = await request('session'); } catch { await sleep(50); continue; }
+      assert.equal(session.desktop?.launchId, launchId, 'unexpected process on port');
+      ready = true; break;
+    }
+    assert.ok(ready, 'Owned sidecar did not start: '+diagnostic);
+    await operation(request);
+  } finally {
+    if (child.exitCode === null && !child.signalCode) child.stdin.end('QUIT\n');
+    const deadline = setTimeout(() => child.kill('SIGKILL'), 6000);
+    try { assert.equal(await done,0,'sidecar did not quit cleanly: '+diagnostic); }
+    finally { clearTimeout(deadline); }
+  }
+}
+
+try {
+  await Promise.all([home,empty,path.dirname(dbName(old)),path.join(old,'notes'),path.join(old,'.activity'),path.join(old,'inbox'),path.join(old,'attachments')].map(d => fs.mkdir(d,{recursive:true})));
+  const seed = new DatabaseSync(dbName(old)); try { seed.exec(sql); } finally { seed.close(); }
+  await fs.writeFile(path.join(old,'notes/first-note.md'),'---\nid: first-note\ntitle: Fixture note\ntype: note\ntags: []\nlinks: []\ncreated: 2026-01-01\nupdated: 2026-01-01\n---\n\nบันทึกจำลอง\n');
+  await fs.writeFile(path.join(old,'.activity/log.jsonl'),'');
+  await fs.writeFile(path.join(old,'inbox/idea.txt'),'Thai fixture: ไอเดีย');
+  await fs.writeFile(path.join(old,'attachments/แผนภาพ.bin'),Buffer.from([0x00,0xff,0x12]));
+  const original = await state(old);
+  const row = key => { const r = original.rows.revisions.find(r => r.request_id === key); assert.ok(r,key); return r; };
+  const previous = row('net-r1'), current = row('net-r2'), draft = row('net-r3'), neverPublished = row('draft-r1');
+  assert.equal(original.rows.published.length,2);
+  assert.equal(original.rows.revisions.length,6);
+  assert.equal(original.rows.attempts.length,1);
+  assert.equal(original.rows.history.length,4);
+  assert.ok(original.rows.journal.length >= 5);
+
+  // No writers exist: this test seeded and closed the only DB in its private temp directory.
+  await fs.cp(old, candidate,{recursive:true,errorOnExist:true,force:false});
+  await proveEqual(old,candidate);
+  // Adversarial controls: same item count with an altered unpublished revision title; missing DB; non-DB file mismatch.
+  const damaged = path.join(root,'damaged copy');
+  await fs.cp(candidate,damaged,{recursive:true});
+  const changed = new DatabaseSync(dbName(damaged));
+  try { changed.prepare("UPDATE revisions SET title='unexpected change' WHERE revision_id=?").run(draft.revision_id); }
+  finally { changed.close(); }
+  await assert.rejects(proveEqual(old,damaged), /Classroom rows/);
+  await fs.unlink(dbName(damaged)); assert.throws(()=>inspect(damaged)); await assert.rejects(fs.access(dbName(damaged)));
+  await fs.writeFile(path.join(candidate,'attachments/แผนภาพ.bin'),Buffer.from([0xff,0x00,0x12]));
+  await assert.rejects(proveEqual(old,candidate), /workspace bytes/);
+  await fs.copyFile(path.join(old,'attachments/แผนภาพ.bin'),path.join(candidate,'attachments/แผนภาพ.bin'));
+
+  assert.ok(mayReturnToPriorSnapshot(original,await state(candidate)));
+  const newAttempt = 'after-switch-answer';
+  await exerciseStagedSidecar(candidate,async req => {
+    const published = await req('classroom/published');
+    assert.deepEqual(published.map(x=>[x.course_id,x.revision_id]).sort(),original.rows.published.map(x=>[x.course_id,x.revision_id]).sort());
+    const drafts = await req('classroom/drafts');
+    assert.deepEqual(drafts.map(x=>x.revision_id).sort(),original.rows.revisions.map(x=>x.revision_id).sort());
+    for (const rev of [draft,neverPublished,previous]) {
+      const exposed = await req('classroom/drafts/'+rev.revision_id); assert.deepEqual(exposed.bundle,JSON.parse(rev.body));
+    }
+    const opened = await req('classroom/published/net-demo'); assert.deepEqual(opened.bundle,JSON.parse(current.body));
+    const iso = (await req('classroom/published/cloud-demo')).bundle;
+    assert.deepEqual(iso,JSON.parse(row('cloud-r2-v2').body));
+    assert.equal(iso.schema_version,2); assert.equal(iso.lessons[0].blocks[1].visual.type,'iso');
+    assert.equal(iso.lessons[0].labs[0].title,'Offline inspection');
+    const progress = await req('classroom/published/net-demo/progress?revision='+current.revision_id);
+    assert.equal(progress.length,1); assert.equal(progress[0].attempt_id,'prior-answer'); assert.equal(progress[0].revision_id,previous.revision_id);
+    assert.equal(progress[0].score,1); assert.equal(progress[0].answer,'[0]');
+    assert.match(JSON.stringify(await req('notes/first-note')),/บันทึกจำลอง/);
+    await req('classroom/published/net-demo/attempts',{revision_id:current.revision_id,attempt_id:newAttempt,lesson_id:'routing',question_id:'next-hop',answer:[1]});
+  });
+  await exerciseStagedSidecar(candidate,async req => {
+    const attempts=await req('classroom/published/net-demo/attempts');
+    assert.ok(attempts.some(r=>r.attempt_id===newAttempt && r.score===0 && r.answer==='[1]'));
+  });
+  const active=await state(candidate);
+  assert.equal(mayReturnToPriorSnapshot(original,active),false,'must not silently switch away from new work');
+  // Recording one attempt must not silently drop/change unrelated rows or workspace files.
+  for (const t of ['published','history','journal','revisions']) assert.deepEqual(active.rows[t],original.rows[t]);
+  assert.deepEqual(active.rows.attempts.filter(a=>a.attempt_id!==newAttempt),original.rows.attempts);
+  assert.equal(active.rows.attempts.length,original.rows.attempts.length+1);
+  const nonDb = files => files.filter(([name])=>name!=='.classroom/classroom.sqlite');
+  assert.deepEqual(nonDb(active.files),nonDb(original.files));
+  assert.deepEqual(await state(old),original,'original workspace must remain untouched');
+  // Explicitly prove recovery of BOTH histories while retaining the current active workspace.
+  const savedLatest=path.join(root,'recovery after new work');
+  await fs.cp(candidate,savedLatest,{recursive:true,errorOnExist:true,force:false});
+  await proveEqual(candidate,savedLatest);
+  assert.ok(inspect(savedLatest).attempts.some(r=>r.attempt_id===newAttempt));
+  assert.ok(inspect(old).attempts.some(r=>r.attempt_id==='prior-answer'));
+  console.log('PASS: frozen RC3 workspace, whole-tree offline copy + negative controls, staged app reads courses/drafts/note/progress, persists new attempt after restart, separate old/new recovery snapshots.');
+} finally { await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150}); }

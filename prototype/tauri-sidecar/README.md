@@ -36,6 +36,13 @@ tesseract-sidecar[.exe] mcp-stdio --resources "<absolute p5>" --data "<test copy
 ## Test layers and release gates
 
 - Run `node prototype/tauri-sidecar/test/backend-smoke.mjs prototype/tauri-sidecar/src-tauri/staged` for the packaged backend (the test removes Node from the child PATH).
+- Run `node prototype/tauri-sidecar/test/migration/workspace-copy-smoke.mjs` after staging. This rehearses a frozen RC3-format fixture, not an upgrade of user data or active-writer detection.
 - Run `node prototype/tauri-sidecar/test/integration/protocol-regression.mjs` for mock/loopback integration checks and `launcher/smoke.py` for launcher-owned process fixtures. These are not proof of installed desktop behavior.
 - Follow [desktop-validation.md](desktop-validation.md) on actual Windows 11 and Ubuntu x64. Measure separately: staged bytes, native bundle bytes when available, verified backend readiness, first usable scene, and idle process memory. The startup `--opacity` flag does not replace the existing in-app slider.
 - Do not close #5 until clean-boot, lifecycle, ISO rendering/palettes and actual OS measurements are collected on both target platforms. Missing native data is a gap, not a reason by itself to switch to Node SEA.
+
+## Course-preservation gate for #2 / #5
+
+Before considering a real upgrade: keep the old program and workspace intact, quiesce both its GUI and any independent MCP writer, and make a full offline copy including hidden entries and SQLite companions. The legacy ZIP export is not a complete Classroom backup. Reject a missing or unreadable Classroom database instead of accepting an empty classroom. Check stable course and revision IDs, unpublished drafts, lesson content, quiz attempts, and workspace assets; verify database integrity as well as what opens in the UI.
+
+Keep the canonical workspace path only when format compatibility has been verified. A Windows Local MCP identity may depend on the path and account; browser-local “last lesson” and OAuth settings are not part of the course database. Test those separately. If the new version has accepted any writes, keep that newer copy before rolling back; never overwrite it with the old snapshot. Do not change or re-pair live integrations as part of this prototype.
