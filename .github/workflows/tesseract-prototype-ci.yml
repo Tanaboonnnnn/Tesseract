@@ -96,8 +96,18 @@ jobs:
       - name: Ubuntu native Classroom visual fixture
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.native.outcome == 'success' && steps.webkit_driver.outcome == 'success' }}
         run: xvfb-run -a dbus-run-session -- node prototype/tauri-sidecar/test/desktop/ubuntu-classroom.mjs
-      - name: Windows native WebView2 Classroom visual and lifecycle fixture
+      - name: Verify normal Windows prototype rejects the QA switch
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.native.outcome == 'success' }}
+        working-directory: prototype/tauri-sidecar/src-tauri
+        run: |
+          node -e "const r = require('node:child_process').spawnSync('.\\target\\debug\\tesseract-prototype.exe', ['--qa-webview-port', '49152'], { encoding:'utf8', timeout:5000 }); if(r.error || r.status !== 1 || !r.stderr.includes('unknown argument')) throw Error('Normal prototype accepted a debug-only switch or did not launch');"
+      - name: Build Windows debug-only WebView QA harness
+        id: windows_qa
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.native.outcome == 'success' }}
+        working-directory: prototype/tauri-sidecar/src-tauri
+        run: cargo build --locked --features qa-webview
+      - name: Windows native WebView2 Classroom visual and lifecycle fixture
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.windows_qa.outcome == 'success' }}
         run: node prototype/tauri-sidecar/test/desktop/windows-webview-smoke.mjs
       - name: Scope of this run
         if: always()

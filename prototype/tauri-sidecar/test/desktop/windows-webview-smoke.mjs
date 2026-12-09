@@ -89,26 +89,34 @@ let current,cdp,log='',primaryError;
 try {
   await fs.access(exe); for(const d of [data,empty,temp])await fs.mkdir(d);
   await seedClassroom(data);
+  await fs.writeFile(path.join(data,".tesseract-prototype-webview-qa"),"",{flag:"wx"});
   const appPort=await freePort(); let debugPort=await freePort(); while(debugPort===appPort)debugPort=await freePort();
   const origin='http://127.0.0.1:'+appPort;
   const cdpOrigin='http://127.0.0.1:'+debugPort;
   const env={PATH:empty,TEMP:temp,TMP:temp,TMPDIR:temp,HOME:scratch,USERPROFILE:scratch,
-    LOCALAPPDATA:path.join(scratch,'local'),APPDATA:path.join(scratch,'roaming'),
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-address=127.0.0.1 --remote-debugging-port='+debugPort};
+    LOCALAPPDATA:path.join(scratch,'local'),APPDATA:path.join(scratch,'roaming')};
   for(const key of ['SystemRoot','WINDIR','ProgramFiles','ProgramFiles(x86)','ProgramW6432','ProgramData','ComSpec','PATHEXT'])if(process.env[key])env[key]=process.env[key];
   for(const d of [env.LOCALAPPDATA,env.APPDATA])await fs.mkdir(d);
   async function launch() {
     log='';
-    const child=spawn(exe,['--data',data,'--profile-dir',profile,'--port',String(appPort),'--opacity','90'],{cwd:scratch,env,stdio:['ignore','ignore','pipe']});
+    const child=spawn(exe,['--data',data,'--profile-dir',profile,'--port',String(appPort),'--opacity','90','--qa-webview-port',String(debugPort)],{cwd:scratch,env,stdio:['ignore','ignore','pipe']});
     let err; child.once('error',e=>{err=e;}); child.stderr.on('data',b=>{log=(log+b).slice(-5000);});
     current=child;
-    const target=await until('owned WebView2 page (check Evergreen runtime and desktop session)',async()=>{
+    let diagnostic='waiting for shell';
+    const target=await until('owned WebView2 page',async()=>{
       if(err)throw err;
       if(child.exitCode!==null||child.signalCode!==null)throw Error('Tauri exited before WebView2: '+log);
       if(!/verified_session_ms=\d+/.test(log))return false;
-      const rows=await json(cdpOrigin+'/json/list').catch(()=>[]);
-      return rows.find(t=>t.type==='page'&&t.url===origin+'/');
-    },60000);
+      try {
+        const rows=await json(cdpOrigin+'/json/list');
+        assert(Array.isArray(rows),'unexpected DevTools target discovery response');
+        diagnostic='DevTools reachable; '+rows.length+' targets, '+rows.filter(t=>t.type==='page').length+' page targets';
+        return rows.find(t=>t.type==='page'&&t.url===origin+'/');
+      } catch(e) {
+        diagnostic='DevTools unavailable ('+(e.cause?.code??e.name)+')';
+        return false;
+      }
+    },60000).catch(e=>{throw Error(e.message+'; '+diagnostic,{cause:e});});
     const ws=new URL(target.webSocketDebuggerUrl);
     assert.equal(ws.protocol,'ws:');assert(['127.0.0.1','localhost'].includes(ws.hostname));assert.equal(ws.port,String(debugPort));
     assert.equal(ws.username+ws.password+ws.search+ws.hash,'');assert(ws.pathname.startsWith('/devtools/page/'));

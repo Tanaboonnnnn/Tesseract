@@ -2,6 +2,9 @@
 name = "tesseract-prototype"
 version = "0.6.8-rc.3"
 edition = "2021"
+[features]
+# Only used in the disposable Windows desktop CI, never in normal builds.
+qa-webview = []
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 [dependencies]

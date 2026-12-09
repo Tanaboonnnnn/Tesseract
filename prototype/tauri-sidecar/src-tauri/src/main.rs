@@ -48,6 +48,8 @@ struct Opts {
     profile: Option<PathBuf>,
     port: Option<u16>,
     opacity: Option<u8>,
+    #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
+    qa_webview_port: Option<u16>,
 }
 fn opts() -> Result<Opts> {
     let mut o = Opts::default();
@@ -59,11 +61,28 @@ fn opts() -> Result<Opts> {
             Some("--data") => o.data = Some(v.into()),
             Some("--port") => o.port = Some(v.to_str().ok_or("invalid port")?.parse()?),
             Some("--opacity") => o.opacity = Some(v.to_str().ok_or("invalid opacity")?.parse()?),
+            #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
+            Some("--qa-webview-port") if o.qa_webview_port.is_none() => {
+                o.qa_webview_port = Some(v.to_str().ok_or("invalid QA WebView port")?.parse()?);
+            }
             _ => return Err("unknown argument".into()),
         }
     }
     if o.port == Some(0) || matches!(o.opacity, Some(0 | 101..=255)) {
         return Err("invalid port or opacity".into());
+    }
+    #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
+    if let Some(p) = o.qa_webview_port {
+        if p < 1024
+            || o.port.is_none()
+            || o.port == Some(p)
+            || o.data.is_none()
+            || o.profile.is_none()
+        {
+            return Err(
+                "QA WebView requires separate explicit fixture directories and ports".into(),
+            );
+        }
     }
     Ok(o)
 }
@@ -255,6 +274,13 @@ fn run() -> Result<()> {
             let prospective_profile = o.profile.as_deref().unwrap_or(default_profile.as_path());
             distinct_fixtures(data, prospective_profile)?;
             let data = fixture_dir(data, ".tesseract-prototype-workspace")?;
+            #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
+            if o.qa_webview_port.is_some() {
+                let marker = data.join(".tesseract-prototype-webview-qa");
+                if !fs::symlink_metadata(marker).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                    return Err("QA WebView requires a dedicated synthetic fixture marker".into());
+                }
+            }
             let ws = data.to_str().ok_or("non-UTF-8 workspace path")?;
             let key = if cfg!(windows) {
                 ws.to_lowercase()
@@ -372,7 +398,7 @@ fn run() -> Result<()> {
             let expected = url.origin();
             let owner = Arc::new(Mutex::new(Some(lease)));
             let nav_owner = owner.clone();
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("Tesseract Prototype")
                 .inner_size(1200., 800.)
                 .data_directory(temporary.path().join("webview-profile"))
@@ -395,8 +421,21 @@ fn run() -> Result<()> {
                         system_browser(url);
                     }
                     tauri::webview::NewWindowResponse::Deny
-                })
-                .build()?;
+                });
+            // Explicit WebView2 API options for a test-only binary; current
+            // elevated runners ignore environment-based debugging arguments.
+            #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
+            let builder = if let Some(debug_port) = o.qa_webview_port {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, debug_port))
+                    .map_err(|e| format!("QA WebView loopback port unavailable: {e}"))?;
+                drop(listener);
+                builder.additional_browser_args(&format!(
+                    "--remote-debugging-address=127.0.0.1 --remote-debugging-port={debug_port}"
+                ))
+            } else {
+                builder
+            };
+            let window = builder.build()?;
             if let Some(level) = o.opacity {
                 opacity(&window, level)?;
             }
