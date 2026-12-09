@@ -178,8 +178,11 @@ try {
         const progress=await read('classroom/published/net-demo/progress?revision='+current.revision_id);
         // listProgress exposes the latest answer for a question. Its prior
         // revision row must still exist, although it is superseded in this view.
-        assert.ok(progress.some(r=>r.attempt_id===(expectNew?newAttempt:'prior-answer')));
-        assert.equal(progress.some(r=>r.attempt_id===newAttempt),expectNew);
+        assert.deepEqual(progress.map(r=>[r.attempt_id,r.revision_id,r.lesson_id,r.question_id,r.answer,r.score]),[
+          expectNew
+            ? [newAttempt,current.revision_id,'routing','next-hop','[1]',0]
+            : ['prior-answer',previous.revision_id,'routing','next-hop','[0]',1],
+        ],'RC3 must return exactly the expected answer, score and source revision');
         assert.ok(inspect(dir).attempts.some(r=>r.attempt_id==='prior-answer'));
         assert.match(JSON.stringify(await read('notes/first-note')),/บันทึกจำลอง/);
       });

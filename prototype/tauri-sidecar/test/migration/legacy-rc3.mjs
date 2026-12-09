@@ -18,7 +18,8 @@ export async function buildLegacyProbe(root) {
   const legacy=path.join(root,'rc3 source tree'), archive=path.join(root,'rc3-app.tar');
   await fs.mkdir(legacy);
   execFileSync('git',['archive','--format=tar','-o',archive,pin,'app'],{cwd:repo});
-  execFileSync('tar',['-xf',archive,'-C',legacy]);
+  // Relative paths avoid GNU tar interpreting a Windows drive colon as a remote archive.
+  execFileSync('tar',['-xf',path.basename(archive),'-C',path.basename(legacy)],{cwd:root});
   const cwd=path.join(legacy,'app');
   // The current and RC3 lockfile are identical; CI primes npm's dependency cache.
   // No lifecycle scripts or network are needed by the old TypeScript HTTP server.
