@@ -200,19 +200,60 @@ function Wait-Approval([string]$phase,[string]$kind,[string]$check,[bool]$enable
    throw
  }
 }
-function Select-Kind([ValidateSet('unknown','original')][string]$target) {
+function Ready-PreviewDocument([string]$folder) {
+ # Scope selection to the installed wizard's actual HTML document, not a desktop
+ # search, splash page, another WebView, or a previously selected source.
+ $filter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,
+   [Windows.Automation.ControlType]::Document)
+ $matches=@(foreach($doc in $window.FindAll([Windows.Automation.TreeScope]::Descendants,$filter)){
+   $field=Child $doc 'Or enter its full local path' ([Windows.Automation.ControlType]::Edit)
+   if($field -and (Child $doc 'Ready to import.') -and
+      $field.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq $folder){
+     $doc
+   }
+ })
+ if($matches.Count -gt 1){throw 'Refusing multiple ready native preview documents'}
+ if($matches.Count -eq 1){return $matches[0]}
+}
+function Select-Kind([ValidateSet('unknown','original')][string]$target,[string]$folder) {
  $label=if($target -eq 'unknown'){$kinds[3]}else{$kinds[1]}
- Activate-Window $h
- $radio=Find-Ctrl $label ([Windows.Automation.ControlType]::RadioButton)
- if(!$radio.Current.IsEnabled){throw 'Native provenance radio is disabled'}
- $radio.SetFocus()
- Wait-For ("named native provenance radio focus: "+$target) {
-   $item=Child $window $label ([Windows.Automation.ControlType]::RadioButton)
-   return $item -and $item.Current.HasKeyboardFocus -and !$item.Current.IsOffscreen -and
-      [TessFixtureInput]::GetForegroundWindow() -eq $h
- } 6|Out-Null
- # A real Space on the exactly named native radio; no direct UIA property mutation.
- Keys ' '
+ $trace=[ordered]@{choice=$target;readyPreviewDocument=$false;radioCount=0;radioEnabled=$false;
+   offscreen=$null;ownedForeground=$false;selectionPattern=$false;alreadySelected=$false}
+ try{
+   Activate-Window $h
+   $name=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$label)
+   $role=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,
+     [Windows.Automation.ControlType]::RadioButton)
+   $filter=[Windows.Automation.AndCondition]::new($name,$role)
+   $radio=Wait-For ('unique named native provenance radio: '+$target) {
+     $doc=Ready-PreviewDocument $folder
+     $trace.readyPreviewDocument=[bool]$doc
+     if(!$doc){return $null}
+     $items=$doc.FindAll([Windows.Automation.TreeScope]::Descendants,$filter)
+     $trace.radioCount=$items.Count
+     if($items.Count -gt 1){throw 'Refusing ambiguous native provenance choice'}
+     if($items.Count -eq 1){
+       $item=$items[0]
+       $trace.radioEnabled=$item.Current.IsEnabled
+       $trace.offscreen=$item.Current.IsOffscreen
+       if($trace.radioEnabled){return $item}
+     }
+   } 6
+   $trace.ownedForeground=[TessFixtureInput]::IsProcessWindow($h,$OwnedPid) -and [TessFixtureInput]::GetForegroundWindow() -eq $h
+   if(!$trace.ownedForeground){throw 'Provenance action lost the verified wizard'}
+   $selection=$null
+   $trace.selectionPattern=$radio.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$selection)
+   if(!$trace.selectionPattern){throw 'Named native provenance radio has no SelectionItem action'}
+   $trace.alreadySelected=$selection.Current.IsSelected
+   if($trace.alreadySelected){throw 'Provenance radio already selected before the expected user action'}
+   # WebView2's UIA radio Select invokes Chromium's normal accessibility default
+   # action (a click), without relying on keyboard focus or changing checked via DOM.
+   # Arm reads every radio again and requires the app to clear the prior checkbox.
+   $selection.Select()
+ }catch{
+   [Console]::Error.WriteLine(([pscustomobject]$trace|ConvertTo-Json -Compress))
+   throw
+ }
 }
 function Attest-OfflineOnce([string]$phase) {
  $c=Find-Ctrl 'I stopped all writers' ([Windows.Automation.ControlType]::CheckBox)
@@ -224,11 +265,11 @@ function Attest-OfflineOnce([string]$phase) {
 }
 function Arm([string]$source) {
  Wait-Approval 'preview not authorized' $kinds[0] 'Off' $false $source
- Select-Kind 'unknown'
+ Select-Kind 'unknown' $source
  Wait-Approval 'unknown selected before attestation' $kinds[3] 'Off' $false $source
  Attest-OfflineOnce 'unknown copy'
  Wait-Approval 'unknown attested but not authorized' $kinds[3] 'On' $false $source
- Select-Kind 'original'
+ Select-Kind 'original' $source
  Wait-Approval 'original must clear prior attestation' $kinds[1] 'Off' $false $source
  Attest-OfflineOnce 'verified original'
  Wait-Approval 'original newly authorized' $kinds[1] 'On' $true $source

@@ -33,14 +33,15 @@ def window(title, pid):
 def focus(w):
     run('wmctrl','-ia',w)
     poll('owned active window',lambda: int(run('xdotool','getactivewindow'))==int(w,16),3)
-def paste(s):
+def paste(s, verify=None):
     # Clipboard contains only generated, synthetic test paths in the private Xvfb session.
     with sp.Popen(['xclip','-quiet','-selection','clipboard','-i'],stdin=sp.PIPE,stdout=sp.DEVNULL,stderr=sp.DEVNULL) as owner:
         try:
             owner.stdin.write(s.encode());owner.stdin.close()
             poll('fixture clipboard',lambda: run('xclip','-o','-selection','clipboard')==s,3)
             run('xdotool','key','--clearmodifiers','ctrl+v')
-            time.sleep(.24)
+            if verify is None: time.sleep(.24)
+            else: poll('native clipboard text readback',verify,6)
         finally: owner.terminate()
 
 def drag_offer(folder):
@@ -102,12 +103,120 @@ def drive(pid, mode, source=None, wal=None):
         assert obj.get_state_set().contains(Atspi.StateType.ENABLED),name+' was disabled'
         assert Atspi.Action.do_action(obj,0),name
     def ready():return poll('Ready to import.',lambda:nodes('Ready to import.'))
-    def field():return poll('editable path',lambda:nodes('Or enter its full local path',role=Atspi.Role.ENTRY) or nodes('Or enter its full local path',role=Atspi.Role.TEXT))
+    def path_node():return nodes('Or enter its full local path',role=Atspi.Role.ENTRY) or nodes('Or enter its full local path',role=Atspi.Role.TEXT)
+    def field():return poll('editable path',path_node)
     def enabled():return find('Import workspace').get_state_set().contains(Atspi.StateType.ENABLED)
     def typed(s):
         focus(w)
         assert Atspi.Component.grab_focus(field())
         run('xdotool','key','ctrl+a');paste(s);click('Preview folder')
+    def native_choose(s, previous):
+        R,S=Atspi.Role,Atspi.StateType
+        evidence={'modal':'not mapped','location':'unseen','returned':'unseen'}
+        def states(obj):
+            obj.clear_cache_single()
+            return obj.get_state_set()
+        def usable(state):
+            return state.contains(S.VISIBLE) and state.contains(S.ENABLED) and not state.contains(S.DEFUNCT)
+        def classify(value):
+            if value==s: return 'expected'
+            if value==previous: return 'previous'
+            return 'other' if value else 'empty'
+
+        def stage(label, fn, seconds=8):
+            def check():
+                try: return fn()
+                except GLib.Error: return None
+            return poll(label,check,seconds)
+
+        def controls(root, match):
+            todo=[root]; seen=set(); matches=[]
+            while todo:
+                obj=todo.pop()
+                if obj in seen: continue
+                seen.add(obj)
+                assert len(seen)<=2000,'GTK chooser accessibility tree exceeded its limit'
+                obj.clear_cache_single()
+                if match(obj): matches.append(obj)
+                n=obj.get_child_count()
+                assert 0<=n<=2000,'GTK chooser accessibility child count out of bounds'
+                for j in range(n):
+                    child=obj.get_child_at_index(j)
+                    if child is not None: todo.append(child)
+            return matches[0] if len(matches)==1 else None
+
+        def report_status():
+            known={
+                'Ready to import.':'ready',
+                'No folder selected.':'cancelled',
+                'The folder picker could not open.':'picker-failed',
+                'Inspecting the folder.':'inspecting',
+                'Choose one absolute local data folder.':'invalid-source',
+                'A writer or database companion was detected.':'source-busy',
+                'Setup cannot verify this Classroom database journal mode.':'journal-refused',
+                'The selected folder could not be verified.':'incompatible',
+                'This is not a complete supported layout.':'ineligible',
+                'The bundled importer did not finish.':'helper-failed',
+            }
+            return next((code for prefix,code in known.items() if nodes(prefix=prefix)),'other-or-unreadable')
+
+        try:
+            click('Choose folder')
+            chooser=stage('owned GTK folder chooser mapped',lambda:window(CHOOSE,pid))
+            evidence['modal']='mapped'
+            focus(chooser)
+            dlg=stage('owned native GTK chooser accessibility surface',lambda:next(
+                (obj for role in (R.FILE_CHOOSER,R.DIALOG,R.FRAME,R.WINDOW)
+                 if (obj:=nodes(CHOOSE,role=role)) is not None),None))
+
+            # A real GTK location entry (not the WebKit path) must hold the exact
+            # Unicode fixture path before requesting the single affirmative response.
+            run('xdotool','key','--clearmodifiers','ctrl+l')
+            def focused_edit(obj):
+                if obj.get_role() not in (R.ENTRY,R.TEXT) or 'Text' not in obj.get_interfaces(): return False
+                st=states(obj)
+                return usable(st) and st.contains(S.EDITABLE) and st.contains(S.FOCUSED)
+            loc=stage('focused editable Location in the owned GTK chooser',lambda:controls(dlg,focused_edit))
+            evidence['location']='focused'
+            def entered():
+                try:
+                    if not focused_edit(loc): return False
+                    evidence['location']=classify(Atspi.Text.get_text(loc,0,-1))
+                    return evidence['location']=='expected'
+                except GLib.Error: return False
+            run('xdotool','key','--clearmodifiers','ctrl+a')
+            paste(s,entered)
+
+            def accept(obj):
+                return (obj.get_role()==R.PUSH_BUTTON and (obj.get_name() or '').lower()=='choose folder'
+                        and usable(states(obj)))
+            button=stage('enabled affirmative button in the owned GTK chooser',lambda:controls(dlg,accept))
+            assert window(CHOOSE,pid)==chooser and int(run('xdotool','getactivewindow'))==int(chooser,16)
+            assert entered(),'GTK Location changed before accepting'
+            assert Atspi.Action.do_action(button,0),'GTK chooser affirmative action failed'
+            stage('native chooser closes after its one affirmative response',lambda:window(CHOOSE,pid) is None,12)
+            evidence['modal']='closed'
+
+            def returned():
+                obj=path_node()
+                if obj is None: return False
+                evidence['returned']=classify(Atspi.Text.get_text(obj,0,-1))
+                return evidence['returned']=='expected'
+            stage('wizard received the exact folder from the GTK chooser',returned)
+            stage('GTK chooser preview reached Ready to import.',lambda:nodes('Ready to import.'),18)
+            assert returned(),'GTK chooser preview changed the selected folder'
+            consent=states(find('I stopped all writers',R.CHECK_BOX))
+            confirm=states(find('Import workspace',R.PUSH_BUTTON))
+            assert usable(consent) and consent.contains(S.CHECKABLE) and not consent.contains(S.CHECKED)
+            assert not consent.contains(S.INDETERMINATE),'Picker retained indeterminate consent'
+            assert confirm.contains(S.VISIBLE) and not confirm.contains(S.DEFUNCT)
+            assert not confirm.contains(S.ENABLED) and not confirm.contains(S.SENSITIVE),'Picker armed Import'
+        except AssertionError as e:
+            evidence['status']=report_status()
+            # Only fixed stage names and categories are reported, never path text or raw UI.
+            raise AssertionError(f'{e}; GTK chooser evidence = {evidence}') from None
+        print('Ubuntu native GTK chooser returned the exact fixture and reached a gated preview.',flush=True)
+
     def arm():
         R,S=Atspi.Role,Atspi.StateType
         choices={
@@ -234,27 +343,10 @@ def drive(pid, mode, source=None, wal=None):
         poll('invalid source refusal',lambda:nodes(prefix='Choose one absolute local data folder.'))
         typed(wal)
         poll('SQLite companion refusal',lambda:nodes(prefix='A writer or database companion was detected.'))
-        typed(str(Path(wal).parent/'stale main only'))
+        stale_main=str(Path(wal).parent/'stale main only')
+        typed(stale_main)
         poll('incomplete WAL-mode main refusal',lambda:nodes(prefix='Setup cannot verify this Classroom database journal mode.'))
-        # OS chooser resolves a real path. Use Ctrl+L on the native GTK dialog.
-        click('Choose folder')
-        chooser=poll('native folder chooser',lambda:window(CHOOSE,pid));focus(chooser)
-        run('xdotool','key','ctrl+l');paste(source);run('xdotool','key','Return')
-        time.sleep(.5)
-        if window(CHOOSE,pid):
-            focus(chooser)
-            # GTK accepts the folder using the real native dialog's affirmative button.
-            dlg=find(CHOOSE)
-            def accept():
-                todo=[dlg]
-                while todo:
-                    obj=todo.pop()
-                    if obj.get_role()==Atspi.Role.PUSH_BUTTON and (obj.get_name() or '').lower()=='choose folder':
-                        return obj
-                    todo.extend(obj.get_child_at_index(j) for j in range(obj.get_child_count()))
-            button=poll('GTK chooser accept',accept)
-            assert Atspi.Action.do_action(button,0)
-        ready();assert not enabled()
+        native_choose(source,stale_main)
         # Change the field first, so a no-op synthetic drop cannot pass.
         typed(wal);poll('WAL reset before drop',lambda:nodes(prefix='A writer or database companion was detected.'))
         drag(w,source);ready()
