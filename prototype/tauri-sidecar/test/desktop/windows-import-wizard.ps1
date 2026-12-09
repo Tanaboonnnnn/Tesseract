@@ -8,10 +8,69 @@ Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
 Add-Type -ReferencedAssemblies System,System.Windows.Forms,System.Drawing -TypeDefinition @'
 using System; using System.Threading; using System.Windows.Forms; using System.Drawing;
 using System.Runtime.InteropServices; using System.Collections.Specialized;
+using System.Collections.Generic; using System.Text;
 public static class TessFixtureInput {
  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
- [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h,uint cmd);
+ private delegate bool WindowCallback(IntPtr hwnd, IntPtr unused);
+ [DllImport("user32.dll")] private static extern bool EnumWindows(WindowCallback callback, IntPtr unused);
+ [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, WindowCallback callback, IntPtr unused);
+ [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint cmd);
+ [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint process);
+ [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+ [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
+ [DllImport("user32.dll")] private static extern int GetDlgCtrlID(IntPtr hwnd);
+ [DllImport("user32.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
+ private static extern int GetClassNameW(IntPtr hwnd, StringBuilder text, int size);
+ [DllImport("user32.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
+ private static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, UIntPtr wparam,
+   StringBuilder text, uint flags, uint timeout, out UIntPtr result);
+ [DllImport("user32.dll", ExactSpelling=true)]
+ private static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wparam, IntPtr lparam);
+ public static string WindowClass(IntPtr hwnd){
+   var value=new StringBuilder(80);GetClassNameW(hwnd,value,value.Capacity);return value.ToString();
+ }
+ public static bool IsProcessWindow(IntPtr candidate, int expectedPid){
+   uint pid;
+   return GetWindowThreadProcessId(candidate,out pid)!=0 && pid==(uint)expectedPid;
+ }
+ public static IntPtr[] VisibleOwnedPopups(IntPtr owner, int expectedPid){
+   if(!IsProcessWindow(owner,expectedPid))
+      throw new InvalidOperationException("The verified setup HWND no longer belongs to the owned shell.");
+   var found=new List<IntPtr>();
+   EnumWindows(delegate(IntPtr candidate, IntPtr _){
+     if(candidate==owner || !IsWindowVisible(candidate))return true;
+     // GW_OWNER, not a process-name search and never an unrelated foreground dialog.
+     IntPtr h=candidate;
+     for(int i=0;i<8 && h!=IntPtr.Zero;i++){
+       h=GetWindow(h,4u);
+       if(h==owner){found.Add(candidate);return found.Count<16;}
+     }
+     return true;
+   },IntPtr.Zero);
+   return found.ToArray();
+ }
+ public static IntPtr[] VisibleControls(IntPtr parent, string cls, int id){
+   var hits=new List<IntPtr>();
+   EnumChildWindows(parent,delegate(IntPtr child,IntPtr _){
+     if(IsWindowVisible(child) && (id<0 || GetDlgCtrlID(child)==id) &&
+          String.Equals(WindowClass(child),cls,StringComparison.OrdinalIgnoreCase)){
+       hits.Add(child);return hits.Count<4;
+     }
+     return true;
+   },IntPtr.Zero);
+   return hits.ToArray();
+ }
+ public static string ReadPickerEdit(IntPtr edit){
+   var text=new StringBuilder(4097);UIntPtr written;
+   // Only called on a bounded Edit descendant of the verified visible dialog.
+   if(SendMessageTimeoutW(edit,0x000du,(UIntPtr)text.Capacity,text,0x0002u,750u,out written)==IntPtr.Zero)
+     throw new InvalidOperationException("The native folder path Edit did not respond.");
+   return text.ToString();
+ }
+ public static bool ClickDialogButton(IntPtr button){
+   return PostMessageW(button,0x00f5u,IntPtr.Zero,IntPtr.Zero); // BM_CLICK on the owned dialog's real IDOK
+ }
  [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
  [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
  public static void FolderDrop(string folder,int x,int y){
@@ -95,17 +154,86 @@ function Arm {
  Select-Kind 1;if(Enabled){throw 'Source choice retained checkbox consent'}
  Consent;if(!(Enabled)){throw 'Consent did not enable verified original import'}
 }
-function Find-Picker(){
- $windows=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,[Windows.Automation.Condition]::TrueCondition)
- foreach($w in $windows){
-   $wh=[IntPtr]$w.Current.NativeWindowHandle
-   if($wh -eq $h -or !$wh -or $w.Current.ClassName -ne '#32770'){continue}
-   if(!(Child $w 'Choose a Tesseract data folder')){continue}
-   if($w.Current.ProcessId -eq $OwnedPid -or [TessFixtureInput]::GetWindow($wh,4) -eq $h){return $w}
-   $p=Get-CimInstance Win32_Process -Filter ("ProcessId="+[int]$w.Current.ProcessId)
-   if($p -and $p.ParentProcessId -eq $OwnedPid){return $w}
+function Observe-PickerPopups {
+ # Do not discover this modal in UIA Control View or require BROWSEINFO's optional
+ # static instruction to be exposed as a UIA Name. Start with Win32 owned HWNDs.
+ foreach($hwnd in [TessFixtureInput]::VisibleOwnedPopups($h,$OwnedPid)){
+   $sameProcess=[TessFixtureInput]::IsProcessWindow($hwnd,$OwnedPid)
+   $edits=@();$trees=@();$ok=@();$cancel=@()
+   if($sameProcess){
+     $edits=@([TessFixtureInput]::VisibleControls($hwnd,'Edit',-1))
+     $trees=@([TessFixtureInput]::VisibleControls($hwnd,'SysTreeView32',-1))
+     $ok=@([TessFixtureInput]::VisibleControls($hwnd,'Button',1)) # IDOK
+     $cancel=@([TessFixtureInput]::VisibleControls($hwnd,'Button',2)) # IDCANCEL
+   }
+   [pscustomobject]@{Dialog=$hwnd;SameProcess=$sameProcess;Edits=$edits;Trees=$trees;Ok=$ok;Cancel=$cancel}
  }
- return $null
+}
+function Find-Picker {
+ $matches=@(Observe-PickerPopups|Where-Object {
+   $_.SameProcess -and $_.Edits.Count -eq 1 -and $_.Trees.Count -ge 1 -and $_.Ok.Count -eq 1 -and $_.Cancel.Count -eq 1 -and
+      [TessFixtureInput]::IsProcessWindow($_.Edits[0],$OwnedPid) -and [TessFixtureInput]::IsProcessWindow($_.Ok[0],$OwnedPid)
+ })
+ if($matches.Count -gt 1){throw 'More than one real folder dialog is owned by setup'}
+ if($matches.Count -eq 1){return $matches[0]}
+}
+function Assert-SamePicker($before) {
+ $now=Find-Picker
+ if(!$now -or $now.Dialog -ne $before.Dialog -or $now.Edits[0] -ne $before.Edits[0] -or $now.Ok[0] -ne $before.Ok[0]){
+   throw 'The owned native folder dialog changed before input'
+ }
+}
+function Picker-Diagnostics([string]$phase) {
+ # Keep diagnostics bounded: no screenshots, arbitrary captions, Edit contents or source paths.
+ $summary=@(Observe-PickerPopups|ForEach-Object {
+   $cls=[TessFixtureInput]::WindowClass($_.Dialog)
+   [pscustomobject]@{windowKind=$(if($cls -eq '#32770'){'Win32 dialog'}else{'other owned popup'});
+     sameShellProcess=$_.SameProcess; foreground=([TessFixtureInput]::GetForegroundWindow() -eq $_.Dialog);
+     edit=$_.Edits.Count;tree=$_.Trees.Count;idOk=$_.Ok.Count;idCancel=$_.Cancel.Count}
+ })
+ $status='no terminal picker status observed'
+ if(Child $window 'No folder selected.'){$status='picker returned no selection'}
+ if(Child $window 'The folder picker could not open. Enter the full local folder path instead.'){$status='picker reported open failure'}
+ if(Child $window 'Ready to import.'){$status='verified preview visible'}
+ [Console]::Error.WriteLine(([pscustomobject]@{phase=$phase;ownedVisiblePopups=$summary;
+    wizardEnabled=[TessFixtureInput]::IsWindowEnabled($h);status=$status}|ConvertTo-Json -Depth 5 -Compress))
+}
+function Choose-RealFolder([string]$folder) {
+ $phase='open'
+ try{
+   Activate-Window $h
+   if(Find-Picker){throw 'Refusing a preexisting native folder dialog'}
+   Click-Ctrl 'Choose folder'
+   $picker=Wait-For 'visible owned Win32 folder dialog with shell tree, Edit, IDOK and IDCANCEL' {Find-Picker}
+   $phase='accept'
+   Activate-Window $picker.Dialog
+   Assert-SamePicker $picker
+   $field=[Windows.Automation.AutomationElement]::FromHandle($picker.Edits[0])
+   $field.SetFocus()
+   if([TessFixtureInput]::GetForegroundWindow() -ne $picker.Dialog){throw 'Native folder picker lost foreground focus'}
+   Keys '^a';Paste-Path $folder
+   Assert-SamePicker $picker
+   if([TessFixtureInput]::ReadPickerEdit($picker.Edits[0]) -cne $folder){throw 'Native folder picker did not receive the Unicode fixture'}
+   Wait-For 'enabled native IDOK' {([TessFixtureInput]::IsWindowEnabled($picker.Ok[0]))} 7|Out-Null
+   Assert-SamePicker $picker
+   if([TessFixtureInput]::GetForegroundWindow() -ne $picker.Dialog){throw 'Native folder picker lost foreground focus'}
+   if(![TessFixtureInput]::ClickDialogButton($picker.Ok[0])){throw 'The owned native dialog did not accept its OK button click'}
+   $phase='preview'
+   Wait-For 'folder modal dismissed by its OK button' {
+     $visible=@([TessFixtureInput]::VisibleOwnedPopups($h,$OwnedPid))
+     return $visible -notcontains $picker.Dialog
+   }|Out-Null
+   Ready
+   $pathField=Find-Ctrl 'Or enter its full local path' ([Windows.Automation.ControlType]::Edit)
+   $selected=$pathField.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
+   if(![string]::Equals($selected.TrimEnd([char]92),$folder.TrimEnd([char]92),[StringComparison]::OrdinalIgnoreCase)){
+     throw 'Real native picker returned the wrong synthetic folder'
+   }
+   if(Enabled){throw 'Picker committed without consent'}
+ }catch{
+   try{Picker-Diagnostics $phase}catch{[Console]::Error.WriteLine('Native picker diagnostic could not read the owned wizard.')}
+   throw
+ }
 }
 if($Mode -eq 'fresh'){Click-Ctrl 'Start fresh';return}
 if($Mode -eq 'later'){Click-Ctrl 'Decide later';return}
@@ -124,16 +252,7 @@ if($Mode -eq 'precheck'){
  Type-Preview (Join-Path (Split-Path $Source) 'no such source here');Terminal-Refusal 'Choose one absolute local data folder.'
  Type-Preview $Wal;Terminal-Refusal 'A writer or database companion was detected.'
  Type-Preview (Join-Path (Split-Path $Wal) 'stale main only');Terminal-Refusal 'Setup cannot verify this Classroom database journal mode.'
- Click-Ctrl 'Choose folder';$picker=Wait-For 'owned folder chooser' {Find-Picker}
- Activate-Window ([IntPtr]$picker.Current.NativeWindowHandle)
- $editCond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)
- $edit=$picker.FindFirst([Windows.Automation.TreeScope]::Descendants,$editCond)
- if(!$edit){throw 'Native picker BIF_EDITBOX not available'}
- $edit.SetFocus();Keys '^a';Paste-Path $Source
- $ok=Child $picker 'OK'
- if(!$ok){throw 'Native chooser OK button missing'}
- $ok.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
- Ready;if(Enabled){throw 'Picker committed without consent'}
+ Choose-RealFolder $Source
  Type-Preview $Wal;Terminal-Refusal 'A writer or database companion was detected.'
  $r=(Find-Ctrl 'Drop one folder here').Current.BoundingRectangle
  if($r.IsEmpty){throw 'No visible native drop target'}
