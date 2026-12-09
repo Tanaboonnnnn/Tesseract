@@ -267,31 +267,33 @@ try {
   await proveEqual(candidate,previewData);
   console.log('PASS: packaged preview rejects workspace writes; clone unchanged.');
   if(process.argv.includes('--legacy-rc3')){
-    const entry=await buildLegacyProbe(root);
-    for(const [snapshot,expectNew] of [[old,false],[savedLatest,true]]){
-      // RC3 preview disables integrations, but predates write rejection. Only
-      // a disposable clone may be opened by that server, even for a GET-only run.
-      const dir=path.join(await fs.mkdtemp(path.join(root,'RC3 disposable view ')),'workspace');
-      await fs.cp(snapshot,dir,{recursive:true,errorOnExist:true,force:false});
-      await proveEqual(snapshot,dir);
-      const before=await state(dir);
-      const profile=await fs.mkdtemp(path.join(root,'RC3 profile '));
-      await exercisePreviewServer({root,entry,profile,dir,runtime},async read=>{
-        assert.deepEqual((await read('classroom/published/net-demo')).bundle,JSON.parse(current.body));
-        const progress=await read('classroom/published/net-demo/progress?revision='+current.revision_id);
-        // listProgress exposes the latest answer for a question. Its prior
-        // revision row must still exist, although it is superseded in this view.
-        assert.deepEqual(progress.map(r=>[r.attempt_id,r.revision_id,r.lesson_id,r.question_id,r.answer,r.score]),[
-          expectNew
-            ? [newAttempt,current.revision_id,'routing','next-hop','[1]',0]
-            : ['prior-answer',previous.revision_id,'routing','next-hop','[0]',1],
-        ],'RC3 must return exactly the expected answer, score and source revision');
-        assert.ok(inspect(dir).attempts.some(r=>r.attempt_id==='prior-answer'));
-        assert.match(JSON.stringify(await read('notes/first-note')),/บันทึกจำลอง/);
-      });
-      assert.deepEqual(await state(dir),before,'Legacy preview changed workspace bytes or contents');
-      await proveEqual(snapshot,dir);
-    }
+    const {entry,close}=await buildLegacyProbe(root);
+    try {
+      for(const [snapshot,expectNew] of [[old,false],[savedLatest,true]]){
+        // RC3 preview disables integrations, but predates write rejection. Only
+        // a disposable clone may be opened by that server, even for a GET-only run.
+        const dir=path.join(await fs.mkdtemp(path.join(root,'RC3 disposable view ')),'workspace');
+        await fs.cp(snapshot,dir,{recursive:true,errorOnExist:true,force:false});
+        await proveEqual(snapshot,dir);
+        const before=await state(dir);
+        const profile=await fs.mkdtemp(path.join(root,'RC3 profile '));
+        await exercisePreviewServer({root,entry,profile,dir,runtime},async read=>{
+          assert.deepEqual((await read('classroom/published/net-demo')).bundle,JSON.parse(current.body));
+          const progress=await read('classroom/published/net-demo/progress?revision='+current.revision_id);
+          // listProgress exposes the latest answer for a question. Its prior
+          // revision row must still exist, although it is superseded in this view.
+          assert.deepEqual(progress.map(r=>[r.attempt_id,r.revision_id,r.lesson_id,r.question_id,r.answer,r.score]),[
+            expectNew
+              ? [newAttempt,current.revision_id,'routing','next-hop','[1]',0]
+              : ['prior-answer',previous.revision_id,'routing','next-hop','[0]',1],
+          ],'RC3 must return exactly the expected answer, score and source revision');
+          assert.ok(inspect(dir).attempts.some(r=>r.attempt_id==='prior-answer'));
+          assert.match(JSON.stringify(await read('notes/first-note')),/บันทึกจำลอง/);
+        });
+        assert.deepEqual(await state(dir),before,'Legacy preview changed workspace bytes or contents');
+        await proveEqual(snapshot,dir);
+      }
+    } finally { await close(); }
     console.log('PASS: pinned RC3 server read disposable clones of both recovery snapshots, including the new quiz response, without modifying the clones.');
   }
   console.log('PASS: frozen RC3 workspace, whole-tree offline copy + source-mutation, damaged copy, overlap and existing-target negative controls, staged app reads courses/drafts/note/progress, persists new attempt after restart, separate old/new recovery snapshots, and dual-write divergence classified without overwriting either.');
