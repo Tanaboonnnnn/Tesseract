@@ -102,6 +102,15 @@ jobs:
       - name: Ubuntu native Classroom visual fixture
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.native.outcome == 'success' && steps.webkit_driver.outcome == 'success' }}
         run: xvfb-run -a dbus-run-session -- node prototype/tauri-sidecar/test/desktop/ubuntu-classroom.mjs
+      - name: Measure normal prototype startup, staged size and memory
+        if: ${{ !cancelled() && steps.native.outcome == 'success' && (runner.os == 'Windows' || steps.webkit_driver.outcome == 'success') }}
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            node prototype/tauri-sidecar/test/desktop/profile-runtime.mjs
+          else
+            xvfb-run -a dbus-run-session -- node prototype/tauri-sidecar/test/desktop/profile-runtime.mjs
+          fi
       - name: Verify normal Windows prototype rejects the QA switch
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.native.outcome == 'success' }}
         working-directory: prototype/tauri-sidecar/src-tauri
