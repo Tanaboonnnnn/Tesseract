@@ -56,10 +56,17 @@ const oldPort = 4320, previewPort = 14320, host = '127.0.0.1';
 const pwsh = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const exec = promisify(execFile);
 const runPS = async (command, vars = {}) => {
-  const { stdout } = await exec(pwsh, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-    "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); " + command],
-  { env: { ...process.env, ...vars }, windowsHide: true, timeout: 20000, maxBuffer: 256 * 1024 });
-  return stdout.trim();
+  // Windows PowerShell 5.1 host/pipe code pages vary. Pass UTF-16LE source and
+  // return ASCII-armored UTF-8 so no drive path crosses a locale-dependent codec.
+  const script = "$ErrorActionPreference='Stop'; $out = (& {\n" + command +
+    "\n} | Out-String); [Console]::Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$out)))";
+  const { stdout } = await exec(pwsh, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from(script, 'utf16le').toString('base64')],
+  { env: { ...process.env, ...vars }, encoding: 'ascii', windowsHide: true, timeout: 20000, maxBuffer: 512 * 1024 });
+  const payload = stdout.trim();
+  const bytes = Buffer.from(payload, 'base64');
+  assert.equal(bytes.toString('base64'), payload, 'Unexpected PowerShell observation framing');
+  return bytes.toString('utf8').trim();
 };
 
 async function exists(file) {
@@ -155,11 +162,53 @@ const desktopLink = path.join(special.DesktopDirectory, linkName);
 assert(!(await registry()).length && !(await Promise.all(shortcuts.map(exists))).some(Boolean),
   'Preview registry entry or shortcuts already exist; refusing to install over anything');
 
+// The automation wrapper WScript.Shell is not a reliable source of Unicode
+// target paths. Read the actual .lnk with the Windows Shell's wide interface,
+// without Resolve(), search/fixup, rewriting it, or substituting a guessed path.
+const shellLinkReader = `
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+
+[ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+internal class PreviewShellLink {}
+[ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IPreviewShellLinkW {
+  void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int cch, IntPtr findData, uint flags);
+  void GetIDList(out IntPtr list);
+  void SetIDList(IntPtr list);
+  void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder description, int cch);
+  void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string description);
+  void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder cwd, int cch);
+  void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string cwd);
+  void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int cch);
+}
+public static class PreviewReadShellLink {
+  public static string[] Read(string path) {
+    object obj = new PreviewShellLink();
+    try {
+      ((IPersistFile)obj).Load(path, 0); // STGM_READ
+      IPreviewShellLinkW link = (IPreviewShellLinkW)obj;
+      var target = new StringBuilder(32768);
+      var args = new StringBuilder(32768);
+      var cwd = new StringBuilder(32768);
+      link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
+      link.GetArguments(args, args.Capacity);
+      link.GetWorkingDirectory(cwd, cwd.Capacity);
+      return new string[] { target.ToString(), args.ToString(), cwd.ToString() };
+    } finally { Marshal.FinalReleaseComObject(obj); }
+  }
+}
+`;
 async function readShortcut(link) {
-  assert(await exists(link), 'Installer did not create the current-user Start Menu shortcut');
+  assert(await exists(link), 'Installer did not create expected shortcut: ' + link);
   return JSON.parse(await runPS(`
-    $ws=New-Object -ComObject WScript.Shell; $lnk=$ws.CreateShortcut($env:P5_START_LINK);
-    [pscustomobject]@{target=$lnk.TargetPath;arguments=$lnk.Arguments;cwd=$lnk.WorkingDirectory}|ConvertTo-Json -Compress;`,
+Add-Type -TypeDefinition @'
+${shellLinkReader}
+'@
+$fields=[PreviewReadShellLink]::Read($env:P5_START_LINK);
+[pscustomobject]@{target=$fields[0];arguments=$fields[1];cwd=$fields[2]}|ConvertTo-Json -Compress;`,
   { P5_START_LINK: link }));
 }
 
@@ -167,6 +216,7 @@ const namedTemp = os.tmpdir();
 const canonicalTemp = await physicalPath(namedTemp);
 const createdRoot = await fs.mkdtemp(path.join(canonicalTemp, 'Tesseract preview smoke ไทย '));
 const root = await physicalPath(createdRoot);
+assert.equal(await runPS('$env:P5_REFERENCE', { P5_REFERENCE: root }), root, 'PowerShell lost the Unicode fixture path');
 const rootIdentity = await fs.lstat(root, { bigint: true });
 assert(rootIdentity.isDirectory() && !rootIdentity.isSymbolicLink() && equalPath(root, createdRoot) &&
   equalPath(path.dirname(root), canonicalTemp), 'Refusing a redirected private installer root');
@@ -225,7 +275,9 @@ async function ownedNative(entry, type = 'file') {
 }
 
 async function exactReference(raw, expected, label) {
-  const actual = await physicalPath(raw);
+  let actual;
+  try { actual = await physicalPath(raw); }
+  catch (err) { throw Error(label + ': ' + JSON.stringify({ expected, supplied: raw, detail: err.message }), { cause: err }); }
   assert(equalPath(actual, expected), label + ': ' + JSON.stringify({ expected, supplied: raw, actual }));
 }
 
