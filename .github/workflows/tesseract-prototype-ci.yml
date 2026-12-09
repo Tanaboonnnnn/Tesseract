@@ -132,7 +132,7 @@ jobs:
         run: node prototype/tauri-sidecar/test/desktop/windows-webview-smoke.mjs
       - name: Build, install and remove the isolated Windows preview
         id: windows_preview
-        if: ${{ success() && runner.os == 'Windows' }}
+        if: ${{ success() && runner.os == 'Windows' && github.ref_name == 'prototype/tauri-v2-sidecar' }}
         env:
           TESSERACT_INSTALLER_SMOKE: '1'
         shell: pwsh
@@ -154,7 +154,7 @@ jobs:
           "$releaseHash  Tesseract-Preview-windows-x64-setup.exe" | Set-Content -Encoding ascii -Path (Join-Path $output 'SHA256SUMS.txt')
           "Tested Windows Preview: $((Get-Item -LiteralPath $releaseFile).Length) bytes, SHA-256 $releaseHash" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
       - name: Upload tested Windows preview installer
-        if: ${{ success() && steps.windows_preview.outcome == 'success' }}
+        if: ${{ success() && github.ref_name == 'prototype/tauri-v2-sidecar' && steps.windows_preview.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tesseract-preview-windows-x64
@@ -162,6 +162,47 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+      - name: Verify the exact shipped Windows Preview baseline
+        id: windows_preview_reference
+        if: ${{ success() && runner.os == 'Windows' && github.ref_name == 'candidate/tauri-desktop-full' }}
+        env:
+          TESSERACT_INSTALLER_SMOKE: '1'
+        shell: pwsh
+        run: |
+          # The reference is the already-tested public Preview, not a build from this commit.
+          # Evidence is pinned here, never accepted from a downloaded checksum or arbitrary artifact.
+          $reference = 'https://github.com/Tanaboonnnnn/Tesseract/releases/download/v0.6.8-desktop-preview.1/Tesseract-Preview-windows-x64-setup.exe'
+          $expectedSha = '11fdb84d50d04086d78e4f5b1078d8c4a6c7b6df52c9c9a4a565edfa61945cc7'
+          $expectedBytes = 27644910
+          $bundle = 'prototype/tauri-sidecar/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis'
+          if (Test-Path -LiteralPath $bundle) { throw 'Refusing a stale Preview comparator directory' }
+          New-Item -ItemType Directory -Path $bundle -ErrorAction Stop | Out-Null
+          $bundle = (Get-Item -LiteralPath $bundle -ErrorAction Stop).FullName
+          $asset = 'Tesseract-Preview-windows-x64-setup.exe'
+          $setup = Join-Path $bundle $asset
+          Invoke-WebRequest -UseBasicParsing -Uri $reference -OutFile $setup -TimeoutSec 120 -ErrorAction Stop
+          $observedBytes = (Get-Item -LiteralPath $setup -ErrorAction Stop).Length
+          $observedSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup -ErrorAction Stop).Hash.ToLowerInvariant()
+          if ($observedBytes -ne $expectedBytes -or $observedSha -cne $expectedSha) {
+            throw "Shipped Preview byte count or SHA-256 mismatch: $observedBytes bytes, $observedSha"
+          }
+          # Retain the original verifier's expected location and metadata contract,
+          # including its independent digest checks before and after the installer smoke.
+          [ordered]@{
+            type = 'unsigned-nsis-test-preview'
+            product = 'Tesseract Preview'
+            version = '0.6.8-desktop-preview.1'
+            filename = $asset
+            target = 'x86_64-pc-windows-msvc'
+            defaultPreviewPort = 14320
+            setupBytes = $expectedBytes
+            setupSha256 = $expectedSha
+            sourceCommit = 'a69b38e8ce245b5631aaa176f44fc75bc778cd12'
+            sourceUrl = $reference
+          } | ConvertTo-Json | Set-Content -Encoding ascii -LiteralPath (Join-Path $bundle 'preview-build.json') -ErrorAction Stop
+          node prototype/tauri-sidecar/test/desktop/windows-installer-smoke.mjs --installer $setup --product-name 'Tesseract Preview'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "Verified pinned shipped Preview (no rebuild): $expectedBytes bytes, SHA-256 $expectedSha" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
       - name: Build, install and remove the isolated Windows Candidate
         id: windows_candidate
         if: ${{ success() && runner.os == 'Windows' && github.ref_name == 'candidate/tauri-desktop-full' }}
@@ -207,3 +248,41 @@ jobs:
             echo "- Windows Preview is an isolated, unsigned test installation; CI does not publish a release."
             echo "- No live workspace, live credentials, or public Funnel tested."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  candidate-profile:
+    name: Windows paired installer profile (diagnostic)
+    needs: verify
+    if: ${{ github.ref_name == 'candidate/tauri-desktop-full' }}
+    continue-on-error: true
+    runs-on: windows-2025
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24.22.3'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tesseract-candidate-windows-x64
+          path: ${{ runner.temp }}/profile-candidate/
+      - name: Profile exact tested Candidate against released Preview
+        shell: pwsh
+        run: |
+          $preview = Join-Path $env:RUNNER_TEMP 'Tesseract-Preview-windows-x64-setup.exe'
+          $reference = 'https://github.com/Tanaboonnnnn/Tesseract/releases/download/v0.6.8-desktop-preview.1/Tesseract-Preview-windows-x64-setup.exe'
+          Invoke-WebRequest -UseBasicParsing -Uri $reference -OutFile $preview
+          $folder = Join-Path $env:RUNNER_TEMP 'profile-candidate'
+          $candidate = Join-Path $folder 'Tesseract-Desktop-Candidate-windows-x64-setup.exe'
+          $sha = Join-Path $folder 'SHA256SUMS.txt'
+          $report = Join-Path $env:RUNNER_TEMP 'tesseract-windows-paired-profile.json'
+          node prototype/tauri-sidecar/test/desktop/windows-paired-profile.mjs --preview $preview --candidate $candidate --candidate-sums $sha --report $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain non-release performance report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tesseract-windows-paired-profile
+          path: ${{ runner.temp }}/tesseract-windows-paired-profile.json
+          retention-days: 7
+          if-no-files-found: error
