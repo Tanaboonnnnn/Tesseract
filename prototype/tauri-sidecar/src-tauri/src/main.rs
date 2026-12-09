@@ -30,6 +30,8 @@ compile_error!("The Ubuntu Candidate cannot use Windows packaging or QA WebView 
 #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
 mod candidate_paths;
 #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
+mod candidate_setup;
+#[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
 const PRODUCT_TITLE: &str = "Tesseract Desktop Candidate";
 #[cfg(all(windows, feature = "windows-preview", not(feature = "windows-candidate")))]
 const PRODUCT_TITLE: &str = "Tesseract Preview";
@@ -289,24 +291,261 @@ fn system_browser(url: tauri::Url) {
     });
 }
 
+fn resource_root(_app: &tauri::AppHandle) -> Result<PathBuf> {
+    #[cfg(all(target_os = "linux", feature = "linux-candidate"))]
+    let resources = candidate_paths::linux_resources()?;
+    #[cfg(not(all(target_os = "linux", feature = "linux-candidate")))]
+    let resources = _app
+        .path()
+        .resource_dir()
+        .map_err(|e| format!("Resolve bundled desktop resources: {e}"))?
+        .join("p5");
+    #[cfg(all(debug_assertions, not(all(target_os = "linux", feature = "linux-candidate"))))]
+    let resources = if !resources.is_dir() {
+        std::env::current_exe()?
+            .parent()
+            .ok_or("no executable directory")?
+            .join("p5")
+    } else {
+        resources
+    };
+    Ok(dunce::canonicalize(resources)?)
+}
+
+fn launch_session(app: &tauri::AppHandle, o: Opts, port: u16,
+    #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))] paths: candidate_paths::CandidatePaths,
+) -> Result<()> {
+    let t = Instant::now();
+    let temporary = tempfile::Builder::new()
+        .prefix(&format!("{PRODUCT_TITLE} "))
+        .tempdir()?;
+    #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
+    let data = paths.workspace;
+    #[cfg(not(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate"))))]
+    let data = {
+    let default_data = temporary.path().join("workspace");
+    let data = if let Some(p) = o.data.as_ref() {
+        p.as_path()
+    } else {
+        default_data.as_path()
+    };
+    let default_profile = temporary.path().join("home");
+    let prospective_profile = o.profile.as_deref().unwrap_or(default_profile.as_path());
+    distinct_fixtures(data, prospective_profile)?;
+    fixture_dir(data, ".tesseract-prototype-workspace")?
+    };
+    #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
+    if o.qa_webview_port.is_some() {
+        let marker = data.join(".tesseract-prototype-webview-qa");
+        if !fs::symlink_metadata(marker).is_ok_and(|m| m.is_file() && m.len() == 0) {
+            return Err("QA WebView requires a dedicated synthetic fixture marker".into());
+        }
+    }
+    let ws = data.to_str().ok_or("non-UTF-8 workspace path")?;
+    let key = if cfg!(windows) {
+        ws.to_lowercase()
+    } else {
+        ws.to_owned()
+    };
+    let ws_hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let resources = resource_root(app)?;
+    let build = hash_build(&resources)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    #[cfg(all(target_os = "linux", feature = "linux-candidate"))]
+    let sibling = candidate_paths::linux_sidecar(&resources)?;
+    #[cfg(not(all(target_os = "linux", feature = "linux-candidate")))]
+    let sibling = std::env::current_exe()?
+        .parent()
+        .ok_or("no executable directory")?
+        .join(format!("tesseract-sidecar{}", std::env::consts::EXE_SUFFIX));
+    // Fail closed if *anything* is listening. Never adopt or terminate by port.
+    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .map_err(|e| format!("Loopback port {port} unavailable: {e}"))?;
+    drop(reservation);
+    let mut cmd = Command::new(sibling);
+    cmd.env_clear();
+    for k in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+    ] {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    cmd.arg("server")
+        .arg("--resources")
+        .arg(resources)
+        .arg("--data")
+        .arg(&data)
+        .arg("--port")
+        .arg(port.to_string())
+        .env("TESSERACT_LAUNCH_ID", &id)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // In the proof, discovery of the real user's CLI profiles/tokens is never needed.
+    #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
+    let home = paths.home;
+    #[cfg(not(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate"))))]
+    let home = if let Some(input) = o.profile.as_ref() {
+        fixture_dir(input, ".tesseract-prototype-profile")?
+    } else {
+        temporary.path().join("home")
+    };
+    for (key, rel) in [
+        ("HOME", ""),
+        ("USERPROFILE", ""),
+        ("APPDATA", "roaming"),
+        ("LOCALAPPDATA", "local"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_DATA_HOME", "share"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_STATE_HOME", "state"),
+    ] {
+        let dir = home.join(rel);
+        fs::create_dir_all(&dir)?;
+        cmd.env(key, dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut lease = Lease {
+        child: cmd.spawn()?,
+    };
+    let agent = ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .redirects(0)
+        .timeout(Duration::from_millis(700))
+        .build();
+    let origin = format!("http://127.0.0.1:{port}");
+    loop {
+        if let Some(s) = lease.child.try_wait()? {
+            return Err(format!("Supervisor exited before readiness: {s}").into());
+        }
+        if let Ok(r) = agent.get(&format!("{origin}/api/session")).call() {
+            use std::io::Read;
+            let v: serde_json::Value =
+                serde_json::from_reader(r.into_reader().take(65536))?;
+            if !owned_session(&v, &build, &ws_hash, &id) {
+                return Err(
+                    "Refusing unverified build, workspace or launcher session".into()
+                );
+            }
+            break;
+        }
+        if t.elapsed() > Duration::from_secs(25) {
+            return Err("Timed out waiting for verified /api/session".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!("verified_session_ms={}", t.elapsed().as_millis());
+    let url: tauri::Url = origin.parse()?;
+    let expected = url.origin();
+    let owner = Arc::new(Mutex::new(Some(lease)));
+    let nav_owner = owner.clone();
+    #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
+    let webview_profile = paths.webview;
+    #[cfg(not(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate"))))]
+    let webview_profile = temporary.path().join("webview-profile");
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+        .title(PRODUCT_TITLE)
+        .inner_size(1200., 800.)
+        .data_directory(webview_profile)
+        .on_navigation(move |u| {
+            u.origin() == expected
+                && u.username().is_empty()
+                && u.password().is_none()
+                && nav_owner
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| {
+                        guard
+                            .as_mut()
+                            .map(|lease| matches!(lease.child.try_wait(), Ok(None)))
+                    })
+                    .unwrap_or(false)
+        })
+        .on_new_window(move |url, _| {
+            if allowed_popup(&url) {
+                system_browser(url);
+            }
+            tauri::webview::NewWindowResponse::Deny
+        });
+    // Explicit WebView2 API options for a test-only binary; current
+    // elevated runners ignore environment-based debugging arguments.
+    #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
+    let builder = if let Some(debug_port) = o.qa_webview_port {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, debug_port))
+            .map_err(|e| format!("QA WebView loopback port unavailable: {e}"))?;
+        drop(listener);
+        builder.additional_browser_args(&format!(
+            "--remote-debugging-address=127.0.0.1 --remote-debugging-port={debug_port}"
+        ))
+    } else {
+        builder
+    };
+    #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
+    let builder = builder.menu(candidate_setup::workspace_menu(app)?)
+        .on_menu_event(|window, event| {
+            if event.id().as_ref() == "existing-import" { candidate_setup::existing_info(window.app_handle()); }
+        });
+    let window = builder.build()?;
+    if let Some(level) = o.opacity {
+        opacity(&window, level)?;
+    }
+    app.manage(Session {
+        lease: owner,
+        _temp: temporary,
+    });
+    let handle = app.clone();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(100));
+        let Some(session) = handle.try_state::<Session>() else {
+            return;
+        };
+        let dead = match session.lease.lock() {
+            Ok(mut guard) => match guard.as_mut() {
+                Some(lease) => !matches!(lease.child.try_wait(), Ok(None)),
+                None => return,
+            },
+            Err(_) => true,
+        };
+        if dead {
+            handle.exit(1);
+            return;
+        }
+    });
+    Ok(())
+}
+
 fn run() -> Result<()> {
     #[cfg(all(target_os = "linux", feature = "linux-candidate"))]
     candidate_paths::ensure_regular_user()?;
     let o = opts()?;
     let port = o.port.unwrap_or(DEFAULT_PORT);
-    let app = tauri::Builder::default()
-        .setup(move |app| {
+    let builder = tauri::Builder::default();
+    #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
+    let builder = builder.invoke_handler(tauri::generate_handler![candidate_setup::import_preview, candidate_setup::import_choose, candidate_setup::import_confirm, candidate_setup::import_fresh, candidate_setup::import_later]);
+    let app = builder.setup(move |app| {
             #[cfg(all(windows, feature = "windows-preview"))]
             if app.config().identifier != "dev.tesseract.desktop-preview" {
                 return Err(
                     "Refusing preview mode without the isolated packaging configuration".into(),
                 );
             }
-            let t = Instant::now();
-            let temporary = tempfile::Builder::new()
-                .prefix(&format!("{PRODUCT_TITLE} "))
-                .tempdir()?;
             #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
+            {
             let paths = {
                 if app.config().identifier != "dev.tesseract.desktop-candidate" {
                     return Err("Refusing the wrong Candidate package identity".into());
@@ -321,228 +560,16 @@ fn run() -> Result<()> {
                     .path()
                     .local_data_dir()
                     .map_err(|e| format!("Resolve the current user's XDG data directory: {e}"))?;
-                candidate_paths::open(&local_data, &std::env::current_exe()?)?
+                candidate_paths::prepare(&local_data, &std::env::current_exe()?)?
             };
-            #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
-            let data = paths.workspace;
+                match paths.has_workspace() {
+                    Ok(false) => return candidate_setup::open(app.handle(), paths),
+                    Ok(true) => return launch_session(app.handle(), o, port, paths),
+                    Err(_) => return candidate_setup::blocked(app.handle()),
+                }
+            }
             #[cfg(not(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate"))))]
-            let data = {
-            let default_data = temporary.path().join("workspace");
-            let data = if let Some(p) = o.data.as_ref() {
-                p.as_path()
-            } else {
-                default_data.as_path()
-            };
-            let default_profile = temporary.path().join("home");
-            let prospective_profile = o.profile.as_deref().unwrap_or(default_profile.as_path());
-            distinct_fixtures(data, prospective_profile)?;
-            fixture_dir(data, ".tesseract-prototype-workspace")?
-            };
-            #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
-            if o.qa_webview_port.is_some() {
-                let marker = data.join(".tesseract-prototype-webview-qa");
-                if !fs::symlink_metadata(marker).is_ok_and(|m| m.is_file() && m.len() == 0) {
-                    return Err("QA WebView requires a dedicated synthetic fixture marker".into());
-                }
-            }
-            let ws = data.to_str().ok_or("non-UTF-8 workspace path")?;
-            let key = if cfg!(windows) {
-                ws.to_lowercase()
-            } else {
-                ws.to_owned()
-            };
-            let ws_hash = format!("{:x}", Sha256::digest(key.as_bytes()));
-            #[cfg(all(target_os = "linux", feature = "linux-candidate"))]
-            let resources = candidate_paths::linux_resources()?;
-            #[cfg(not(all(target_os = "linux", feature = "linux-candidate")))]
-            let resources = app
-                .path()
-                .resource_dir()
-                .map_err(|e| format!("Resolve bundled desktop resources: {e}"))?
-                .join("p5");
-            #[cfg(all(debug_assertions, not(all(target_os = "linux", feature = "linux-candidate"))))]
-            let resources = if !resources.is_dir() {
-                std::env::current_exe()?
-                    .parent()
-                    .ok_or("no executable directory")?
-                    .join("p5")
-            } else {
-                resources
-            };
-            let resources = dunce::canonicalize(resources)?;
-            let build = hash_build(&resources)?;
-            let id = uuid::Uuid::new_v4().to_string();
-            #[cfg(all(target_os = "linux", feature = "linux-candidate"))]
-            let sibling = candidate_paths::linux_sidecar(&resources)?;
-            #[cfg(not(all(target_os = "linux", feature = "linux-candidate")))]
-            let sibling = std::env::current_exe()?
-                .parent()
-                .ok_or("no executable directory")?
-                .join(format!("tesseract-sidecar{}", std::env::consts::EXE_SUFFIX));
-            // Fail closed if *anything* is listening. Never adopt or terminate by port.
-            let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-                .map_err(|e| format!("Loopback port {port} unavailable: {e}"))?;
-            drop(reservation);
-            let mut cmd = Command::new(sibling);
-            cmd.env_clear();
-            for k in [
-                "PATH",
-                "SystemRoot",
-                "WINDIR",
-                "COMSPEC",
-                "PATHEXT",
-                "LANG",
-                "LC_ALL",
-                "TZ",
-                "TEMP",
-                "TMP",
-                "TMPDIR",
-            ] {
-                if let Some(v) = std::env::var_os(k) {
-                    cmd.env(k, v);
-                }
-            }
-            cmd.arg("server")
-                .arg("--resources")
-                .arg(resources)
-                .arg("--data")
-                .arg(&data)
-                .arg("--port")
-                .arg(port.to_string())
-                .env("TESSERACT_LAUNCH_ID", &id)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            // In the proof, discovery of the real user's CLI profiles/tokens is never needed.
-            #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
-            let home = paths.home;
-            #[cfg(not(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate"))))]
-            let home = if let Some(input) = o.profile.as_ref() {
-                fixture_dir(input, ".tesseract-prototype-profile")?
-            } else {
-                temporary.path().join("home")
-            };
-            for (key, rel) in [
-                ("HOME", ""),
-                ("USERPROFILE", ""),
-                ("APPDATA", "roaming"),
-                ("LOCALAPPDATA", "local"),
-                ("XDG_CONFIG_HOME", "config"),
-                ("XDG_DATA_HOME", "share"),
-                ("XDG_CACHE_HOME", "cache"),
-                ("XDG_STATE_HOME", "state"),
-            ] {
-                let dir = home.join(rel);
-                fs::create_dir_all(&dir)?;
-                cmd.env(key, dir);
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            let mut lease = Lease {
-                child: cmd.spawn()?,
-            };
-            let agent = ureq::AgentBuilder::new()
-                .try_proxy_from_env(false)
-                .redirects(0)
-                .timeout(Duration::from_millis(700))
-                .build();
-            let origin = format!("http://127.0.0.1:{port}");
-            loop {
-                if let Some(s) = lease.child.try_wait()? {
-                    return Err(format!("Supervisor exited before readiness: {s}").into());
-                }
-                if let Ok(r) = agent.get(&format!("{origin}/api/session")).call() {
-                    use std::io::Read;
-                    let v: serde_json::Value =
-                        serde_json::from_reader(r.into_reader().take(65536))?;
-                    if !owned_session(&v, &build, &ws_hash, &id) {
-                        return Err(
-                            "Refusing unverified build, workspace or launcher session".into()
-                        );
-                    }
-                    break;
-                }
-                if t.elapsed() > Duration::from_secs(25) {
-                    return Err("Timed out waiting for verified /api/session".into());
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            eprintln!("verified_session_ms={}", t.elapsed().as_millis());
-            let url: tauri::Url = origin.parse()?;
-            let expected = url.origin();
-            let owner = Arc::new(Mutex::new(Some(lease)));
-            let nav_owner = owner.clone();
-            #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
-            let webview_profile = paths.webview;
-            #[cfg(not(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate"))))]
-            let webview_profile = temporary.path().join("webview-profile");
-            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title(PRODUCT_TITLE)
-                .inner_size(1200., 800.)
-                .data_directory(webview_profile)
-                .on_navigation(move |u| {
-                    u.origin() == expected
-                        && u.username().is_empty()
-                        && u.password().is_none()
-                        && nav_owner
-                            .lock()
-                            .ok()
-                            .and_then(|mut guard| {
-                                guard
-                                    .as_mut()
-                                    .map(|lease| matches!(lease.child.try_wait(), Ok(None)))
-                            })
-                            .unwrap_or(false)
-                })
-                .on_new_window(move |url, _| {
-                    if allowed_popup(&url) {
-                        system_browser(url);
-                    }
-                    tauri::webview::NewWindowResponse::Deny
-                });
-            // Explicit WebView2 API options for a test-only binary; current
-            // elevated runners ignore environment-based debugging arguments.
-            #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
-            let builder = if let Some(debug_port) = o.qa_webview_port {
-                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, debug_port))
-                    .map_err(|e| format!("QA WebView loopback port unavailable: {e}"))?;
-                drop(listener);
-                builder.additional_browser_args(&format!(
-                    "--remote-debugging-address=127.0.0.1 --remote-debugging-port={debug_port}"
-                ))
-            } else {
-                builder
-            };
-            let window = builder.build()?;
-            if let Some(level) = o.opacity {
-                opacity(&window, level)?;
-            }
-            app.manage(Session {
-                lease: owner,
-                _temp: temporary,
-            });
-            let handle = app.handle().clone();
-            thread::spawn(move || loop {
-                thread::sleep(Duration::from_millis(100));
-                let Some(session) = handle.try_state::<Session>() else {
-                    return;
-                };
-                let dead = match session.lease.lock() {
-                    Ok(mut guard) => match guard.as_mut() {
-                        Some(lease) => !matches!(lease.child.try_wait(), Ok(None)),
-                        None => return,
-                    },
-                    Err(_) => true,
-                };
-                if dead {
-                    handle.exit(1);
-                    return;
-                }
-            });
-            Ok(())
+            launch_session(app.handle(), o, port)
         })
         .build(tauri::generate_context!())?;
     app.run(|h, event| {
@@ -615,7 +642,7 @@ fn report_startup_failure(message: &str) {
             .chain(std::iter::once(0))
             .collect::<Vec<_>>()
     };
-    let body = wide(&format!("Could not start Tesseract Preview.\n\n{message}"));
+    let body = wide(&format!("Could not start {PRODUCT_TITLE}.\n\n{message}"));
     let caption = wide(PRODUCT_TITLE);
     unsafe { MessageBoxW(0, body.as_ptr(), caption.as_ptr(), 0x10) }; // MB_ICONERROR
 }

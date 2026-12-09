@@ -22,12 +22,19 @@ $http.Timeout = [TimeSpan]::FromMilliseconds(150)
 $address = "http://127.0.0.1:$Port/api/session"
 $apiMs = $windowMs = $uiMs = $null
 $uiaNote = if ($uia) { 'Home content marker not observed in the native accessibility tree' } else { 'UI Automation assembly unavailable' }
+$onboarded=$false
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $p = Start-Process -FilePath $Binary -WorkingDirectory $dir -PassThru
 try {
   # MainWindowHandle alone is not a first-screen metric.
   while ($clock.ElapsedMilliseconds -lt 30000) {
     $p.Refresh()
+    if ($Title -eq 'Tesseract Desktop Candidate' -and $p.MainWindowTitle -eq 'Set up Tesseract Desktop Candidate' -and !$onboarded) {
+      # The paired metric starts after the one-time, untimed setup decision.
+      & (Join-Path $PSScriptRoot 'windows-import-wizard.ps1') -OwnedPid $p.Id -Mode fresh
+      $onboarded=$true
+      $clock.Restart()
+    }
     if ($p.HasExited) { throw 'Installed process exited before the launch probe completed' }
     if ($null -eq $apiMs) {
       $result = $null

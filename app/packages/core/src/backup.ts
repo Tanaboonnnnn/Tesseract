@@ -28,7 +28,7 @@ const MANAGED: [RegExp, z.ZodType][] = [
   [new RegExp(`^quizzes/${slug}\\.yaml$`), QuizSchema],
   [/^schedule\/events\.yaml$/, EventListSchema],
 ];
-const schemaFor = (path: string) => path.length <= 240 && PORTABLE.test(path) && !path.split("/").some((p) => p === "." || p === "..")
+export const workspaceRecordSchema = (path: string) => path.length <= 240 && PORTABLE.test(path) && !path.split("/").some((p) => p === "." || p === "..")
   ? MANAGED.find(([match]) => match.test(path))?.[1] : undefined;
 const Bundle = z.strictObject({
   format: z.literal("tesseract-workspace"),
@@ -42,7 +42,7 @@ const digest = (files: Entry[]) => createHash("sha256").update(JSON.stringify(fi
 function validate(files: Entry[]) {
   const seen = new Set<string>();
   for (const { path, content } of files) {
-    const schema = schemaFor(path);
+    const schema = workspaceRecordSchema(path);
     if (!schema || seen.has(path)) throw new Error("Backup contains a duplicate or unsupported workspace path");
     seen.add(path);
     try {
@@ -95,7 +95,7 @@ function gather(root: string): Entry[] {
         walk([...parts, child.name], 1);
       } else if (parts[0] === "learning" && depth === 1 && child.name === "visuals") {
         walk([...parts, child.name], 2);
-      } else if (schemaFor(path)) {
+      } else if (workspaceRecordSchema(path)) {
         if (entries.length >= FILE_LIMIT) throw new Error("Backup exceeds the 10,000-file limit");
         const bytes = readBounded(join(root, path), remaining);
         remaining -= bytes.length;

@@ -126,7 +126,7 @@ async function measureDisk(entry) {
 }
 const base = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'Tesseract paired test '));
 const report = {configuration:{runner:os.version(),hosted:true,run:process.env.GITHUB_RUN_ID,profileWarmPairs:5,
-  firstPair:'fresh profiles; not cold-machine or guaranteed cold filesystem cache',
+  firstPair:'non-comparable diagnostics: Candidate starts timing after explicit first-run setup; Preview starts at process launch. Not a cold-machine pair.',
   restartPairs:'close app between runs, alternate order, Preview recreates ephemeral profile; Candidate retains profile',
   memory:'Process working sets may include shared pages; class sums are not unique system resident memory. Private working set may be unavailable',
   performance:'35ms UI/API polling interval plus observation overhead; no GPU/FPS measurement and no active MCP client',
@@ -156,7 +156,7 @@ try {
   }
   for (let i=0;i<6;i++) {
     const order = i%2 ? [...files].reverse() : files;
-    const pair = {condition:i?'restart':'fresh-profile', order:order.map(d=>d.label), observations:{}};
+    const pair = {condition:i?'restart':'post-setup-diagnostic-not-comparable', order:order.map(d=>d.label), observations:{}};
     for (const d of order) {
       await requireIdle();
       const {stdout} = await execPS(['-STA','-File',script,'-Binary',d.bin,'-Title',d.product,'-Port',String(d.port),'-Build',d.build]);

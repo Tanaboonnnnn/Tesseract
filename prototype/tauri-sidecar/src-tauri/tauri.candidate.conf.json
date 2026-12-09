@@ -1,5 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "build": {"frontendDist": "candidate-bootstrap"},
+  "app": {"security": {"capabilities": [{
+    "identifier": "candidate-setup-only",
+    "description": "Only the embedded first-run window may preview or create the fixed Candidate workspace.",
+    "windows": ["candidate-setup"],
+    "permissions": ["allow-import-preview", "allow-import-choose", "allow-import-confirm", "allow-import-fresh", "allow-import-later"]
+  }]}},
   "productName": "Tesseract Desktop Candidate",
   "mainBinaryName": "tesseract-desktop-candidate",
   "version": "0.6.8-desktop-candidate.1",

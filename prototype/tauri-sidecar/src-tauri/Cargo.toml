@@ -23,3 +23,7 @@ tempfile = "3"
 dunce = "1"
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+# Already in the locked Tauri dependency graph; no runtime or bundled DLL is added.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

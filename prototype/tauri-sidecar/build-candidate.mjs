@@ -16,6 +16,8 @@ const installerConfig = path.join(app, 'tauri.candidate.conf.json');
 const config = JSON.parse(await fs.readFile(installerConfig, 'utf8'));
 assert.match(config.version, /^0\.6\.8-desktop-candidate\.[1-9]\d*$/);
 assert.equal(config.identifier, 'dev.tesseract.desktop-candidate');
+const importBuild = spawnSync(process.execPath, [path.join(root, 'stage.mjs'), '--candidate-import-only'], {cwd:root, stdio:'inherit'});
+if (importBuild.error || importBuild.status !== 0) throw importBuild.error ?? Error('Candidate import staging failed');
 const resources = path.join(app, 'staged');
 const runtime = path.join(resources, 'node', 'node.exe');
 const sidecar = path.join(app, 'binaries', 'tesseract-sidecar-x86_64-pc-windows-msvc.exe');
@@ -38,7 +40,7 @@ function run(command, args, env = process.env) {
 }
 assert.match(exeVersion.version, /^24\./);
 assert.equal(await sha256(runtime), exeVersion.binarySha256);
-for (const f of [sidecar, path.join(resources, 'backend', 'server.mjs'),
+for (const f of [sidecar, path.join(resources, 'backend', 'desktop-import.mjs'), path.join(resources, 'backend', 'server.mjs'),
   path.join(resources, 'backend', 'mcp-stdio.mjs'), path.join(resources, 'web', 'index.html')]) {
   assert((await fs.stat(f)).isFile(), 'Run stage.mjs first: ' + f);
 }

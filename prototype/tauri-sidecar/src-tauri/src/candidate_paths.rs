@@ -16,7 +16,10 @@ const LINUX_RESOURCES: &str = "/usr/lib/Tesseract Desktop Candidate/p5";
 #[cfg(target_os = "linux")]
 const LINUX_SIDECAR: &str = "tesseract-candidate-sidecar";
 
+#[derive(Clone)]
 pub struct CandidatePaths {
+    pub root: PathBuf,
+    root_handle: std::sync::Arc<fs::File>,
     pub workspace: PathBuf,
     pub home: PathBuf,
     pub webview: PathBuf,
@@ -82,11 +85,11 @@ fn ensure_private_child(parent: &Path, name: &str, marker_name: &str) -> Result<
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().mode(0o700).create(&target)
     };
-    match created {
-        Ok(()) => {},
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {},
+    let is_new = match created {
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
         Err(e) => return Err(e.into()),
-    }
+    };
     if !physical_directory(&fs::symlink_metadata(&target)?) {
         return Err("Refusing a redirected or non-private Candidate state directory".into());
     }
@@ -100,9 +103,9 @@ fn ensure_private_child(parent: &Path, name: &str, marker_name: &str) -> Result<
             if !valid_marker(&m) {
                 return Err("Invalid Candidate state marker".into());
             }
-        },
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            if fs::read_dir(&actual)?.next().is_some() {
+            if !is_new || fs::read_dir(&actual)?.next().is_some() {
                 return Err("Refusing nonempty Candidate state without its marker".into());
             }
             let mut options = fs::OpenOptions::new();
@@ -113,7 +116,7 @@ fn ensure_private_child(parent: &Path, name: &str, marker_name: &str) -> Result<
                 options.mode(0o600);
             }
             options.open(marker)?;
-        },
+        }
         Err(e) => return Err(e.into()),
     }
     Ok(actual)
@@ -150,9 +153,17 @@ fn current_state_base(local_data: &Path, installed_binary: &Path) -> Result<Path
 fn require_package_entry(path: &Path, directory: bool) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let m = fs::symlink_metadata(path)?;
-    let valid_kind = if directory { m.is_dir() } else { m.is_file() && m.mode() & 0o111 != 0 };
+    let valid_kind = if directory {
+        m.is_dir()
+    } else {
+        m.is_file() && m.mode() & 0o111 != 0
+    };
     if !valid_kind || m.uid() != 0 || m.mode() & 0o022 != 0 {
-        return Err(format!("Refusing an untrusted Candidate package entry: {}", path.display()).into());
+        return Err(format!(
+            "Refusing an untrusted Candidate package entry: {}",
+            path.display()
+        )
+        .into());
     }
     Ok(())
 }
@@ -160,7 +171,10 @@ fn require_package_entry(path: &Path, directory: bool) -> Result<()> {
 #[cfg(target_os = "linux")]
 pub fn linux_resources() -> Result<PathBuf> {
     let root = PathBuf::from(LINUX_RESOURCES);
-    require_package_entry(root.parent().ok_or("Missing Candidate resource parent")?, true)?;
+    require_package_entry(
+        root.parent().ok_or("Missing Candidate resource parent")?,
+        true,
+    )?;
     require_package_entry(&root, true)?;
     Ok(root)
 }
@@ -175,14 +189,19 @@ pub fn linux_sidecar(resources: &Path) -> Result<PathBuf> {
     Ok(helper)
 }
 
-pub fn open(local_data: &Path, installed_binary: &Path) -> Result<CandidatePaths> {
+pub fn prepare(local_data: &Path, installed_binary: &Path) -> Result<CandidatePaths> {
     let base = current_state_base(local_data, installed_binary)?;
     let root = ensure_private_child(&base, ROOT, ".candidate-state-v1")?;
-    Ok(CandidatePaths {
-        workspace: ensure_private_child(&root, "workspace", ".tesseract-prototype-workspace")?,
+    let root_handle = std::sync::Arc::new(open_directory(&root)?);
+    let paths = CandidatePaths {
+        root: root.clone(),
+        root_handle,
+        workspace: root.join("workspace"),
         home: ensure_private_child(&root, "sidecar-profile", ".candidate-sidecar-profile-v1")?,
         webview: ensure_private_child(&root, "webview-profile", ".candidate-webview-profile-v1")?,
-    })
+    };
+    paths.prune_abandoned();
+    Ok(paths)
 }
 
 #[cfg(all(test, windows))]
@@ -197,16 +216,25 @@ mod tests {
         fs::create_dir(&install).unwrap();
         let bin = install.join("tesseract-desktop-candidate.exe");
         fs::write(&bin, b"fake PE").unwrap();
-        let first = open(base, &bin).unwrap();
+        let first = prepare(base, &bin).unwrap();
+        assert!(!first.has_workspace().unwrap());
+        first.fresh().unwrap();
         assert!(!first.workspace.starts_with(&install));
         assert!(!first.home.starts_with(&first.workspace));
         assert!(!first.webview.starts_with(&first.home));
         fs::write(first.workspace.join("draft ไทย"), b"synthetic").unwrap();
         fs::write(first.home.join("profile ไทย"), b"synthetic").unwrap();
-        let second = open(base, &bin).unwrap();
-        assert_eq!(fs::read(second.workspace.join("draft ไทย")).unwrap(), b"synthetic");
-        assert_eq!(fs::read(second.home.join("profile ไทย")).unwrap(), b"synthetic");
-        assert!(open(base, &first.workspace.join("draft ไทย")).is_err());
+        let second = prepare(base, &bin).unwrap();
+        assert!(second.has_workspace().unwrap());
+        assert_eq!(
+            fs::read(second.workspace.join("draft ไทย")).unwrap(),
+            b"synthetic"
+        );
+        assert_eq!(
+            fs::read(second.home.join("profile ไทย")).unwrap(),
+            b"synthetic"
+        );
+        assert!(prepare(base, &first.workspace.join("draft ไทย")).is_err());
     }
 
     #[test]
@@ -218,5 +246,338 @@ mod tests {
         fs::write(unrelated.join("legacy"), b"unchanged").unwrap();
         assert!(ensure_private_child(&base, ROOT, ".candidate-state-v1").is_err());
         assert_eq!(fs::read(unrelated.join("legacy")).unwrap(), b"unchanged");
+    }
+}
+
+const WORKSPACE_MARKER: &str = ".tesseract-prototype-workspace";
+
+fn open_directory(path: &Path) -> std::io::Result<fs::File> {
+    let mut f = fs::OpenOptions::new();
+    f.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Hold the directory against renames/deletion while using its pathname.
+        f.custom_flags(0x02000000 | 0x00200000).share_mode(1 | 2); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    }
+    f.open(path)
+}
+
+const TX_MARKER: &str = ".candidate-import-owner-v1";
+pub struct ImportTxn {
+    lock: Option<fs::File>,
+    tmp: tempfile::TempDir,
+}
+impl ImportTxn {
+    pub fn path(&self) -> &Path {
+        self.tmp.path()
+    }
+}
+impl Drop for ImportTxn {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+    }
+}
+fn txn_lock(dir: &Path, create: bool) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create_new(create);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0).custom_flags(0x00200000);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(0o400000); /* O_NOFOLLOW */
+    }
+    let file = options.open(dir.join(TX_MARKER))?;
+    if !valid_marker(&file.metadata()?) {
+        return Err("Invalid scratch lease".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn flock(fd: i32, op: i32) -> i32;
+        }
+        if unsafe { flock(file.as_raw_fd(), 2 | 4) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(file)
+}
+
+impl CandidatePaths {
+    fn validate_root(&self) -> Result<()> {
+        let current = fs::symlink_metadata(&self.root)?;
+        if !physical_directory(&current)
+            || !valid_marker(&fs::symlink_metadata(
+                self.root.join(".candidate-state-v1"),
+            )?)
+            || !same_path(&dunce::canonicalize(&self.root)?, &self.root)
+        {
+            return Err("Invalid Candidate state".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = self.root_handle.metadata()?;
+            if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+                return Err("Candidate state changed".into());
+            }
+        }
+        Ok(())
+    }
+    // Existing unmarked, empty, partial, redirected, or foreign workspace is never adopted.
+    pub fn has_workspace(&self) -> Result<bool> {
+        self.validate_root()?;
+        let dir = match fs::symlink_metadata(&self.workspace) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if !physical_directory(&dir)
+            || !same_path(&dunce::canonicalize(&self.workspace)?, &self.workspace)
+            || !fs::symlink_metadata(self.workspace.join(WORKSPACE_MARKER))
+                .is_ok_and(|m| valid_marker(&m))
+        {
+            return Err("The existing Candidate workspace cannot be verified. Nothing was overwritten or imported.".into());
+        }
+        Ok(true)
+    }
+    pub fn transaction(&self) -> Result<ImportTxn> {
+        if self.has_workspace()? {
+            return Err("Destination already exists".into());
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".candidate-import-").rand_bytes(18);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let tmp = builder.tempdir_in(&self.root)?;
+        let lock = txn_lock(tmp.path(), true)?;
+        Ok(ImportTxn {
+            lock: Some(lock),
+            tmp,
+        })
+    }
+    // Remove only our own exact, marked, currently unlocked private transactions. A missing,
+    // changed or foreign marker means leave the directory alone. Never touch a source or workspace.
+    fn prune_abandoned(&self) {
+        if self.validate_root().is_err() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(suffix) = name.strip_prefix(".candidate-import-") else {
+                continue;
+            };
+            if suffix.len() != 18 || !suffix.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let path = e.path();
+            if !fs::symlink_metadata(&path).is_ok_and(|m| physical_directory(&m))
+                || !dunce::canonicalize(&path).is_ok_and(|a| same_path(&a, &path))
+                || !fs::symlink_metadata(path.join(TX_MARKER)).is_ok_and(|m| valid_marker(&m))
+            {
+                continue;
+            }
+            let Ok(lease) = txn_lock(&path, false) else {
+                continue;
+            };
+            let Ok(contents) = fs::read_dir(&path) else {
+                continue;
+            };
+            if !contents.into_iter().all(|e| {
+                e.ok()
+                    .and_then(|e| e.file_name().into_string().ok())
+                    .is_some_and(|n| {
+                        n == TX_MARKER
+                            || n == "workspace"
+                            || n.strip_prefix("tesseract-import-").is_some_and(|r| {
+                                r.len() == 6 && r.bytes().all(|b| b.is_ascii_alphanumeric())
+                            })
+                    })
+            }) {
+                continue;
+            }
+            // On Windows the open lease excludes deletion; release only after we established it is stale.
+            drop(lease);
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+    pub fn fresh(&self) -> Result<()> {
+        let tx = self.transaction()?;
+        let src = tx.path().join("workspace");
+        #[cfg(windows)]
+        fs::create_dir(&src)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&src)?;
+        }
+        self.publish(&tx)
+    }
+    pub fn publish(&self, tx: &ImportTxn) -> Result<()> {
+        if self.has_workspace()?
+            || tx.path().parent() != Some(self.root.as_path())
+            || !physical_directory(&fs::symlink_metadata(tx.path())?)
+        {
+            return Err("Destination already exists or transaction directory changed".into());
+        }
+        let src = tx.path().join("workspace");
+        if !physical_directory(&fs::symlink_metadata(&src)?)
+            || !same_path(&dunce::canonicalize(&src)?, &src)
+        {
+            return Err("Invalid private transaction workspace".into());
+        }
+        let mut marker = fs::OpenOptions::new();
+        marker.create_new(true).write(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            marker.mode(0o600);
+        }
+        marker.open(src.join(WORKSPACE_MARKER))?.sync_all()?;
+        self.publish_no_replace(tx.path())
+    }
+    fn publish_no_replace(&self, transaction: &Path) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::raw::{c_char, c_int, c_uint};
+            extern "C" {
+                fn renameat2(
+                    oldfd: c_int,
+                    old: *const c_char,
+                    newfd: c_int,
+                    new: *const c_char,
+                    flags: c_uint,
+                ) -> c_int;
+            }
+            let owned_stage = open_directory(transaction)?;
+            let name = b"workspace\0".as_ptr().cast();
+            // NOREPLACE also refuses an existing *empty* directory. There is no check-then-rename fallback.
+            if unsafe {
+                renameat2(
+                    owned_stage.as_raw_fd(),
+                    name,
+                    self.root_handle.as_raw_fd(),
+                    name,
+                    1,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn MoveFileExW(old: *const u16, new: *const u16, flags: u32) -> i32;
+            }
+            let old: Vec<_> = transaction
+                .join("workspace")
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let new: Vec<_> = self
+                .workspace
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            // Same-volume rename, no replace-existing flag and no copy fallback.
+            if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), 0) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod first_run_tests {
+    use super::*;
+    fn fixture(base: &Path) -> CandidatePaths {
+        let base = dunce::canonicalize(base).unwrap();
+        let root = ensure_private_child(&base, ROOT, ".candidate-state-v1").unwrap();
+        let root_handle = std::sync::Arc::new(open_directory(&root).unwrap());
+        CandidatePaths {
+            workspace: root.join("workspace"),
+            home: root.join("home"),
+            webview: root.join("webview"),
+            root,
+            root_handle,
+        }
+    }
+    #[test]
+    fn deferral_has_no_workspace_and_fresh_never_clobbers() {
+        let t = tempfile::tempdir().unwrap();
+        let p = fixture(t.path());
+        assert!(!p.has_workspace().unwrap());
+        assert!(!p.workspace.exists());
+        p.fresh().unwrap();
+        assert!(p.has_workspace().unwrap());
+        fs::write(p.workspace.join("keep"), b"do not touch").unwrap();
+        assert!(p.fresh().is_err());
+        assert_eq!(fs::read(p.workspace.join("keep")).unwrap(), b"do not touch");
+    }
+    #[test]
+    fn refuses_even_an_empty_directory_created_after_preview() {
+        let t = tempfile::tempdir().unwrap();
+        let p = fixture(t.path());
+        let tx = p.transaction().unwrap();
+        fs::create_dir(p.workspace.clone()).unwrap();
+        assert!(p.publish(&tx).is_err());
+        assert_eq!(fs::read_dir(&p.workspace).unwrap().count(), 0);
+    }
+    #[test]
+    fn kernel_no_replace_keeps_both_real_empty_directories() {
+        let t = tempfile::tempdir().unwrap();
+        let p = fixture(t.path());
+        let tx = p.transaction().unwrap();
+        fs::create_dir(tx.path().join("workspace")).unwrap();
+        fs::create_dir(&p.workspace).unwrap();
+        assert!(p.publish_no_replace(tx.path()).is_err());
+        assert!(tx.path().join("workspace").is_dir());
+        assert!(p.workspace.is_dir());
+    }
+    #[test]
+    fn only_known_stale_transactions_can_be_pruned() {
+        let t = tempfile::tempdir().unwrap();
+        let p = fixture(t.path());
+        let active = p.transaction().unwrap();
+        let orphan = p.transaction().unwrap();
+        let orphan_path = orphan.path().to_owned();
+        // Simulate a terminated host: let OS release lock, intentionally retain on-disk scratch.
+        let mut orphan = std::mem::ManuallyDrop::new(orphan);
+        drop(orphan.lock.take());
+        let unknown = p.root.join(".candidate-import-000000000000000000");
+        fs::create_dir(&unknown).unwrap();
+        p.prune_abandoned();
+        assert!(active.path().is_dir());
+        assert!(unknown.is_dir());
+        assert!(!orphan_path.exists());
+    }
+    #[test]
+    fn refuses_preexisting_empty_unowned_root() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join(ROOT);
+        fs::create_dir(&root).unwrap();
+        assert!(ensure_private_child(t.path(), ROOT, ".candidate-state-v1").is_err());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
     }
 }

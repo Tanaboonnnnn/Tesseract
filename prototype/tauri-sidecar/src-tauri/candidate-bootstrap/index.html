@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Set up Tesseract Desktop Candidate</title><link rel="stylesheet" href="setup.css"><script src="setup.js" defer></script>
+</head><body><main>
+<header><p class="eyebrow">Tesseract / Desktop Candidate</p><h1>Bring your workspace.</h1>
+<p>Keep your original where it is. Preview a local data folder, then choose whether to copy it into this Candidate.</p></header>
+<section aria-labelledby="select-title"><h2 id="select-title"><span>01</span> Select a data folder</h2>
+<p>For a portable install, choose the <code>data</code> folder beside <code>app</code>, not the folder containing both. If you used a custom data path, choose that folder instead.</p>
+<div id="drop"><strong>Drop one folder here</strong><button id="choose" type="button">Choose folder</button></div>
+<form id="path-form"><label for="source-path">Or enter its full local path</label><div class="line">
+<input id="source-path" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" dir="ltr"><button id="preview" type="button">Preview folder</button></div></form></section>
+<p id="status" class="status" role="status" aria-live="polite">Nothing has been copied.</p>
+<section id="review" hidden aria-labelledby="review-title"><h2 id="review-title"><span>02</span> Review the copy</h2>
+<p id="summary"></p><p>Classroom revisions, publication history and quiz attempts are included when present. Saved connector sign-ins, browser profiles and the separate workspace undo log are not copied.</p>
+<div id="consent"><label for="source-kind">What is this folder?</label><select id="source-kind"><option value="">Select source type</option><option value="original">Original workspace</option><option value="offline-backup">Complete backup made while all writers were stopped</option><option value="unknown">Partial or unknown copy (preview only)</option></select>
+<div id="no-classroom-note" hidden><p>No Classroom database was found. If you had courses, drafts or quiz history, stop and choose the complete data folder, including its hidden <code>.classroom</code> folder.</p>
+<label class="check"><input type="checkbox" id="no-classroom"><span>I expect a workspace without Classroom data.</span></label></div>
+<label class="check"><input type="checkbox" id="offline" aria-label="I stopped all writers"><span>I stopped the old app, its background server, every separate MCP server and sync process, and will keep the source unchanged. For a backup, I know all writers were stopped when it was made.</span></label>
+<p>Setup verifies the copy, but cannot prove every old writer is stopped.</p>
+<button class="primary" type="button" id="confirm" disabled>Import workspace</button></div></section>
+<footer><button type="button" id="later">Decide later</button><div><button type="button" id="fresh">Start fresh</button><p>Creates a new workspace. This importer won’t merge into it later.</p></div></footer>
+</main></body></html>

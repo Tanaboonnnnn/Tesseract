@@ -15,7 +15,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_BUILD_JOBS: '2'
@@ -79,6 +79,21 @@ jobs:
         run: |
           git fetch --depth=1 origin tag v0.6.8-rc.3
           node prototype/tauri-sidecar/test/migration/workspace-copy-smoke.mjs --legacy-rc3
+      - name: Build test-only, pinned RC3 comparator for installed import acceptance
+        if: ${{ success() && github.ref_name == 'candidate/tauri-desktop-full' }}
+        shell: bash
+        run: |
+          output="$RUNNER_TEMP/qa-import-comparator/rc3.mjs"
+          node prototype/tauri-sidecar/test/migration/build-legacy-import-probe.mjs "$output"
+          (cd "$RUNNER_TEMP/qa-import-comparator" && sha256sum rc3.mjs > SHA256SUMS)
+      - name: Transfer the old-server test comparator (not a release asset)
+        if: ${{ success() && runner.os == 'Linux' && github.ref_name == 'candidate/tauri-desktop-full' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qa-pinned-rc3-import-comparator
+          path: ${{ runner.temp }}/qa-import-comparator/
+          retention-days: 1
+          if-no-files-found: error
       - name: Owned-process cleanup and stdio
         if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         shell: bash
@@ -208,11 +223,12 @@ jobs:
         if: ${{ success() && runner.os == 'Windows' && github.ref_name == 'candidate/tauri-desktop-full' }}
         env:
           TESSERACT_INSTALLER_SMOKE: '1'
+          TESSERACT_RC3_COMPARATOR: ${{ runner.temp }}/qa-import-comparator/rc3.mjs
         shell: pwsh
         run: |
-          cargo test --locked --manifest-path prototype/tauri-sidecar/src-tauri/Cargo.toml --features windows-candidate candidate_paths
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node prototype/tauri-sidecar/build-candidate.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path prototype/tauri-sidecar/src-tauri/Cargo.toml --features windows-candidate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bundle = 'prototype/tauri-sidecar/src-tauri/target/candidate/x86_64-pc-windows-msvc/release/bundle/nsis'
           $setup = @(Get-ChildItem -LiteralPath $bundle -Filter '*-setup.exe' -File)
@@ -244,6 +260,7 @@ jobs:
         run: |
           set -eu
           node prototype/tauri-sidecar/build-candidate-linux.mjs
+          cargo test --locked --manifest-path prototype/tauri-sidecar/src-tauri/Cargo.toml --features linux-candidate
           src=prototype/tauri-sidecar/src-tauri/target/candidate-linux/x86_64-unknown-linux-gnu/release/bundle/deb
           package=Tesseract-Desktop-Candidate-ubuntu-24.04-amd64.deb
           output="$RUNNER_TEMP/tesseract-ubuntu-untested"
@@ -277,7 +294,7 @@ jobs:
     needs: verify
     if: ${{ github.ref_name == 'candidate/tauri-desktop-full' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
         with:
@@ -286,17 +303,25 @@ jobs:
         with:
           name: tesseract-candidate-ubuntu-24.04-amd64-untested
           path: ${{ runner.temp }}/tesseract-ubuntu-untested/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: qa-pinned-rc3-import-comparator
+          path: ${{ runner.temp }}/qa-import-comparator/
+      - name: Verify independently transferred test comparator
+        shell: bash
+        run: cd "$RUNNER_TEMP/qa-import-comparator" && sha256sum --strict -c SHA256SUMS
       - name: Install only the native display and accessibility harness
         shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             xvfb xauth x11-utils openbox wmctrl desktop-file-utils \
-            dbus-x11 libglib2.0-bin at-spi2-core gir1.2-atspi-2.0 python3-gi
+            dbus-x11 libglib2.0-bin at-spi2-core gir1.2-atspi-2.0 gir1.2-gtk-3.0 python3-gi xdotool xclip
       - name: Install, launch, restart and remove the exact Ubuntu Candidate
         id: ubuntu_candidate
         env:
           TESSERACT_INSTALLER_SMOKE: '1'
+          TESSERACT_RC3_COMPARATOR: ${{ runner.temp }}/qa-import-comparator/rc3.mjs
         shell: bash
         run: |
           set -eu
@@ -351,6 +376,8 @@ jobs:
           name: tesseract-candidate-windows-x64
           path: ${{ runner.temp }}/profile-candidate/
       - name: Profile exact tested Candidate against released Preview
+        env:
+          TESSERACT_INSTALLER_SMOKE: '1'
         shell: pwsh
         run: |
           $preview = Join-Path $env:RUNNER_TEMP 'Tesseract-Preview-windows-x64-setup.exe'

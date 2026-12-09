@@ -21,22 +21,39 @@ export async function buildLegacyProbe(root) {
   // Relative paths avoid GNU tar interpreting a Windows drive colon as a remote archive.
   execFileSync('tar',['-xf',path.basename(archive),'-C',path.basename(legacy)],{cwd:root});
   const cwd=path.join(legacy,'app');
-  // Use the dependencies already installed by the owning CI job. Re-running npm
-  // inside the scratch workspace can stall on Windows. The archived RC3 server
-  // resolves its own relative source normally; the other workspaces' runtime
-  // sources and package versions must be identical to what RC3 depended on.
-  execFileSync('git',['diff','--exit-code',pin,'--','app/package.json','app/package-lock.json',
-    'app/packages/core','app/packages/gcal','app/apps/mcp/src','app/apps/mcp/package.json'],{cwd:repo});
+  // RC3 must run RC3's own workspace sources, including core. The current
+  // candidate is expected to change them. Reuse only third-party packages
+  // from npm ci against an identical lockfile; never reuse an @tesseract link.
+  execFileSync('git',['diff','--exit-code',pin,'--','app/package.json','app/package-lock.json'],{cwd:repo});
   const installed=await fs.realpath(path.join(repo,'app','node_modules'));
-  assert((await fs.stat(installed)).isDirectory(),'Run npm ci in the current app first');
-  for (const [name,rel] of [['core','packages/core'],['gcal','packages/gcal'],['mcp','apps/mcp']]){
-    const linked=await fs.realpath(path.join(installed,'@tesseract',name));
-    const expected=await fs.realpath(path.join(repo,'app',rel));
-    assert.equal(path.relative(expected,linked),'','Unexpected installed workspace dependency: '+name);
+  const modules=path.join(cwd,'node_modules'), scope=path.join(modules,'@tesseract');
+  await fs.mkdir(scope,{recursive:true});
+  for (const ent of await fs.readdir(installed,{withFileTypes:true})) {
+    if (ent.name.startsWith('.') || ent.name==='@tesseract') continue;
+    assert(ent.isDirectory()&&!ent.isSymbolicLink(),'Unexpected non-package in npm ci');
+    await fs.symlink(path.join(installed,ent.name),path.join(modules,ent.name),win?'junction':'dir');
   }
-  const link=path.join(cwd,'node_modules');
-  await fs.symlink(installed,link,win?'junction':'dir');
-  return {entry:path.join(cwd,'apps/server/src/main.ts'),close:()=>fs.unlink(link)};
+  const workspaces=new Map();
+  for (const group of ['packages','apps']) {
+    for (const name of await fs.readdir(path.join(cwd,group))) {
+      const dir=path.join(cwd,group,name);
+      const pkg=JSON.parse(await fs.readFile(path.join(dir,'package.json'),'utf8'));
+      assert.match(pkg.name,/^@tesseract\/[a-z0-9-]+$/);
+      assert(!workspaces.has(pkg.name));
+      workspaces.set(pkg.name,dir);
+      const link=path.join(scope,pkg.name.slice('@tesseract/'.length));
+      await fs.symlink(dir,link,win?'junction':'dir');
+      assert.equal(path.relative(await fs.realpath(dir),await fs.realpath(link)),'');
+    }
+  }
+  for (const pkg of ['@tesseract/core','@tesseract/gcal','@tesseract/mcp']) assert(workspaces.has(pkg));
+  // Remove only our links (not their targets), especially Windows junctions.
+  return {entry:path.join(cwd,'apps/server/src/main.ts'),close:async()=>{
+    for(const name of await fs.readdir(scope)) await fs.unlink(path.join(scope,name));
+    await fs.rmdir(scope);
+    for(const name of await fs.readdir(modules)) await fs.unlink(path.join(modules,name));
+    await fs.rmdir(modules);
+  }};
 }
 
 export async function exercisePreviewServer({root, profile, dir, entry, runtime}, check) {

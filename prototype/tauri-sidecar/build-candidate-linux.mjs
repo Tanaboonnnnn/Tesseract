@@ -47,6 +47,8 @@ function run(file, args, opts = {}) {
   return p.stdout;
 }
 
+const importBuild = spawnSync(process.execPath, [path.join(root, 'stage.mjs'), '--candidate-import-only'], {cwd:root, stdio:'inherit'});
+if (importBuild.error || importBuild.status !== 0) throw importBuild.error ?? Error('Candidate import staging failed');
 const resources = path.join(app, 'staged');
 const nodePath = path.join(resources, 'node', 'node');
 const nodeProof = JSON.parse(await fs.readFile(path.join(resources, 'node', 'provenance.json'), 'utf8'));
@@ -55,7 +57,7 @@ await stagedFile(sidecar, true);
 await stagedFile(nodePath, true);
 assert.match(nodeProof.version, /^24\./);
 assert.equal(await sha256(nodePath), nodeProof.binarySha256, 'Staged Linux Node bytes changed');
-const kept = ['backend/server.mjs', 'backend/mcp-stdio.mjs', 'web/index.html', 'node/LICENSE', 'node/provenance.json',
+const kept = ['backend/desktop-import.mjs', 'backend/server.mjs', 'backend/mcp-stdio.mjs', 'web/index.html', 'node/LICENSE', 'node/provenance.json',
   'licenses/TESSERACT-LICENSE', 'licenses/COMGU-LICENSE'];
 for (const rel of kept) await stagedFile(path.join(resources, rel));
 const previous = await fs.readdir(bundle).catch(e => {

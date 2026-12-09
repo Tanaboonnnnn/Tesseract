@@ -92,10 +92,10 @@ def port_closed(port=24320):
         return sock.connect_ex(("127.0.0.1", port)) == errno.ECONNREFUSED
 
 
-def windows(env):
+def windows(env, title=PRODUCT):
     result = command("/usr/bin/wmctrl", "-lp", env=env)
     rows = [line.split(maxsplit=4) for line in result.splitlines()]
-    return [(row[0], int(row[2])) for row in rows if len(row) == 5 and row[-1] == PRODUCT]
+    return [(row[0], int(row[2])) for row in rows if len(row) == 5 and row[-1] == title]
 
 
 def api(path, payload=None, code=200):
@@ -237,12 +237,14 @@ def run_lifecycle(deb, want):
 
         # Hold synthetic legacy/preview listeners; no real competitors touched.
         others = []
-        for port in (4320, 14320):
-            s = stack.enter_context(socket.socket())
-            s.bind(("127.0.0.1", port))
-            s.listen()
-            s.setblocking(False)
-            others.append(s)
+        def hold_unrelated_listeners():
+            for port in (4320, 14320):
+                s = stack.enter_context(socket.socket())
+                s.bind(("127.0.0.1", port))
+                s.listen()
+                s.setblocking(False)
+                others.append(s)
+        assert port_closed(4320) and port_closed(14320), "Refusing existing listeners on the hosted runner"
 
         # Save app diagnostics on the disposable fixture only.
         with (base / "openbox.log").open("w+") as window_log:
@@ -296,7 +298,7 @@ def run_lifecycle(deb, want):
                     assert not installed() and not BIN.exists() and not DESKTOP.exists()
                     assert not NODE.exists() and not SIDECAR.exists()
 
-                def start():
+                def launch():
                     nonlocal current
                     assert port_closed(), "Candidate port already occupied; refusing to adopt it"
                     assert not windows(env) and not fixture_shells(), "Unexpected Candidate process or window"
@@ -310,6 +312,33 @@ def run_lifecycle(deb, want):
                     assert len(owned_shells) == 1, owned_shells
                     pid, stamp = owned_shells[0]
                     current = (None, pid, stamp)
+                    return pid, stamp, start_time
+
+                oracle = Path(__file__).resolve().parents[1] / "migration/installed-import-oracle.mjs"
+                fx = base / "tess-installed-import-acceptance"
+                reference = Path(os.environ["TESSERACT_RC3_COMPARATOR"]).resolve(strict=True)
+                fixture = (fx / "RC3 test installation/data ไทย", fx / "unfinished WAL ไทย")
+                workspace = candidate / "workspace"
+                def oracle_step(op, *args):
+                    print(command(NODE, oracle, op, fx, *args, timeout=40), flush=True)
+                def wizard(pid, mode, paths=fixture):
+                    tool = Path(__file__).with_name("ubuntu-import-wizard.py").resolve()
+                    print(command("/usr/bin/python3", tool, str(pid), mode, *paths, timeout=150,
+                                  env={**env, "GITHUB_ACTIONS": os.environ["GITHUB_ACTIONS"],
+                                       "TESSERACT_INSTALLER_SMOKE": os.environ["TESSERACT_INSTALLER_SMOKE"]}), flush=True)
+
+                def start(importing=False):
+                    nonlocal current
+                    needs_choice = not os.path.lexists(workspace)
+                    pid, stamp, start_time = launch()
+                    if needs_choice:
+                        if importing:
+                            wizard(pid, "prepare")
+                            assert port_closed() and not os.path.lexists(workspace)
+                            oracle_step("source")
+                            wizard(pid, "commit")
+                        else:
+                            wizard(pid, "fresh")
                     visible = until("Installed entry did not open a Candidate window", lambda: windows(env), 30)
                     assert len(visible) == 1 and visible[0][1] == pid, visible
                     handle = visible[0][0]
@@ -367,6 +396,61 @@ def run_lifecycle(deb, want):
                         assert (candidate / subdir).is_dir() and not (candidate / subdir).is_symlink()
 
                 install()
+                fx.mkdir(mode=0o700)
+                oracle_step("seed", NODE, reference)
+                pid, stamp, _ = launch()
+                # Genuine independent RC3 desktop (not a busy file or a fabricated session)
+                # on the old loopback port; its workspace has NO SQLite helper.
+                import select
+                with subprocess.Popen([NODE, oracle, "active", fx, NODE, reference],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=app_log, cwd=run_from) as independent:
+                    try:
+                        assert select.select([independent.stdout], [], [], 14)[0], "RC3 identity timed out"
+                        assert independent.stdout.readline().strip() == b"READY owned RC3"
+                        wizard(pid, "active", (fx / "active sidecar fixture/data", fixture[1]))
+                        assert port_closed() and not os.path.lexists(workspace)
+                    finally:
+                        independent.stdin.close()
+                        try: assert independent.wait(timeout=12) == 0, "RC3 failed to stop after EOF"
+                        except subprocess.TimeoutExpired:
+                            independent.kill();independent.wait();raise
+                wizard(pid, "prepare", (fx / "later changed", fixture[1]))
+                oracle_step("change")
+                wizard(pid, "stale")
+                assert port_closed() and not os.path.lexists(workspace)
+                wizard(pid, "precheck")
+                assert not any(process_exe(p) in (NODE, SIDECAR) for p in descendants(pid)), "Premature backend process"
+                assert port_closed() and not os.path.lexists(workspace), "Preview created a target or opened the listener"
+                oracle_step("source")
+                # Occupy the fixed target after successful preview; even the late race must not clobber it.
+                workspace.mkdir(mode=0o700)
+                occupant = workspace / "fixture-already-here.txt"
+                occupant.write_text("unrelated synthetic target")
+                wizard(pid, "conflict")
+                assert list(workspace.iterdir()) == [occupant] and occupant.read_text() == "unrelated synthetic target"
+                assert port_closed()
+                oracle_step("source")
+                wizard(pid, "later")
+                until("Cancel did not quit the owned setup without opening a listener",
+                      lambda: process_stamp(pid) != stamp and port_closed(), 10)
+                current = None
+                workspace.rename(candidate / "qa-refused-target")
+                start(importing=True)
+                oracle_step("online", workspace, build_fingerprint())
+                stop()
+                oracle_step("offline", workspace)
+                start()
+                oracle_step("online", workspace, build_fingerprint())
+                stop()
+                oracle_step("offline", workspace)
+                oracle_step("reopen", NODE, reference)
+                # Retain the imported account in this private temporary tree while
+                # independently exercising first-run "Start fresh" and original lifecycle gates.
+                candidate.rename(profile / "qa-imported-candidate")
+                hold_unrelated_listeners()  # original fresh/restart/reinstall must not contact these
+                print("PASS exact installed Ubuntu Candidate import, native selection/drop/paste, occupied target and "
+                      "WAL refusal, restart, retained original reopens in RC3.", flush=True)
                 start()
                 assert api("/api/notes") == [], "Candidate workspace was not freshly initialized"
                 assert api("/api/notes", NOTE, 201)["title"] == TITLE

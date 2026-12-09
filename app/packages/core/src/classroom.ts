@@ -129,7 +129,7 @@ const bundleIssue=(i:z.core.$ZodIssue):ClassroomIssue=>{
   return {code:"VALIDATION",path:["bundle",...i.path].join("."),message:i.message,
     ...(typeof detail?.rule==="string"&&typeof detail.fix==="string"?{rule:detail.rule,fix:detail.fix}:{})};
 };
-function storedBundle(body:string):ClassroomBundle{
+export function storedBundle(body:string):ClassroomBundle{
   let value:unknown;
   try { value=JSON.parse(body); } catch { throw new BrainError("VALIDATION","This stored course revision is unreadable."); }
   if(!value||typeof value!=="object"||!("schema_version" in value)||
@@ -212,11 +212,29 @@ type RevisionSummary = { revision_id: string; course_id: string; title: string; 
 type RevisionRow = RevisionSummary & { body: string; sequence: number };
 type AttemptRow = { attempt_id: string; revision_id: string; lesson_id: string; question_id: string; answer: string; score: number | null; created_at: string };
 
+/** Canonical DDL; also used to recognize and rebuild known closed legacy stores. */
+export const CLASSROOM_SQL_SCHEMA = `
+          CREATE TABLE IF NOT EXISTS revisions (
+            sequence INTEGER PRIMARY KEY, revision_id TEXT NOT NULL UNIQUE, course_id TEXT NOT NULL,
+            title TEXT NOT NULL, created_at TEXT NOT NULL, body TEXT NOT NULL,
+            request_id TEXT NOT NULL UNIQUE, payload_hash TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS revisions_course ON revisions(course_id, sequence);
+          CREATE TABLE IF NOT EXISTS published (course_id TEXT PRIMARY KEY, revision_id TEXT NOT NULL REFERENCES revisions(revision_id));
+          CREATE TABLE IF NOT EXISTS history (revision_id TEXT PRIMARY KEY REFERENCES revisions(revision_id));
+          CREATE TABLE IF NOT EXISTS attempts (
+            attempt_id TEXT PRIMARY KEY, revision_id TEXT NOT NULL REFERENCES revisions(revision_id),
+            lesson_id TEXT NOT NULL, question_id TEXT NOT NULL, question_hash TEXT NOT NULL,
+            answer TEXT NOT NULL, score INTEGER, created_at TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS attempts_revision ON attempts(revision_id, created_at);
+          CREATE TABLE IF NOT EXISTS journal (at TEXT NOT NULL, action TEXT NOT NULL, revision_id TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS journal_revision_action ON journal(revision_id, action);
+        `;
 export const CLASSROOM_MAX_REQUEST_BYTES = 256 * 1024;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const canonical = (value: unknown): string => JSON.stringify(value, (_key, v: unknown) =>
   v && typeof v === "object" && !Array.isArray(v)
     ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b, "en"))) : v);
+export const classroomQuestionHash = (question: unknown): string => hash(canonical(question));
 const fail = (code: string, path: string, message: string): Receipt => ({ ok: false, issues: [{ code, path, message }] });
 const now = () => new Date().toISOString();
 
@@ -247,22 +265,7 @@ export class ClassroomStore {
       db.exec("PRAGMA busy_timeout = 2000");
       if (write) {
         db.exec("BEGIN IMMEDIATE");
-        db.exec(`
-          CREATE TABLE IF NOT EXISTS revisions (
-            sequence INTEGER PRIMARY KEY, revision_id TEXT NOT NULL UNIQUE, course_id TEXT NOT NULL,
-            title TEXT NOT NULL, created_at TEXT NOT NULL, body TEXT NOT NULL,
-            request_id TEXT NOT NULL UNIQUE, payload_hash TEXT NOT NULL);
-          CREATE INDEX IF NOT EXISTS revisions_course ON revisions(course_id, sequence);
-          CREATE TABLE IF NOT EXISTS published (course_id TEXT PRIMARY KEY, revision_id TEXT NOT NULL REFERENCES revisions(revision_id));
-          CREATE TABLE IF NOT EXISTS history (revision_id TEXT PRIMARY KEY REFERENCES revisions(revision_id));
-          CREATE TABLE IF NOT EXISTS attempts (
-            attempt_id TEXT PRIMARY KEY, revision_id TEXT NOT NULL REFERENCES revisions(revision_id),
-            lesson_id TEXT NOT NULL, question_id TEXT NOT NULL, question_hash TEXT NOT NULL,
-            answer TEXT NOT NULL, score INTEGER, created_at TEXT NOT NULL);
-          CREATE INDEX IF NOT EXISTS attempts_revision ON attempts(revision_id, created_at);
-          CREATE TABLE IF NOT EXISTS journal (at TEXT NOT NULL, action TEXT NOT NULL, revision_id TEXT NOT NULL);
-          CREATE INDEX IF NOT EXISTS journal_revision_action ON journal(revision_id, action);
-        `);
+        db.exec(CLASSROOM_SQL_SCHEMA);
       }
       const result = fn(db);
       if (write) db.exec("COMMIT");
@@ -475,7 +478,7 @@ export class ClassroomStore {
       const existing = db.prepare("SELECT revision_id, lesson_id, question_id, answer FROM attempts WHERE attempt_id = ?").get(input.attempt_id);
       if (existing && (existing.revision_id !== input.revision_id || existing.lesson_id !== input.lesson_id ||
         existing.question_id !== input.question_id || existing.answer !== answer)) throw new BrainError("CONFLICT", "Attempt ID belongs to another answer");
-      if (!existing) db.prepare("INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?)").run(input.attempt_id, input.revision_id, input.lesson_id, input.question_id, hash(canonical(q)), answer, score, now());
+      if (!existing) db.prepare("INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?)").run(input.attempt_id, input.revision_id, input.lesson_id, input.question_id, classroomQuestionHash(q), answer, score, now());
       return { score };
     });
   }
@@ -492,7 +495,7 @@ export class ClassroomStore {
       `).get(revisionId) as Pick<RevisionRow, "course_id" | "sequence" | "body"> | undefined;
       if (!revision) return [];
       const questions = storedBundle(revision.body).lessons.flatMap(lesson =>
-        lesson.questions.map(question => [lesson.id, question.id, hash(canonical(question))]));
+        lesson.questions.map(question => [lesson.id, question.id, classroomQuestionHash(question)]));
       if (!questions.length) return [];
       return db.prepare(`
         SELECT a.attempt_id, a.revision_id, a.lesson_id, a.question_id, a.answer, a.score, a.created_at

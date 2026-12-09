@@ -14,6 +14,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
+import { fixturePaths, seed, changeLater, assertSource, assertInstalled, assertCandidateAPI, reopenOriginal, withActiveLegacy } from '../migration/installed-import-oracle.mjs';
 import { candidateNativeShellEnv } from './candidate-native-shell-env.mjs';
 
 const { values } = parseArgs({ options: { installer: { type: 'string' }, 'product-name': { type: 'string' }, candidate: { type: 'boolean' } } });
@@ -441,10 +442,29 @@ async function closed(port) {
   });
 }
 
-async function start(menu, custom = false) {
+async function begin(menu, custom = false) {
   assert(!current && await closed(previewPort), 'Preview port must be free before using it');
   const args = !isCandidate && custom ? ['--data', data, '--profile-dir', profile] : [];
   current = ownedSpawn(menu.target, args, { cwd: menu.cwd || installation, env: shellEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+async function wizard(mode, fixture = undefined, chosen = null) {
+  const p=fixture ? fixturePaths(fixture):null;
+  const script=fileURLToPath(new URL('./windows-import-wizard.ps1',import.meta.url));
+  const {stdout}=await exec(pwsh,['-NoLogo','-NoProfile','-NonInteractive','-STA','-ExecutionPolicy','Bypass','-File',
+    script,'-OwnedPid',String(current.pid),'-Mode',mode,...(p?['-Source',chosen||p.source,'-Wal',p.wal]:[])],
+    {env:process.env,timeout:150000,maxBuffer:512*1024});
+  if(stdout.trim())console.log(stdout.trim());
+}
+
+async function noCandidateSidecar() {
+  const found=await runPS('$p=@(Get-CimInstance Win32_Process | Where-Object {$_.ExecutablePath -eq $env:QA_LAUNCHER -or $_.ExecutablePath -eq $env:QA_NODE});$p.Count',
+    {QA_LAUNCHER:launcher,QA_NODE:runtime});assert.equal(found,'0','Candidate backend or helper started before consent');
+}
+async function start(menu, custom = false, setup = () => wizard('fresh')) {
+  const needsChoice=isCandidate && !(await exists(data));
+  await begin(menu,custom);
+  if(needsChoice) await setup();
   const origin = `http://${host}:${previewPort}`;
   const state = await until('installed app verified session', async () => {
     if (current.error) throw current.error;
@@ -569,6 +589,48 @@ try {
       }
       await fs.rename(relocated, resources);
     }
+  }
+  if(isCandidate) {
+    const reference=process.env.TESSERACT_RC3_COMPARATOR;
+    assert(reference && (await fs.stat(reference)).isFile(),'Missing test-only pinned RC3 comparator');
+    const fx=await fs.mkdtemp(path.join(root,'tess-installed-import-'));
+    await seed(fx,runtime,reference);
+    // First boot, including cancellation, must neither create a workspace nor bind its backend.
+    await begin(menu);
+    await close(legacy); // Temporarily replace only our own synthetic sentinel with a real RC3 process.
+    try {await withActiveLegacy(fx,runtime,reference,active=>wizard('active',fx,active));}
+    finally {await listen(legacy,oldPort);}
+    await wizard('prepare',fx,path.join(fx,'later changed'));await changeLater(fx);
+    await wizard('stale',fx);assert(!(await exists(data))&&await closed(previewPort));
+    await wizard('precheck',fx);await noCandidateSidecar();
+    assert(!(await exists(data)) && await closed(previewPort),'Preview opened the Candidate workspace or listener');
+    await assertSource(fx);
+    // Create an unrelated destination AFTER preview, immediately before confirmation.
+    // It belongs to the test, not to the application.
+    await fs.mkdir(data);
+    const sentinel=path.join(data,'existing-target.txt'), value=randomUUID();await fs.writeFile(sentinel,value,{flag:'wx'});
+    await wizard('conflict',fx);
+    assert.deepEqual(await fs.readdir(data),['existing-target.txt']);assert.equal(await fs.readFile(sentinel,'utf8'),value);
+    assert(await closed(previewPort));await assertSource(fx);
+    await wizard('later');
+    await waitOwned(current,'Close setup without activating the target',15000);current=undefined;
+    await fs.rename(data,path.join(candidateState,'qa-refused-target-'+randomUUID()));
+    // Relaunch without arguments. Only an explicit real user control commits.
+    await start(menu,false,async()=>{
+      await wizard('prepare',fx);
+      assert(!(await exists(data))&&await closed(previewPort));await assertSource(fx);
+      await wizard('commit');
+    });
+    await assertCandidateAPI(fx,data,build);
+    await quit();await assertInstalled(fx,data);
+    await start(menu);await assertCandidateAPI(fx,data,build);await quit();
+    await assertInstalled(fx,data);await reopenOriginal(fx,runtime,reference);
+    // Preserve imported contents in this disposable hosted account while keeping
+    // the original independent empty-workspace lifecycle test truly fresh.
+    assert(equalPath(await physicalPath(candidateState),candidateState));
+    const saved=candidateState+' QA import '+randomUUID();assert(!(await exists(saved)));
+    await fs.rename(candidateState,saved);
+    console.log('PASS exact installed Windows Candidate: real picker, OLE drop, pasted path, no early write/listener, WAL and occupied-target refusal, RC3 content, source privacy, restart and RC3 reopen.');
   }
   const defaultOrigin = await start(menu); // exact Start shortcut target and empty argument list, on 14320
   const initial = await fetch(defaultOrigin + '/api/classroom/published', {

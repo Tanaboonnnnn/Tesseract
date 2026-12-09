@@ -8,7 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { parseArgs } from "node:util";
-const opts = parseArgs({ options: { archive:{type:"string"}, launcher:{type:"string"}, "launcher-only":{type:"boolean"}, "resources-only":{type:"boolean"} } }).values;
+const opts = parseArgs({ options: { archive:{type:"string"}, launcher:{type:"string"}, "launcher-only":{type:"boolean"}, "resources-only":{type:"boolean"}, "candidate-import-only":{type:"boolean"} } }).values;
 const root = import.meta.dirname, app = resolve(root,"../../app"), tauri = join(root,"src-tauri");
 const win=process.platform==="win32", version="24.22.3", triple=win?"x86_64-pc-windows-msvc":"x86_64-unknown-linux-gnu";
 if(process.arch!=="x64"||!["linux","win32"].includes(process.platform)) throw Error("Host must be Windows or Linux x64");
@@ -16,6 +16,17 @@ const ext=win?".exe":"", name="node-v"+version+"-"+(win?"win-x64":"linux-x64"), 
 // Pinned from https://nodejs.org/download/release/v24.22.3/SHASUMS256.txt
 const expected=win?"e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f":"4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb";
 const run=(prog,args,cwd=app)=>{const p=spawnSync(prog,args,{cwd,stdio:"inherit"});if(p.error||p.status!==0) throw p.error||Error(prog+" exited "+p.status);};
+// Candidate-only cold helper. Do not alter the shared server/MCP chunk graph or the reference Preview.
+if(opts["candidate-import-only"]){
+ if(Object.keys(opts).length!==1)throw Error("Do not combine Candidate import staging with other modes");
+ const esbuild=createRequire(join(app,"package.json"))("esbuild");
+ const output=join(tauri,"staged","backend","desktop-import.mjs");
+ await stat(join(tauri,"staged","backend","server.mjs"));
+ await esbuild.build({absWorkingDir:app,entryPoints:["packages/core/src/desktop-import-cli.ts"],outfile:output,
+  bundle:true,platform:"node",target:"node24",format:"esm",minify:true,legalComments:"inline",
+  banner:{js:"import { createRequire as __tRequire } from 'node:module'; const require = __tRequire(import.meta.url);"},logLevel:"warning"});
+ console.log("Staged Candidate-only desktop import helper");process.exit(0);
+}
 if(opts["resources-only"]&&opts["launcher-only"]) throw Error("Choose only one staging mode");
 const sha=async(path)=>{const h=createHash("sha256");for await(const s of createReadStream(path))h.update(s);return h.digest("hex");};
 if(!opts["launcher-only"]){
