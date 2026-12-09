@@ -1,5 +1,5 @@
 #![cfg_attr(
-    all(windows, feature = "windows-preview", not(test)),
+    all(windows, any(feature = "windows-preview", feature = "windows-candidate"), not(test)),
     windows_subsystem = "windows"
 )]
 
@@ -21,15 +21,23 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 // The preview installer has its own distribution version; its bundled server
 // still comes from the RC3-based protocol (app/scripts/desktop-identity.ts).
 const BACKEND_PROTOCOL_VERSION: &str = "0.6.8-rc.3";
+#[cfg(all(windows, feature = "windows-candidate", any(feature = "windows-preview", feature = "qa-webview")))]
+compile_error!("The Candidate cannot use Preview or QA WebView features");
 #[cfg(all(windows, feature = "windows-preview", feature = "qa-webview"))]
 compile_error!("Do not enable the WebView debug feature in the Windows preview");
-#[cfg(all(windows, feature = "windows-preview"))]
+#[cfg(all(windows, feature = "windows-candidate"))]
+mod candidate_paths;
+#[cfg(all(windows, feature = "windows-candidate"))]
+const PRODUCT_TITLE: &str = "Tesseract Desktop Candidate";
+#[cfg(all(windows, feature = "windows-preview", not(feature = "windows-candidate")))]
 const PRODUCT_TITLE: &str = "Tesseract Preview";
-#[cfg(not(all(windows, feature = "windows-preview")))]
+#[cfg(not(all(windows, any(feature = "windows-preview", feature = "windows-candidate"))))]
 const PRODUCT_TITLE: &str = "Tesseract Prototype";
-#[cfg(all(windows, feature = "windows-preview"))]
+#[cfg(all(windows, feature = "windows-candidate"))]
+const DEFAULT_PORT: u16 = 24320;
+#[cfg(all(windows, feature = "windows-preview", not(feature = "windows-candidate")))]
 const DEFAULT_PORT: u16 = 14320;
-#[cfg(not(all(windows, feature = "windows-preview")))]
+#[cfg(not(all(windows, any(feature = "windows-preview", feature = "windows-candidate"))))]
 const DEFAULT_PORT: u16 = 4320;
 
 struct Lease {
@@ -71,6 +79,10 @@ struct Opts {
     qa_webview_port: Option<u16>,
 }
 fn opts() -> Result<Opts> {
+    #[cfg(all(windows, feature = "windows-candidate"))]
+    if std::env::args_os().nth(1).is_some() {
+        return Err("The Candidate uses its own workspace, profile and port; start it without arguments".into());
+    }
     let mut o = Opts::default();
     let mut args = std::env::args_os().skip(1);
     while let Some(k) = args.next() {
@@ -290,6 +302,17 @@ fn run() -> Result<()> {
             let temporary = tempfile::Builder::new()
                 .prefix(&format!("{PRODUCT_TITLE} "))
                 .tempdir()?;
+            #[cfg(all(windows, feature = "windows-candidate"))]
+            let paths = {
+                if app.config().identifier != "dev.tesseract.desktop-candidate" {
+                    return Err("Refusing the wrong Candidate package identity".into());
+                }
+                candidate_paths::open(&app.path().local_data_dir()?, &std::env::current_exe()?)?
+            };
+            #[cfg(all(windows, feature = "windows-candidate"))]
+            let data = paths.workspace;
+            #[cfg(not(all(windows, feature = "windows-candidate")))]
+            let data = {
             let default_data = temporary.path().join("workspace");
             let data = if let Some(p) = o.data.as_ref() {
                 p.as_path()
@@ -299,7 +322,8 @@ fn run() -> Result<()> {
             let default_profile = temporary.path().join("home");
             let prospective_profile = o.profile.as_deref().unwrap_or(default_profile.as_path());
             distinct_fixtures(data, prospective_profile)?;
-            let data = fixture_dir(data, ".tesseract-prototype-workspace")?;
+            fixture_dir(data, ".tesseract-prototype-workspace")?
+            };
             #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
             if o.qa_webview_port.is_some() {
                 let marker = data.join(".tesseract-prototype-webview-qa");
@@ -366,6 +390,9 @@ fn run() -> Result<()> {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             // In the proof, discovery of the real user's CLI profiles/tokens is never needed.
+            #[cfg(all(windows, feature = "windows-candidate"))]
+            let home = paths.home;
+            #[cfg(not(all(windows, feature = "windows-candidate")))]
             let home = if let Some(input) = o.profile.as_ref() {
                 fixture_dir(input, ".tesseract-prototype-profile")?
             } else {
@@ -424,10 +451,14 @@ fn run() -> Result<()> {
             let expected = url.origin();
             let owner = Arc::new(Mutex::new(Some(lease)));
             let nav_owner = owner.clone();
+            #[cfg(all(windows, feature = "windows-candidate"))]
+            let webview_profile = paths.webview;
+            #[cfg(not(all(windows, feature = "windows-candidate")))]
+            let webview_profile = temporary.path().join("webview-profile");
             let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title(PRODUCT_TITLE)
                 .inner_size(1200., 800.)
-                .data_directory(temporary.path().join("webview-profile"))
+                .data_directory(webview_profile)
                 .on_navigation(move |u| {
                     u.origin() == expected
                         && u.username().is_empty()
@@ -532,13 +563,13 @@ fn opacity(_: &tauri::WebviewWindow, _: u8) -> Result<()> {
 fn main() {
     if let Err(e) = run() {
         eprintln!("{PRODUCT_TITLE}: {e}");
-        #[cfg(all(windows, feature = "windows-preview", not(test)))]
+        #[cfg(all(windows, any(feature = "windows-preview", feature = "windows-candidate"), not(test)))]
         report_startup_failure(&e.to_string());
         std::process::exit(1);
     }
 }
 
-#[cfg(all(windows, feature = "windows-preview", not(test)))]
+#[cfg(all(windows, any(feature = "windows-preview", feature = "windows-candidate"), not(test)))]
 fn report_startup_failure(message: &str) {
     use std::ffi::c_void;
     #[link(name = "kernel32")]

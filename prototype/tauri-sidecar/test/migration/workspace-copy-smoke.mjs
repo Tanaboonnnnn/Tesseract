@@ -9,6 +9,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { buildLegacyProbe, exercisePreviewServer } from "./legacy-rc3.mjs";
+import { openClosedFixture, rehearseOfflineBoundary } from './offline-boundary.mjs';
 assert(process.argv.slice(2).every(arg => arg === "--legacy-rc3"), "Only a synthetic legacy RC3 rehearsal may be requested");
 
 const resources = path.resolve(import.meta.dirname, '../../src-tauri/staged');
@@ -35,7 +36,7 @@ async function tree(dir, prefix = '') {
 
 function inspect(dir) {
   // readOnly is essential: a missing Classroom database must NOT be created or treated as empty.
-  const db = new DatabaseSync(dbName(dir), { readOnly: true });
+  const db = openClosedFixture(dbName(dir));
   try {
     assert.deepEqual(db.prepare('PRAGMA integrity_check').all().map(r => r.integrity_check), ['ok']);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
@@ -155,6 +156,18 @@ try {
   await verifiedFixtureCopy(old,candidate);
   await proveEqual(old,candidate);
 
+  const wal = await rehearseOfflineBoundary({root,old,dbName,copy:verifiedFixtureCopy,equal:proveEqual,
+    current,draft,restored:neverPublished});
+  const walProbe = path.join(root,'closed recovery candidate reader');
+  await verifiedFixtureCopy(wal.target,walProbe);
+  await exerciseStagedSidecar(walProbe,async read=>{
+    await wal.checkRead(read);
+    const response=await read('classroom/resume');
+    assert.deepEqual(response,{enabled:true,resume:{...wal.resume,title:JSON.parse(current.body).lessons[0].title}});
+  });
+  await proveEqual(wal.target,walProbe);
+  console.log('PASS: healthy main-only copy lost a committed answer; live WAL/journal and residual sidecars refused. Closed recovery retained the answer, ordered trash/recover state and desktop resume.');
+
   const raceSource=path.join(root,'source changed mid-copy');
   const raceTarget=path.join(root,'must not publish changed source');
   await fs.cp(old,raceSource,{recursive:true,errorOnExist:true,force:false});
@@ -269,7 +282,7 @@ try {
   if(process.argv.includes('--legacy-rc3')){
     const {entry,close}=await buildLegacyProbe(root);
     try {
-      for(const [snapshot,expectNew] of [[old,false],[savedLatest,true]]){
+      for(const [snapshot,expected] of [[old,'prior-answer'],[savedLatest,newAttempt],[wal.target,wal.answer]]){
         // RC3 preview disables integrations, but predates write rejection. Only
         // a disposable clone may be opened by that server, even for a GET-only run.
         const dir=path.join(await fs.mkdtemp(path.join(root,'RC3 disposable view ')),'workspace');
@@ -278,13 +291,14 @@ try {
         const before=await state(dir);
         const profile=await fs.mkdtemp(path.join(root,'RC3 profile '));
         await exercisePreviewServer({root,entry,profile,dir,runtime},async read=>{
+          if(expected===wal.answer) await wal.checkRead(read);
           assert.deepEqual((await read('classroom/published/net-demo')).bundle,JSON.parse(current.body));
           const progress=await read('classroom/published/net-demo/progress?revision='+current.revision_id);
           // listProgress exposes the latest answer for a question. Its prior
           // revision row must still exist, although it is superseded in this view.
           assert.deepEqual(progress.map(r=>[r.attempt_id,r.revision_id,r.lesson_id,r.question_id,r.answer,r.score]),[
-            expectNew
-              ? [newAttempt,current.revision_id,'routing','next-hop','[1]',0]
+            expected!=='prior-answer'
+              ? [expected,current.revision_id,'routing','next-hop','[1]',0]
               : ['prior-answer',previous.revision_id,'routing','next-hop','[0]',1],
           ],'RC3 must return exactly the expected answer, score and source revision');
           assert.ok(inspect(dir).attempts.some(r=>r.attempt_id==='prior-answer'));
@@ -294,7 +308,7 @@ try {
         await proveEqual(snapshot,dir);
       }
     } finally { await close(); }
-    console.log('PASS: pinned RC3 server read disposable clones of both recovery snapshots, including the new quiz response, without modifying the clones.');
+    console.log('PASS: pinned RC3 server read disposable clones of three snapshots, including the latest committed quiz response and recovered trash chronology, without modifying the clones.');
   }
   console.log('PASS: frozen RC3 workspace, whole-tree offline copy + source-mutation, damaged copy, overlap and existing-target negative controls, staged app reads courses/drafts/note/progress, persists new attempt after restart, separate old/new recovery snapshots, and dual-write divergence classified without overwriting either.');
 } finally { await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150}); }

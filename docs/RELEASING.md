@@ -6,3 +6,5 @@
 4. Read back the GitHub Release after publishing. Check the tag, stable/prerelease state, and make sure the install and restart block is present.
 
 The separately identified **Tesseract Preview** from the desktop prototype branch is not an update to the production Windows launcher. Use the full [Preview Windows block](RELEASE-WINDOWS-PREVIEW.md) for it instead of the production upgrade commands. Require tested installer bytes from the exact commit, a distinct preview tag, pre-release status, and no changes to Latest, production `DESKTOP_VERSION`, existing releases or the updater channel.
+
+The separately identified **Tesseract Desktop Candidate** from the candidate branch also is not a production update. Use its [Candidate Windows block](RELEASE-WINDOWS-CANDIDATE.md) for any separately authorized release; the candidate workflow uploads test artifacts only and never publishes a release.

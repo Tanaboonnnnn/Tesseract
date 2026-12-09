@@ -15,14 +15,15 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 
-const { values } = parseArgs({ options: { installer: { type: 'string' }, 'product-name': { type: 'string' } } });
+const { values } = parseArgs({ options: { installer: { type: 'string' }, 'product-name': { type: 'string' }, candidate: { type: 'boolean' } } });
 assert.equal(process.platform, 'win32');
 assert.equal(process.arch, 'x64');
 assert(process.env.TESSERACT_INSTALLER_SMOKE === '1' && process.env.CI === 'true' &&
   process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_ENVIRONMENT === 'github-hosted',
   'Installer smoke requires an explicitly enabled, disposable GitHub-hosted Windows runner');
+const isCandidate = values.candidate === true;
 const product = values['product-name'];
-assert.equal(product, 'Tesseract Preview', 'Refusing a non-preview package');
+assert.equal(product, isCandidate ? 'Tesseract Desktop Candidate' : 'Tesseract Preview', 'Refusing the wrong package');
 assert(values.installer && path.isAbsolute(values.installer), 'Pass the absolute CI-built NSIS installer path');
 const realWindowsPath = promisify(realpath.native);
 const localPath = input => {
@@ -44,15 +45,15 @@ async function physicalPath(location) {
   return physical;
 }
 const installer = await physicalPath(values.installer);
-const expectedOutput = await physicalPath(fileURLToPath(new URL('../../src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis', import.meta.url)));
+const expectedOutput = await physicalPath(fileURLToPath(new URL('../../src-tauri/target/' + (isCandidate ? 'candidate/' : '') + 'x86_64-pc-windows-msvc/release/bundle/nsis', import.meta.url)));
 assert(equalPath(path.dirname(installer), expectedOutput), 'Refusing an installer outside the preview build output');
 assert.match(path.basename(installer), /-setup\.exe$/i);
-const proof = JSON.parse(await fs.readFile(path.join(expectedOutput, 'preview-build.json'), 'utf8'));
-assert.deepEqual([proof.type, proof.product, proof.filename, proof.target, proof.defaultPreviewPort],
-  ['unsigned-nsis-test-preview', product, path.basename(installer), 'x86_64-pc-windows-msvc', 14320]);
-assert.match(proof.version, /^0\.6\.8-desktop-preview\.\d+$/);
-const shellName = 'tesseract-prototype.exe';
-const oldPort = 4320, previewPort = 14320, host = '127.0.0.1';
+const proof = JSON.parse(await fs.readFile(path.join(expectedOutput, isCandidate ? 'candidate-build.json' : 'preview-build.json'), 'utf8'));
+assert.deepEqual([proof.type, proof.product, proof.filename, proof.target, (isCandidate ? proof.defaultCandidatePort : proof.defaultPreviewPort)],
+  [isCandidate ? 'unsigned-nsis-desktop-candidate' : 'unsigned-nsis-test-preview', product, path.basename(installer), 'x86_64-pc-windows-msvc', isCandidate ? 24320 : 14320]);
+assert.match(proof.version, isCandidate ? /^0\.6\.8-desktop-candidate\.\d+$/ : /^0\.6\.8-desktop-preview\.\d+$/);
+const shellName = isCandidate ? 'tesseract-desktop-candidate.exe' : 'tesseract-prototype.exe';
+const oldPort = 4320, previewPort = isCandidate ? 24320 : 14320, host = '127.0.0.1';
 const pwsh = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const exec = promisify(execFile);
 const runPS = async (command, vars = {}) => {
@@ -103,25 +104,25 @@ function ownedSpawn(file, args, options) {
   return child;
 }
 
-async function waitOwned(child, label, timeout) {
+async function waitOwned(child, label, timeout, expectedExit = 0) {
   let timer;
   try {
     const result = await Promise.race([child.done, new Promise((_, reject) => {
       timer = setTimeout(() => reject(Error(label + ' timed out')), timeout);
     })]);
     if (result.err) throw result.err;
-    assert.equal(result.code, 0, label + ': ' + child.diag);
+    assert.equal(result.code, expectedExit, label + ': ' + child.diag);
     return result;
   } finally { clearTimeout(timer); }
 }
 
-async function runNSIS(file, args, label) {
+async function runNSIS(file, args, label, expectedExit = 0) {
   // NSIS expects a raw final /D= or _?= argument even if the path has spaces;
   // quote only argv[0] (program name) and leave those path arguments unquoted.
   assert(![file, ...args].some(s => /["\r\n]/.test(s)), 'Invalid installer command argument');
   const child = ownedSpawn(file, args, { argv0: '"' + file + '"', windowsVerbatimArguments: true,
     cwd: path.dirname(file), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-  try { await waitOwned(child, label, 150000); }
+  try { await waitOwned(child, label, 150000, expectedExit); }
   finally {
     if (child.pid && child.exitCode === null && child.signalCode === null) {
       child.kill('SIGKILL');
@@ -150,13 +151,21 @@ async function registry() {
 }
 
 const special = JSON.parse(await runPS(`
-  $names=@('Programs','CommonPrograms','DesktopDirectory','CommonDesktopDirectory');
+  $names=@('Programs','CommonPrograms','DesktopDirectory','CommonDesktopDirectory','Startup');
   $result=@{}; foreach($name in $names){$result[$name]=[Environment]::GetFolderPath([Environment+SpecialFolder]$name)};
   ConvertTo-Json $result -Compress;`));
 assert(special.Programs && special.DesktopDirectory && special.CommonPrograms && special.CommonDesktopDirectory,
   'An ordinary Windows shell folder layout is required');
 const linkName = product + '.lnk';
-const shortcuts = Object.values(special).map(folder => path.join(folder, linkName));
+const shortcuts = [special.Programs, special.CommonPrograms, special.DesktopDirectory, special.CommonDesktopDirectory]
+  .map(folder => path.join(folder, linkName));
+const unrelatedShortcuts = isCandidate ? [
+  path.join(special.Programs, 'Tesseract.lnk'), path.join(special.Startup, 'Tesseract.lnk'),
+  path.join(special.Programs, 'Tesseract Preview.lnk'), path.join(special.DesktopDirectory, 'Tesseract Preview.lnk'),
+] : [];
+if (isCandidate) assert(special.Startup && !(await Promise.all(unrelatedShortcuts.map(exists))).some(Boolean),
+  'Refusing to overwrite existing legacy/Preview shortcuts');
+const shortcutSentinel = 'synthetic legacy shortcut sentinel ' + randomUUID();
 const startLink = path.join(special.Programs, linkName);
 const desktopLink = path.join(special.DesktopDirectory, linkName);
 assert(!(await registry()).length && !(await Promise.all(shortcuts.map(exists))).some(Boolean),
@@ -221,16 +230,21 @@ const rootIdentity = await fs.lstat(root, { bigint: true });
 assert(rootIdentity.isDirectory() && !rootIdentity.isSymbolicLink() && equalPath(root, createdRoot) &&
   equalPath(path.dirname(root), canonicalTemp), 'Refusing a redirected private installer root');
 console.log('NSIS smoke isolated root: ' + JSON.stringify({ reportedTemp: namedTemp, canonicalTemp, root }));
-const installation = path.join(root, 'Installed Preview');
+const localAppData = isCandidate ? await physicalPath(await runPS(
+  '[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)')) : null;
+const candidateState = isCandidate ? path.join(localAppData, 'Tesseract Desktop Candidate Data') : null;
+const installation = isCandidate ? path.join(localAppData, product) : path.join(root, 'Installed Preview');
+if (isCandidate) assert(!(await exists(candidateState)) && !(await exists(installation)),
+  'Refusing preexisting Candidate data or binaries on the disposable runner');
 const app = path.join(installation, shellName);
 const launcher = path.join(installation, 'tesseract-sidecar.exe');
 const resources = path.join(installation, 'p5');
 const runtime = path.join(resources, 'node', 'node.exe');
 const uninstaller = path.join(installation, 'uninstall.exe');
-const data = path.join(root, 'synthetic working courses ไทย');
+const data = isCandidate ? path.join(candidateState, 'workspace') : path.join(root, 'synthetic working courses ไทย');
 const oldData = path.join(root, 'synthetic original RC3 ไทย');
 const privateTemp = path.join(root, 'isolated temp');
-const profile = path.join(root, 'isolated profile');
+const profile = isCandidate ? path.join(candidateState, 'sidecar-profile') : path.join(root, 'isolated profile');
 const roaming = path.join(root, 'isolated roaming');
 const local = path.join(root, 'isolated local');
 const home = path.join(root, 'isolated home');
@@ -252,11 +266,13 @@ async function checkRoot() {
 
 async function ownedNative(entry, type = 'file') {
   await checkRoot();
-  const relative = path.relative(root, entry);
+  const base = isCandidate ? localAppData : root;
+  if (isCandidate) assert(equalPath(await physicalPath(base), base), 'Candidate install parent changed');
+  const relative = path.relative(base, entry);
   const levels = relative.split(path.sep);
   assert(!path.isAbsolute(relative) && levels[0] === path.basename(installation),
     'Probed path is not under the private install root: ' + JSON.stringify(entry));
-  let part = root;
+  let part = base;
   for (const [index, segment] of levels.entries()) {
     const wanted = index === levels.length - 1 ? type : 'directory';
     part = path.join(part, segment);
@@ -317,7 +333,7 @@ async function install() {
     assert(!(await fs.readdir(installation)).length, 'Refusing a nonempty preview install target');
   }
   installAttempted = true;
-  await runNSIS(installer, ['/S', '/D=' + installation], 'Silent per-user preview install');
+  await runNSIS(installer, isCandidate ? ['/S'] : ['/S', '/D=' + installation], 'Silent per-user installer');
   await checkRegistration();
   for (const file of [app, launcher, runtime, path.join(resources, 'node', 'provenance.json'),
     path.join(resources, 'backend', 'server.mjs'), path.join(resources, 'web', 'index.html')]) await ownedNative(file);
@@ -350,7 +366,7 @@ async function uninstall() {
   // private copy ourselves so the original installed executable can be deleted.
   const runner = path.join(root, 'owned uninstaller ' + randomUUID() + '.exe');
   await fs.copyFile(uninstaller, runner);
-  await runNSIS(runner, ['/S', '_?=' + installation], 'Silent preview uninstall');
+  await runNSIS(runner, ['/S', ...(isCandidate ? ['/DELETEAPPDATA'] : []), '_?=' + installation], 'Silent isolated uninstall');
   await until('uninstaller removes registered preview and shortcuts', async () =>
     !(await registry()).length && !(await exists(startLink)) && !(await exists(desktopLink)) && !(await exists(app)));
   for (const file of [launcher, runtime, uninstaller]) assert(!(await exists(file)), 'Preview left installed package files');
@@ -358,13 +374,58 @@ async function uninstall() {
   installAttempted = false;
 }
 
+async function assertLiveUninstallRefused(label) {
+  const held = path.join(root, 'test held installer ' + randomUUID() + '.exe');
+  await fs.copyFile(uninstaller, held);
+  await runNSIS(held, ['/S', '_?=' + installation], label, 4);
+  await checkRegistration();
+  await ownedNative(app);
+  assert(await exists(startLink), 'Rejected uninstall removed the Start Menu shortcut');
+}
+
+async function candidateStdioUninstallRefusal() {
+  const child = ownedSpawn(launcher, ['mcp-stdio', '--resources', resources, '--data', data],
+    { cwd: installation, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  const init = { jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'installer-ownership-smoke', version: '1' } } };
+  let text = '';
+  child.stdout.setEncoding('utf8').on('data', value => { text += value; });
+  child.stdin.on('error', error => { child.error = error; });
+  try {
+    child.stdin.write(JSON.stringify(init) + '\n');
+    await until('installed Candidate MCP stdio initialization', () => {
+      if (child.error || child.exitCode !== null) throw child.error ?? Error(child.diag);
+      return text.split('\n').some(line => {
+        if (!line.trim()) return false;
+        try { return JSON.parse(line).result?.serverInfo?.name; } catch { return false; }
+      });
+    });
+    await assertLiveUninstallRefused('Uninstall refuses a running Candidate MCP client');
+    assert.equal(child.exitCode, null, 'Uninstaller stopped the independent MCP launcher');
+  } finally {
+    child.stdin.end();
+    try { await waitOwned(child, 'Independent MCP client shuts down after EOF', 15000); }
+    finally {
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await child.done;
+      }
+    }
+  }
+}
+
 const oldBody = 'fake legacy port ' + randomUUID();
 const legacy = createServer((_, res) => res.end(oldBody));
+const previewSentinel = createServer((_, res) => res.end('preview ' + oldBody));
 const listen = (server, port) => new Promise((ok, fail) => server.once('error', fail).listen(port, host, ok));
 const close = server => new Promise((ok, fail) => server.close(err => err ? fail(err) : ok()));
 async function checkOldPort() {
   const r = await fetch(`http://${host}:${oldPort}/`, { signal: AbortSignal.timeout(2500), redirect: 'error' });
   assert.equal(await r.text(), oldBody, 'Unrelated existing listener identity changed');
+  if (isCandidate) {
+    const preview = await fetch('http://127.0.0.1:14320/', { signal: AbortSignal.timeout(2500), redirect: 'error' });
+    assert.equal(await preview.text(), 'preview ' + oldBody, 'Unrelated Preview listener identity changed');
+  }
 }
 
 async function closed(port) {
@@ -378,7 +439,7 @@ async function closed(port) {
 
 async function start(menu, custom = false) {
   assert(!current && await closed(previewPort), 'Preview port must be free before using it');
-  const args = custom ? ['--data', data, '--profile-dir', profile] : [];
+  const args = !isCandidate && custom ? ['--data', data, '--profile-dir', profile] : [];
   current = ownedSpawn(menu.target, args, { cwd: menu.cwd || installation, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const origin = `http://${host}:${previewPort}`;
   const state = await until('installed app verified session', async () => {
@@ -398,7 +459,7 @@ async function start(menu, custom = false) {
     launchIds.add(result.desktop.launchId);
     return result;
   }, 45000);
-  if (custom) {
+  if (isCandidate || custom) {
     const expected = createHash('sha256').update((await realWindowsPath(data)).toLowerCase()).digest('hex');
     assert.equal(state.desktop.workspace, expected, 'Explicit synthetic workspace escaped test copy');
   } else {
@@ -444,6 +505,9 @@ const oldDB = path.join(oldData, '.classroom', 'classroom.sqlite');
 const oldNote = path.join(oldData, 'original retained.txt');
 let oldDigest, noteDigest;
 async function checkOldData() {
+  for (const file of unrelatedShortcuts) {
+    assert.equal(await fs.readFile(file, 'utf8'), shortcutSentinel, 'Candidate changed an unrelated shortcut');
+  }
   assert.equal(await hashes(oldDB), oldDigest, 'The preview modified the synthetic legacy storage');
   assert.equal(await hashes(oldNote), noteDigest);
 }
@@ -451,7 +515,16 @@ async function checkOldData() {
 try {
   assert(await closed(oldPort) && await closed(previewPort), 'Existing app detected on 4320/14320; refusing to interfere');
   await listen(legacy, oldPort);
-  await Promise.all([data, profile, privateTemp, roaming, local, home, empty, path.dirname(oldDB)].map(d => fs.mkdir(d, { recursive: true })));
+  if (isCandidate) {
+    assert(await closed(14320), 'Unexpected listener on the Preview port');
+    await listen(previewSentinel, 14320);
+    for (const file of unrelatedShortcuts) await fs.writeFile(file, shortcutSentinel, { flag: 'wx' });
+    // A path with Thai text ensures this rejects the real unquoted /D input before SetOutPath.
+    const forbidden = path.join(root, 'Install here ไทย would escape');
+    await runNSIS(installer, ['/S', '/D=' + forbidden], 'Candidate refuses alternate destination', 4);
+    assert(!(await exists(forbidden)) && !(await registry()).length, 'Rejected /D modified its target or registrations');
+  }
+  await Promise.all([...(isCandidate ? [] : [data, profile]), privateTemp, roaming, local, home, empty, path.dirname(oldDB)].map(d => fs.mkdir(d, { recursive: true })));
   const db = new DatabaseSync(oldDB);
   try { db.exec(await fs.readFile(new URL('../migration/rc3-classroom.sql', import.meta.url), 'utf8')); }
   finally { db.close(); }
@@ -461,13 +534,48 @@ try {
   assert.equal(byteSize, proof.setupBytes, 'Installer size changed after preview build');
   assert.equal(sha256, proof.setupSha256, 'Installer bytes changed after preview build');
   const menu = await install();
+  if (isCandidate) {
+    const setupDigest = await hashes(app);
+    await runNSIS(installer, ['/S'], 'Refuse installing over an existing Candidate', 4);
+    assert.equal(await hashes(app), setupDigest, 'Rejected replacement altered the Candidate executable');
+    const relocated = path.join(installation, 'verified staged payload');
+    const outside = path.join(root, 'unrelated payload ไทย');
+    const sentinel = path.join(outside, 'node', 'node.exe');
+    await fs.mkdir(path.dirname(sentinel), { recursive: true });
+    await fs.writeFile(sentinel, 'unrelated payload must survive');
+    const negativeUninstaller = path.join(root, 'test rejected junction ' + randomUUID() + '.exe');
+    await fs.copyFile(uninstaller, negativeUninstaller);
+    await fs.rename(resources, relocated);
+    let linked = false;
+    try {
+      await fs.symlink(outside, resources, 'junction');
+      linked = true;
+      await runNSIS(negativeUninstaller, ['/S', '_?=' + installation], 'Uninstall refuses a redirected package subtree', 4);
+      assert.equal(await fs.readFile(sentinel, 'utf8'), 'unrelated payload must survive');
+      assert.equal(await hashes(app), setupDigest, 'Redirected uninstall modified the installed application');
+      assert((await registry()).length && await exists(startLink), 'Redirected uninstall modified other installation state');
+    } finally {
+      if (linked) {
+        assert((await fs.lstat(resources)).isSymbolicLink(), 'Unexpected replacement of the test junction');
+        await fs.rm(resources);
+      }
+      await fs.rename(relocated, resources);
+    }
+  }
   const defaultOrigin = await start(menu); // exact Start shortcut target and empty argument list, on 14320
   const initial = await fetch(defaultOrigin + '/api/classroom/published', {
     redirect: 'error', signal: AbortSignal.timeout(5000),
   });
   assert.equal(initial.status, 200);
-  assert.deepEqual(await initial.json(), [], 'No-args preview must use an empty disposable classroom');
+  assert.deepEqual(await initial.json(), [], 'A fresh install must use an empty isolated classroom');
+  if (isCandidate) {
+    await assertLiveUninstallRefused('Uninstall refuses a running Candidate window');
+    assert.equal(current.exitCode, null, 'Uninstaller stopped the running Candidate window');
+    const live = await fetch(defaultOrigin + '/api/session', { signal: AbortSignal.timeout(2500) });
+    assert.equal(live.status, 200, 'Uninstaller interrupted the owned Candidate session');
+  }
   await quit();
+  if (isCandidate) await candidateStdioUninstallRefusal();
   const origin = await start(menu, true);
   const course = { schema_version: 1, course_id: 'installer-classroom-proof', title: 'Synthetic installer proof', language: 'en',
     sources: [{ id: 'source', title: 'Synthetic', url: 'https://example.invalid/course', accessed_on: '2026-01-01', rights: 'reference-only', summary: 'Fixture only.' }],
@@ -482,10 +590,21 @@ try {
   const { revision_id: revision } = await create.json();
   assert(revision);
   await quit();
+  const profileProof = isCandidate ? path.join(profile, 'profile survives ไทย.txt') : null;
+  if (isCandidate) {
+    await fs.writeFile(profileProof, 'isolated profile proof', { flag: 'wx' });
+    const reopened = await start(menu);
+    const prior = await fetch(reopened + '/api/classroom/drafts', { redirect: 'error', signal: AbortSignal.timeout(5000) });
+    assert.equal(prior.status, 200);
+    assert((await prior.json()).some(draft => draft.revision_id === revision), 'No-args Start Menu reopen lost the draft');
+    assert.equal(await fs.readFile(profileProof, 'utf8'), 'isolated profile proof');
+    await quit();
+  }
   const dbFile = path.join(data, '.classroom', 'classroom.sqlite');
   const before = await hashes(dbFile);
   await uninstall();
   assert.equal(await hashes(dbFile), before, 'Uninstall changed the separate workspace');
+  if (isCandidate) assert.equal(await fs.readFile(profileProof, 'utf8'), 'isolated profile proof');
   await checkOldData(); await checkOldPort();
   const again = await install();
   await start(again, true);
@@ -493,12 +612,17 @@ try {
   assert.equal(restored.status, 200);
   assert((await restored.json()).some(draft => draft.revision_id === revision), 'Reinstall did not reopen the saved course draft');
   await quit();
+  const beforeFinalUninstall = isCandidate ? await hashes(dbFile) : null;
   await uninstall();
   await checkOldData(); await checkOldPort();
+  if (isCandidate) {
+    assert.equal(await fs.readFile(profileProof, 'utf8'), 'isolated profile proof');
+    assert.equal(await hashes(dbFile), beforeFinalUninstall, 'Final uninstall changed persisted workspace');
+  }
   assert.equal(await hashes(installer), sha256, 'Tested installer bytes changed during verification');
-  console.log(JSON.stringify({ result: 'PASS', os: os.version(), previewVersion: proof.version, installerBytes: byteSize, installerSha256: sha256, build,
+  console.log(JSON.stringify({ result: 'PASS', os: os.version(), packageVersion: proof.version, installerBytes: byteSize, installerSha256: sha256, build,
     checks: ['Current-user and disposable install root', 'Exact Start Menu shortcut target launched without arguments', 'Empty PATH and verified bundled Node/assets',
-      'Preview listener 14320 and independent legacy listener 4320 untouched', 'No-args default workspace is isolated and empty', 'Native window quit and port release',
+      'Preview listener 14320 and independent legacy listener 4320 untouched', isCandidate ? 'No-args persistent Candidate workspace and runtime profile are separate from the installer' : 'No-args default workspace is isolated and empty', 'Native window quit and port release',
       'Synthetic legacy database and note untouched', 'Course draft survives uninstall and reinstall in separate workspace', 'Final uninstall removes preview binaries/links/registration'],
     limits: 'Hosted Windows Server; unsigned preview; no existing legacy installer or live data; shortcut target executed directly to retain process ownership; no update/rollback claim.' }, null, 2));
 } catch (err) {
@@ -515,6 +639,7 @@ try {
     if (!primaryError) throw cleanupError;
     console.error('Secondary installer cleanup issue: ' + cleanupError.message);
   } finally {
+    if (previewSentinel.listening) { previewSentinel.closeAllConnections(); await close(previewSentinel); }
     if (legacy.listening) { legacy.closeAllConnections(); await close(legacy); }
     // If our targeted uninstall failed, leave the disposable runner state for diagnostics.
     if (!ownsRegistration && !installAttempted) await checkRoot().then(() =>

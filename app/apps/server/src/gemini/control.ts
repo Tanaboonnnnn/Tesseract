@@ -118,7 +118,10 @@ export function geminiControl(store: Store, home = join(homedir(), ".tesseract")
       if (active) await active.pairing.revoke();
       let saved: ReturnType<typeof config>;
       try { saved=config(); } catch { if (issuer) saved={issuer,managed}; }
-      if (saved?.managed) {
+      // All profiles use the same loopback port. A stale managed flag or an
+      // identical proxy URL does not prove that this process owns the listener.
+      const leftRoute = saved?.managed && (!active || saved.issuer !== issuer);
+      if (saved?.managed && !leftRoute) {
         const expected=saved.issuer+"/mcp";
         const found=await funnel.detect(saved.issuer);
         // Do not remove a route that has been taken over by something else.
@@ -130,7 +133,8 @@ export function geminiControl(store: Store, home = join(homedir(), ".tesseract")
       }
       rmSync(db,{force:true});
       rmSync(settings,{force:true});
-      issuer = problem = undefined;
+      issuer = undefined;
+      problem = leftRoute ? "Local pairing was cleared. The existing Tailscale route was left unchanged because this session did not own the gateway." : undefined;
       managed = false;
       return state();
     });

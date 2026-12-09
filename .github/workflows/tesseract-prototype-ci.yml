@@ -1,11 +1,11 @@
 name: Tesseract sidecar prototype
 on:
   push:
-    branches: [prototype/tauri-v2-sidecar]
+    branches: [prototype/tauri-v2-sidecar, candidate/tauri-desktop-full]
 permissions:
   contents: read
 concurrency:
-  group: tesseract-sidecar-prototype
+  group: tesseract-sidecar-${{ github.ref_name }}
   cancel-in-progress: false
 jobs:
   verify:
@@ -64,6 +64,12 @@ jobs:
       - name: Clean-PATH packaged backend
         if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         run: node prototype/tauri-sidecar/test/backend-smoke.mjs prototype/tauri-sidecar/src-tauri/staged
+      - name: Candidate identity and generated installer source
+        if: ${{ github.ref_name == 'candidate/tauri-desktop-full' && !cancelled() && steps.stage.outcome == 'success' }}
+        run: node --test prototype/tauri-sidecar/test/candidate-packaging.test.mjs
+      - name: Candidate reconnect and connector compatibility
+        if: ${{ github.ref_name == 'candidate/tauri-desktop-full' && !cancelled() && steps.stage.outcome == 'success' }}
+        run: node prototype/tauri-sidecar/test/integration/candidate-reconnect.mjs prototype/tauri-sidecar/src-tauri/staged
       - name: Preserve legacy courses on a disposable workspace copy
         if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         run: node prototype/tauri-sidecar/test/migration/workspace-copy-smoke.mjs
@@ -153,6 +159,40 @@ jobs:
         with:
           name: tesseract-preview-windows-x64
           path: ${{ runner.temp }}/tesseract-preview-windows-x64/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - name: Build, install and remove the isolated Windows Candidate
+        id: windows_candidate
+        if: ${{ success() && runner.os == 'Windows' && github.ref_name == 'candidate/tauri-desktop-full' }}
+        env:
+          TESSERACT_INSTALLER_SMOKE: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path prototype/tauri-sidecar/src-tauri/Cargo.toml --features windows-candidate candidate_paths
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node prototype/tauri-sidecar/build-candidate.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = 'prototype/tauri-sidecar/src-tauri/target/candidate/x86_64-pc-windows-msvc/release/bundle/nsis'
+          $setup = @(Get-ChildItem -LiteralPath $bundle -Filter '*-setup.exe' -File)
+          if ($setup.Count -ne 1) { throw "Expected exactly one Windows preview installer; got $($setup.Count)" }
+          node prototype/tauri-sidecar/test/desktop/windows-installer-smoke.mjs --installer $setup[0].FullName --product-name 'Tesseract Desktop Candidate' --candidate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $output = Join-Path $env:RUNNER_TEMP 'tesseract-candidate-windows-x64'
+          New-Item -ItemType Directory -Path $output -ErrorAction Stop | Out-Null
+          $releaseFile = Join-Path $output 'Tesseract-Desktop-Candidate-windows-x64-setup.exe'
+          Copy-Item -LiteralPath $setup[0].FullName -Destination $releaseFile
+          $sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup[0].FullName).Hash.ToLowerInvariant()
+          $releaseHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $releaseFile).Hash.ToLowerInvariant()
+          if ($sourceHash -ne $releaseHash) { throw 'Installer contents changed when staged for upload' }
+          "$releaseHash  Tesseract-Desktop-Candidate-windows-x64-setup.exe" | Set-Content -Encoding ascii -Path (Join-Path $output 'SHA256SUMS.txt')
+          "Tested Windows Candidate: $((Get-Item -LiteralPath $releaseFile).Length) bytes, SHA-256 $releaseHash" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+      - name: Upload tested Windows Candidate installer
+        if: ${{ success() && steps.windows_candidate.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tesseract-candidate-windows-x64
+          path: ${{ runner.temp }}/tesseract-candidate-windows-x64/
           if-no-files-found: error
           retention-days: 7
           compression-level: 0

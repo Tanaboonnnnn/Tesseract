@@ -7,6 +7,8 @@ edition = "2021"
 qa-webview = []
 # Only the opt-in NSIS preview; debug/native prototype behavior stays unchanged.
 windows-preview = []
+# Opt-in package separate from the RC3, Preview, and prototype identities.
+windows-candidate = []
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 [dependencies]
