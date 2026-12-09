@@ -28,13 +28,13 @@ const protection = String.raw`
     ⸮{If} "⸮{expectedPresent}" == "yes"
       !insertmacro CandidateAbort "The registered Candidate directory is unavailable."
     ⸮{EndIf}
-    ⸮{If} $3 != 2
-    ⸮{AndIf} $3 != 3
+    ⸮{If} $3 <> 2
+    ⸮{AndIf} $3 <> 3
       !insertmacro CandidateAbort "Cannot verify the default Candidate directory."
     ⸮{EndIf}
   ⸮{Else}
-    IntOp $0 $2 & 0x410
-    ⸮{If} $0 != 0x10
+    IntOp $0 $2 & 1040
+    ⸮{If} $0 <> 16
       !insertmacro CandidateAbort "Refusing a redirected or non-directory Candidate path."
     ⸮{EndIf}
     ⸮{If} "⸮{expectedPresent}" == "no"
@@ -72,13 +72,13 @@ const protection = String.raw`
   System::Call 'Kernel32::GetFileAttributesW(w "⸮{file}") i .r2 ?e'
   Pop $3
   ⸮{If} $2 = -1
-    ⸮{If} $3 != 2
-    ⸮{AndIf} $3 != 3
+    ⸮{If} $3 <> 2
+    ⸮{AndIf} $3 <> 3
       !insertmacro CandidateAbort "Cannot verify Candidate package files. Nothing was removed."
     ⸮{EndIf}
   ⸮{Else}
-    IntOp $0 $2 & 0x410
-    ⸮{If} $0 != ⸮{expectedType}
+    IntOp $0 $2 & 1040
+    ⸮{If} $0 <> ⸮{expectedType}
       !insertmacro CandidateAbort "Refusing redirected Candidate package contents. Nothing was removed."
     ⸮{EndIf}
   ⸮{EndIf}
@@ -94,7 +94,7 @@ const validateUninstall = String.raw`
   ; Check the same exact release payload paths that the stock uninstaller removes.
   ; Reject junctions and other reparse entries even when nested below the install root.
   {{#each resources_ancestors}}
-  !insertmacro CandidatePhysicalEntry "$INSTDIR\\{{this}}" 0x10
+  !insertmacro CandidatePhysicalEntry "$INSTDIR\\{{this}}" 16
   {{/each}}
   {{#each resources}}
   !insertmacro CandidatePhysicalEntry "$INSTDIR\\{{this.[1]}}" 0

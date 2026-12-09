@@ -19,3 +19,11 @@ test('candidate has a distinct per-user Windows identity, no updater, and no sil
 test('template refuses unreviewed upstream bytes before processing installer hooks', () => {
   assert.throws(() => patchCandidateTemplate(Buffer.from('unreviewed upstream')), /Unexpected upstream NSIS template digest/);
 });
+
+test('NSIS path guards use LogicLib integer comparisons for Windows attributes', async () => {
+  const source = await fs.readFile(new URL('../candidate-template.mjs', import.meta.url), 'utf8');
+  assert.equal(source.match(/IntOp \$0 \$2 & 1040/g)?.length, 2);
+  assert.match(source, /\$0 <> 16/);
+  assert.match(source, /\$0 <> .*expectedType/);
+  assert.doesNotMatch(source, /\$0 != (?:0x10|.*expectedType)/);
+});
