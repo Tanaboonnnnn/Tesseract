@@ -89,6 +89,16 @@ jobs:
       - name: Ubuntu native WebKit window and crash containment
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.native.outcome == 'success' }}
         run: xvfb-run -a dbus-run-session -- node prototype/tauri-sidecar/test/desktop/ubuntu-shell-smoke.mjs
+      - name: Install Ubuntu native WebKit test driver
+        id: webkit_driver
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.native.outcome == 'success' }}
+        run: sudo apt-get install -y --no-install-recommends webkit2gtk-driver libgl1-mesa-dri
+      - name: Ubuntu native Classroom visual fixture
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.native.outcome == 'success' && steps.webkit_driver.outcome == 'success' }}
+        run: xvfb-run -a dbus-run-session -- node prototype/tauri-sidecar/test/desktop/ubuntu-classroom.mjs
+      - name: Windows native WebView2 Classroom visual and lifecycle fixture
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.native.outcome == 'success' }}
+        run: node prototype/tauri-sidecar/test/desktop/windows-webview-smoke.mjs
       - name: Scope of this run
         if: always()
         shell: bash
@@ -96,6 +106,6 @@ jobs:
           {
             echo "### Prototype-only checks"
             echo "- Windows uses a standard Windows Server runner, not Windows 11 desktop."
-            echo "- The Ubuntu window smoke is headless WebKitGTK under Xvfb, not GPU/ISO/opacity parity."
+            echo "- The synthetic Classroom scene probes native engines; Xvfb/software rendering and HWND opacity readback do not establish hardware performance, compositor parity, or the in-app opacity slider."
             echo "- No installer, release, live credentials, or public Funnel tested."
           } >> "$GITHUB_STEP_SUMMARY"

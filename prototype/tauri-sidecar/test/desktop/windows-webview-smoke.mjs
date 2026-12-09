@@ -1,0 +1,158 @@
+// Real debug Tauri executable + its own WebView2. No standalone browser, default
+// browser profile, global registry change, remote target, or persistent debug port.
+import assert from 'node:assert/strict';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import * as fs from 'node:fs/promises';
+import { createServer, connect } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { seedClassroom, coursePath } from './classroom-fixture.mjs';
+import { probeClassroom } from './classroom-probe.mjs';
+
+assert.equal(process.platform,'win32','Requires Windows WebView2');
+const exe = fileURLToPath(new URL('../../src-tauri/target/debug/tesseract-prototype.exe',import.meta.url));
+const exec = promisify(execFile);
+const powershell = path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+const scratch = await fs.mkdtemp(path.join(os.tmpdir(),'Tesseract WebView2 ไทย '));
+const data=path.join(scratch,'workspace'), profile=path.join(scratch,'profile');
+const empty=path.join(scratch,'empty-path'), temp=path.join(scratch,'tmp');
+async function freePort() {
+  const s=createServer();
+  await new Promise((ok,fail)=>s.once('error',fail).listen(0,'127.0.0.1',ok));
+  const p=s.address().port; await new Promise(ok=>s.close(ok)); return p;
+}
+async function until(label,test,ms=15000) {
+  const end=Date.now()+ms;
+  for(;;) {
+    const result=await test(); if(result)return result;
+    if(Date.now()>end)throw Error('Timed out: '+label);
+    await sleep(125);
+  }
+}
+async function json(url) {
+  const r=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(1200)});
+  if(!r.ok)throw Error('HTTP '+r.status);
+  return r.json();
+}
+async function closedPort(p) {
+  return new Promise(ok=>{
+    const s=connect(p,'127.0.0.1');
+    s.once('connect',()=>{s.destroy();ok(false);});
+    s.once('error',e=>ok(e.code==='ECONNREFUSED'));
+    s.setTimeout(500,()=>{s.destroy();ok(false);});
+  });
+}
+async function connectCdp(address) {
+  const ws=new WebSocket(address); const pending=new Map(); let next=0;
+  const closePending=()=>{for(const x of pending.values())x.fail(Error('WebView2 CDP disconnected'));pending.clear();};
+  ws.addEventListener('message',event=>{
+    const m=JSON.parse(event.data), p=pending.get(m.id);
+    if(!p)return; pending.delete(m.id);
+    m.error?p.fail(Error('CDP '+p.method+': '+m.error.message)):p.ok(m.result);
+  });
+  ws.addEventListener('close',closePending);
+  await new Promise((ok,fail)=>{
+    const t=setTimeout(()=>{ws.close();fail(Error('WebView2 CDP connect timeout'));},5000);
+    ws.addEventListener('open',()=>{clearTimeout(t);ok();},{once:true});
+    ws.addEventListener('error',()=>{clearTimeout(t);fail(Error('WebView2 CDP connection failed'));},{once:true});
+  });
+  function call(method,params={}) {
+    return new Promise((ok,fail)=>{
+      const id=++next;
+      const timer=setTimeout(()=>{pending.delete(id);fail(Error('CDP timed out: '+method));},12000);
+      pending.set(id,{method,ok:r=>{clearTimeout(timer);ok(r);},fail:e=>{clearTimeout(timer);fail(e);}});
+      ws.send(JSON.stringify({id,method,params}));
+    });
+  }
+  async function execute(fn,...args) {
+    const r=await call('Runtime.evaluate',{expression:'('+fn.toString()+')(...'+JSON.stringify(args)+')',returnByValue:true,awaitPromise:true});
+    if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description??r.exceptionDetails.text);
+    return r.result.value;
+  }
+  return {call,execute,close:()=>ws.close()};
+}
+// Check the native HWND belonging to this owned executable, not arbitrary windows.
+// Request close through Windows so the real Tauri Exit path can run.
+async function hwnd(action,proc) {
+  const common=`$ErrorActionPreference='Stop'; $p=Get-Process -Id ${Number(proc.pid)}; if ($p.Path -ne $env:TESSERACT_EXPECT_EXE -or $p.MainWindowHandle -eq 0) { throw 'No matching native Tauri window' };`;
+  const script=action==='close'?"if (-not $p.CloseMainWindow()) { throw 'Cannot close Tauri window' }":`
+    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class OpacityCheck { [DllImport("user32.dll",SetLastError=true)] public static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint color, out byte alpha, out uint flags); }';
+    [uint32]$col=0; [byte]$alpha=0; [uint32]$flags=0;
+    if (-not [OpacityCheck]::GetLayeredWindowAttributes($p.MainWindowHandle,[ref]$col,[ref]$alpha,[ref]$flags)) { throw 'GetLayeredWindowAttributes failed' };
+    if (($flags -band 2) -ne 2 -or $alpha -ne 230) { throw "Opacity mismatch: alpha=$alpha flags=$flags" };`;
+  await exec(powershell,['-NoProfile','-NonInteractive','-Command',common+script],{env:{...process.env,TESSERACT_EXPECT_EXE:exe},timeout:15000,windowsHide:true});
+}
+let current,cdp,log='',primaryError;
+try {
+  await fs.access(exe); for(const d of [data,empty,temp])await fs.mkdir(d);
+  await seedClassroom(data);
+  const appPort=await freePort(); let debugPort=await freePort(); while(debugPort===appPort)debugPort=await freePort();
+  const origin='http://127.0.0.1:'+appPort;
+  const cdpOrigin='http://127.0.0.1:'+debugPort;
+  const env={PATH:empty,TEMP:temp,TMP:temp,TMPDIR:temp,HOME:scratch,USERPROFILE:scratch,
+    LOCALAPPDATA:path.join(scratch,'local'),APPDATA:path.join(scratch,'roaming'),
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-address=127.0.0.1 --remote-debugging-port='+debugPort};
+  for(const key of ['SystemRoot','WINDIR','ProgramFiles','ProgramFiles(x86)','ProgramW6432','ProgramData','ComSpec','PATHEXT'])if(process.env[key])env[key]=process.env[key];
+  for(const d of [env.LOCALAPPDATA,env.APPDATA])await fs.mkdir(d);
+  async function launch() {
+    log='';
+    const child=spawn(exe,['--data',data,'--profile-dir',profile,'--port',String(appPort),'--opacity','90'],{cwd:scratch,env,stdio:['ignore','ignore','pipe']});
+    let err; child.once('error',e=>{err=e;}); child.stderr.on('data',b=>{log=(log+b).slice(-5000);});
+    current=child;
+    const target=await until('owned WebView2 page (check Evergreen runtime and desktop session)',async()=>{
+      if(err)throw err;
+      if(child.exitCode!==null||child.signalCode!==null)throw Error('Tauri exited before WebView2: '+log);
+      if(!/verified_session_ms=\d+/.test(log))return false;
+      const rows=await json(cdpOrigin+'/json/list').catch(()=>[]);
+      return rows.find(t=>t.type==='page'&&t.url===origin+'/');
+    },60000);
+    const ws=new URL(target.webSocketDebuggerUrl);
+    assert.equal(ws.protocol,'ws:');assert(['127.0.0.1','localhost'].includes(ws.hostname));assert.equal(ws.port,String(debugPort));
+    assert.equal(ws.username+ws.password+ws.search+ws.hash,'');assert(ws.pathname.startsWith('/devtools/page/'));
+    ws.hostname='127.0.0.1';cdp=await connectCdp(ws.href);
+    const identity=await cdp.execute(async()=>{
+      const r=await fetch('/api/session',{redirect:'error'});return (await r.json()).desktop?.launchId;
+    });
+    assert.match(identity,/^[a-f0-9-]{36}$/i);
+    assert.equal(identity,(await json(origin+'/api/session')).desktop.launchId);
+    return identity;
+  }
+  const first=await launch();
+  const nav=await cdp.call('Page.navigate',{url:origin+coursePath});assert(!nav.errorText,nav.errorText);
+  await until('lesson document',async()=>{
+    try{return await cdp.execute(url=>location.href===url&&document.readyState==='complete',origin+coursePath);}
+    catch(e){if(/context|navigat/i.test(e.message))return false;throw e;}
+  });
+  const result=await probeClassroom(cdp.execute);
+  const version=await cdp.call('Browser.getVersion');
+  const image=Buffer.from((await cdp.call('Page.captureScreenshot',{format:'png',fromSurface:true})).data,'base64');
+  assert.equal(image.toString('hex',0,8),'89504e470d0a1a0a');assert(image.readUInt32BE(16)>100&&image.readUInt32BE(20)>100);
+  if(process.env.PROTOTYPE_EVIDENCE_DIR) {
+    await fs.mkdir(process.env.PROTOTYPE_EVIDENCE_DIR,{recursive:true});
+    await fs.writeFile(path.join(process.env.PROTOTYPE_EVIDENCE_DIR,'windows-webview2-classroom.png'),image);
+  }
+  await hwnd('opacity',current);cdp.close();cdp=null;
+  await hwnd('close',current);
+  await until('graceful native Quit',()=>current.exitCode!==null);assert.equal(current.exitCode,0);
+  await until('backend socket released after native Quit',()=>closedPort(appPort));
+  await until('test debug socket released',()=>closedPort(debugPort));
+  const second=await launch();assert.notEqual(first,second);cdp.close();cdp=null;
+  assert(current.kill('SIGKILL'),'cannot crash owned shell');
+  await until('backend socket released after shell crash',()=>closedPort(appPort));
+  await until('test debug socket released after shell crash',()=>closedPort(debugPort));
+  console.log('PASS Windows native WebView2 fixture',JSON.stringify({os:os.version(),engine:version.product,lesson:coursePath,visual:result,configuredHwndOpacityAlpha:230,cleanQuit:true,reopen:true,crashRelease:true}));
+} catch(e) {primaryError=e;console.error('Owned shell diagnostics:',log);throw e;}
+finally {
+  try {
+    cdp?.close();
+    if(current?.pid&&current.exitCode===null&&current.signalCode===null)current.kill('SIGKILL');
+    if(current?.pid)await until('owned shell exit before temp cleanup',()=>current.exitCode!==null||current.signalCode!==null,6000);
+    await fs.rm(scratch,{force:true,recursive:true,maxRetries:10,retryDelay:200});
+  } catch(cleanupError) {
+    if(!primaryError)throw cleanupError;
+    console.error('Secondary cleanup failure:',cleanupError.message);
+  }
+}
