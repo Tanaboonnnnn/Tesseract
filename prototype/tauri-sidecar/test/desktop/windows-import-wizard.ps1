@@ -20,11 +20,15 @@ public static class TessFixtureInput {
  [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
  [DllImport("user32.dll")] private static extern int GetDlgCtrlID(IntPtr hwnd);
+ [DllImport("user32.dll", ExactSpelling=true)] private static extern int GetWindowLongW(IntPtr hwnd, int index);
  [DllImport("user32.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
  private static extern int GetClassNameW(IntPtr hwnd, StringBuilder text, int size);
  [DllImport("user32.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
  private static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, UIntPtr wparam,
    StringBuilder text, uint flags, uint timeout, out UIntPtr result);
+ [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", ExactSpelling=true, CharSet=CharSet.Unicode)]
+ private static extern IntPtr SendPickerTextW(IntPtr hwnd, uint msg, UIntPtr wparam,
+   [MarshalAs(UnmanagedType.LPWStr)] string text, uint flags, uint timeout, out UIntPtr result);
  [DllImport("user32.dll", ExactSpelling=true)]
  private static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wparam, IntPtr lparam);
  public static string WindowClass(IntPtr hwnd){
@@ -60,6 +64,22 @@ public static class TessFixtureInput {
      return true;
    },IntPtr.Zero);
    return hits.ToArray();
+ }
+ public static bool IsWritablePickerEdit(IntPtr edit){
+   if(!IsWindowVisible(edit) || !IsWindowEnabled(edit) ||
+      !String.Equals(WindowClass(edit),"Edit",StringComparison.OrdinalIgnoreCase))return false;
+   int style=GetWindowLongW(edit,-16); // GWL_STYLE
+   return (style&0x40000000)!=0 && (style&0x0800)==0; // WS_CHILD, not ES_READONLY
+ }
+ public static void WritePickerEdit(IntPtr edit, string value){
+   UIntPtr written;
+   // WM_SETTEXT on the same-process modal's verified writable Edit; no focus or key simulation.
+   if(!IsWritablePickerEdit(edit))
+     throw new InvalidOperationException("The verified native folder path Edit is not writable.");
+   if(String.IsNullOrEmpty(value) || value.Length>4096 || value.IndexOf((char)0)>=0 ||
+      SendPickerTextW(edit,0x000cu,UIntPtr.Zero,value,0x0023u,1500u,out written)==IntPtr.Zero ||
+      written==UIntPtr.Zero)
+     throw new InvalidOperationException("The native folder path Edit rejected the Unicode fixture.");
  }
  public static string ReadPickerEdit(IntPtr edit){
    var text=new StringBuilder(4097);UIntPtr written;
@@ -189,7 +209,9 @@ function Picker-Diagnostics([string]$phase) {
    $cls=[TessFixtureInput]::WindowClass($_.Dialog)
    [pscustomobject]@{windowKind=$(if($cls -eq '#32770'){'Win32 dialog'}else{'other owned popup'});
      sameShellProcess=$_.SameProcess; foreground=([TessFixtureInput]::GetForegroundWindow() -eq $_.Dialog);
-     edit=$_.Edits.Count;tree=$_.Trees.Count;idOk=$_.Ok.Count;idCancel=$_.Cancel.Count}
+     edit=$_.Edits.Count;editEnabled=($_.Edits.Count -eq 1 -and [TessFixtureInput]::IsWindowEnabled($_.Edits[0]));
+     editWritable=($_.Edits.Count -eq 1 -and [TessFixtureInput]::IsWritablePickerEdit($_.Edits[0]));
+     tree=$_.Trees.Count;idOk=$_.Ok.Count;idCancel=$_.Cancel.Count}
  })
  $status='no terminal picker status observed'
  if(Child $window 'No folder selected.'){$status='picker returned no selection'}
@@ -208,10 +230,8 @@ function Choose-RealFolder([string]$folder) {
    $phase='accept'
    Activate-Window $picker.Dialog
    Assert-SamePicker $picker
-   $field=[Windows.Automation.AutomationElement]::FromHandle($picker.Edits[0])
-   $field.SetFocus()
    if([TessFixtureInput]::GetForegroundWindow() -ne $picker.Dialog){throw 'Native folder picker lost foreground focus'}
-   Keys '^a';Paste-Path $folder
+   [TessFixtureInput]::WritePickerEdit($picker.Edits[0],$folder)
    Assert-SamePicker $picker
    if([TessFixtureInput]::ReadPickerEdit($picker.Edits[0]) -cne $folder){throw 'Native folder picker did not receive the Unicode fixture'}
    Wait-For 'enabled native IDOK' {([TessFixtureInput]::IsWindowEnabled($picker.Ok[0]))} 7|Out-Null
@@ -230,6 +250,7 @@ function Choose-RealFolder([string]$folder) {
      throw 'Real native picker returned the wrong synthetic folder'
    }
    if(Enabled){throw 'Picker committed without consent'}
+   Write-Output 'Owned Win32 folder picker accepted the Unicode fixture; the setup preview matches and has not authorized import.'
  }catch{
    try{Picker-Diagnostics $phase}catch{[Console]::Error.WriteLine('Native picker diagnostic could not read the owned wizard.')}
    throw

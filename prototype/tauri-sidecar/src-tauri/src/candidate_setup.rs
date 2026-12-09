@@ -48,6 +48,9 @@ fn begin(s: &Setup) -> Reply<Busy<'_>> {
     Ok(busy)
 }
 fn bundled(u: &tauri::Url, page: &str) -> bool {
+    // Tauri keeps the bare packaged URL for WebviewUrl::App("index.html") on Linux.
+    let index_root = page == "/index.html"
+        && (u.path() == "/" || cfg!(target_os = "linux") && u.as_str() == "tauri://localhost");
     let origin = if cfg!(windows) {
         u.scheme() == "http" && u.host_str() == Some("tauri.localhost")
     } else {
@@ -59,7 +62,7 @@ fn bundled(u: &tauri::Url, page: &str) -> bool {
         && u.password().is_none()
         && u.query().is_none()
         && u.fragment().is_none()
-        && (u.path() == page || page == "/index.html" && u.path() == "/")
+        && (u.path() == page || index_root)
 }
 fn authorize(w: &WebviewWindow) -> Reply<()> {
     if w.label() != WIZARD || !w.url().is_ok_and(|u| bundled(&u, "/index.html")) {
@@ -831,6 +834,43 @@ mod tests {
             assert!(!allow(other));
         }
     }
+    #[test]
+    fn navigation_and_ipc_allow_tauri_platform_start_url_only_for_wizard_index() {
+        // Tauri 2.11.6's WebviewUrl::App("index.html") keeps the literal base URL.
+        // url parses the authority-only custom protocol with an empty path, unlike HTTP.
+        let (authority, path) = if cfg!(windows) {
+            ("http://tauri.localhost", "/")
+        } else {
+            ("tauri://localhost", "")
+        };
+        let startup = tauri::Url::parse(authority).unwrap();
+        assert_eq!(startup.path(), path);
+        assert!(bundled(&startup, "/index.html"));
+        assert!(!bundled(&startup, "/existing.html"));
+        let parse = |suffix: &str| tauri::Url::parse(&format!("{authority}{suffix}")).unwrap();
+        for suffix in [
+            ":34320",
+            "?query=yes",
+            "#fragment",
+            "//",
+            "/existing.html",
+            "/setup.js",
+        ] {
+            assert!(!bundled(&parse(suffix), "/index.html"), "{suffix}");
+        }
+        let scheme = startup.scheme();
+        let denied = [
+            format!("{scheme}://credential@{}", startup.host_str().unwrap()),
+            format!("{scheme}://user:secret@{}", startup.host_str().unwrap()),
+            format!("{scheme}://attacker.invalid"),
+            "https://tauri.localhost/".to_owned(),
+            "http://127.0.0.1:24320/".to_owned(),
+        ];
+        for u in denied {
+            assert!(!bundled(&tauri::Url::parse(&u).unwrap(), "/index.html"));
+        }
+    }
+
     #[test]
     fn writer_probe_is_positive_identity_only() {
         let v = json!({"app":"tesseract","ok":true,"local":true,"desktop":{"workspace":"candidate-source"}});
