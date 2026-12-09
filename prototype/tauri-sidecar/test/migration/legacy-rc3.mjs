@@ -28,7 +28,7 @@ export async function buildLegacyProbe(root) {
   return path.join(cwd,'apps/server/src/main.ts');
 }
 
-export async function exerciseLegacyProbe({root, profile, dir, entry, runtime}, check) {
+export async function exercisePreviewServer({root, profile, dir, entry, runtime}, check) {
   const relative=path.relative(root,dir);
   assert(relative && !path.isAbsolute(relative) && relative.split(path.sep)[0]!=='..','Only this test’s own snapshot is allowed');
   const reserve=createServer();
@@ -45,8 +45,11 @@ export async function exerciseLegacyProbe({root, profile, dir, entry, runtime}, 
   child.stderr.on('data',d=>{logs=(logs+String(d)).slice(-1600);});
   const exited=new Promise((ok,fail)=>{child.once('error',fail);child.once('close',(code,signal)=>ok({code,signal}));});
   exited.catch(()=>{});
+  const request=async (endpoint, options={})=>fetch(origin+'/api/'+endpoint,{
+    redirect:'error',signal:AbortSignal.timeout(3000),...options,
+  });
   const read=async endpoint=>{
-    const response=await fetch(origin+'/api/'+endpoint,{redirect:'error',signal:AbortSignal.timeout(3000)});
+    const response=await request(endpoint);
     assert.equal(response.status,200,endpoint);return response.json();
   };
   try {
@@ -56,7 +59,7 @@ export async function exerciseLegacyProbe({root, profile, dir, entry, runtime}, 
     }
     assert(ready,'Owned old app did not finish listening: '+logs);
     assert.deepEqual(await read('session'),{app:'tesseract',ok:true,local:true});
-    await check(read);
+    await check(read,request);
   } finally {
     // RC3 does not have the new supervised stdin protocol. Terminate just its owned,
     // preview-only process after all read requests and database handles have closed.

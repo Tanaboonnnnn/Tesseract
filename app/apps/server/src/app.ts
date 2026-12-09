@@ -61,6 +61,8 @@ export interface AppOptions {
   allowedHosts: string[];
   /** Built web app (Vite dist). Served with SPA fallback when present. */
   webDir?: string;
+  /** A loopback recovery preview must never accept mutation requests. */
+  recoveryPreview?: boolean;
   desktop?: {version:string;build:string;workspace:string;launchId?:string};
   /** Access token for devices other than this machine. Undefined = remote access off. */
   token?: string;
@@ -140,6 +142,7 @@ export function createApp(store: Store, options: AppOptions): Hono {
     const host = (c.req.header("host") ?? "").toLowerCase();
     if (!hosts.has(host)) return c.json({ error: "FORBIDDEN", message: "Host not allowed" }, 403);
     if (c.req.method !== "GET" && c.req.method !== "HEAD") {
+      if (options.recoveryPreview) return c.json({ error: "FORBIDDEN", message: "Restore preview is read-only" }, 403);
       const origin = c.req.header("origin");
       if (origin && !origins.has(origin.toLowerCase())) {
         return c.json({ error: "FORBIDDEN", message: "Cross-origin write blocked" }, 403);

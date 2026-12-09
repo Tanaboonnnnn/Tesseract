@@ -119,6 +119,7 @@ function buildApp() {
       ...extraHosts,
     ],
     webDir,
+    recoveryPreview: preview,
     desktop,
     token: mode.token,
     google,

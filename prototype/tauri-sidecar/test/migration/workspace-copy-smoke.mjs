@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { buildLegacyProbe, exerciseLegacyProbe } from "./legacy-rc3.mjs";
+import { buildLegacyProbe, exercisePreviewServer } from "./legacy-rc3.mjs";
 assert(process.argv.slice(2).every(arg => arg === "--legacy-rc3"), "Only a synthetic legacy RC3 rehearsal may be requested");
 
 const resources = path.resolve(import.meta.dirname, '../../src-tauri/staged');
@@ -49,10 +49,14 @@ async function proveEqual(from, to) {
   assert.deepEqual(await tree(to), await tree(from), 'workspace bytes or directory layout differ');
 }
 
-// Detect the case prior progress cannot be recovered from the pre-upgrade snapshot.
-// Only the caller's all-new temp directories can reach here. There is no live rollback/file overwrite.
-function mayReturnToPriorSnapshot(originalState, activeState) {
-  return JSON.stringify(originalState) === JSON.stringify(activeState);
+// Test-only decision model: compare frozen receipt against both workspaces.
+// Neither no changes nor converged changes is proof of a live safe cutover.
+function snapshotRelation(baseline, oldCurrent, newCurrent) {
+  const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
+  const oldChanged = !same(baseline,oldCurrent), newChanged = !same(baseline,newCurrent);
+  if (!oldChanged && !newChanged) return 'unchanged';
+  if (oldChanged && newChanged) return same(oldCurrent,newCurrent) ? 'equal-but-changed' : 'diverged-preserve-both';
+  return oldChanged ? 'old-changed' : 'new-changed-archive-before-rollback';
 }
 async function state(dir) { return { rows: inspect(dir), files: await tree(dir) }; }
 
@@ -128,7 +132,7 @@ try {
   await assert.rejects(proveEqual(old,candidate), /workspace bytes/);
   await fs.copyFile(path.join(old,'attachments/แผนภาพ.bin'),path.join(candidate,'attachments/แผนภาพ.bin'));
 
-  assert.ok(mayReturnToPriorSnapshot(original,await state(candidate)));
+  assert.equal(snapshotRelation(original,await state(old),await state(candidate)),'unchanged');
   const newAttempt = 'after-switch-answer';
   await exerciseStagedSidecar(candidate,async req => {
     const published = await req('classroom/published');
@@ -154,7 +158,7 @@ try {
     assert.ok(attempts.some(r=>r.attempt_id===newAttempt && r.score===0 && r.answer==='[1]'));
   });
   const active=await state(candidate);
-  assert.equal(mayReturnToPriorSnapshot(original,active),false,'must not silently switch away from new work');
+  assert.equal(snapshotRelation(original,await state(old),active),'new-changed-archive-before-rollback');
   // Recording one attempt must not silently drop/change unrelated rows or workspace files.
   for (const t of ['published','history','journal','revisions']) assert.deepEqual(active.rows[t],original.rows[t]);
   assert.deepEqual(active.rows.attempts.filter(a=>a.attempt_id!==newAttempt),original.rows.attempts);
@@ -168,12 +172,45 @@ try {
   await proveEqual(candidate,savedLatest);
   assert.ok(inspect(savedLatest).attempts.some(r=>r.attempt_id===newAttempt));
   assert.ok(inspect(old).attempts.some(r=>r.attempt_id==='prior-answer'));
+  // A legacy user and an upgraded user can both edit different copies after a fork.
+  // Never decide to overwrite either branch: archive both for explicit reconciliation.
+  const oldAdvanced=path.join(root,'legacy clone with independent edits');
+  await fs.cp(old,oldAdvanced,{recursive:true,errorOnExist:true,force:false});
+  await fs.writeFile(path.join(oldAdvanced,'inbox/legacy-only.txt'),'Independent work from the old installation');
+  const oldEdits=await state(oldAdvanced);
+  assert.equal(snapshotRelation(original,oldEdits,original),'old-changed');
+  assert.equal(snapshotRelation(original,oldEdits,active),'diverged-preserve-both');
+  assert.equal(snapshotRelation(original,active,active),'equal-but-changed');
+  assert.deepEqual(await state(old),original);
+  assert.deepEqual(await state(candidate),active);
+
+  // Same-origin writes used to succeed even in preview. Exercise the actual
+  // packaged preview entrypoint (an independent process), not only a mock API.
+  const previewProfile=await fs.mkdtemp(path.join(root,'candidate preview profile '));
+  const previewData=path.join(await fs.mkdtemp(path.join(root,'candidate preview copy ')),'workspace');
+  await fs.cp(candidate,previewData,{recursive:true,errorOnExist:true,force:false});
+  await exercisePreviewServer({root,entry:server,profile:previewProfile,dir:previewData,runtime},async (read,request)=>{
+    const note=await read('notes/first-note');
+    assert.match(JSON.stringify(note),/บันทึกจำลอง/);
+    const rejected=await request('notes/first-note',{
+      method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({body:'Must not overwrite'}),
+    });
+    assert.equal(rejected.status,403);
+    assert.equal((await rejected.json()).message,'Restore preview is read-only');
+  });
+  await proveEqual(candidate,previewData);
+  console.log('PASS: packaged preview rejects workspace writes; clone unchanged.');
   if(process.argv.includes('--legacy-rc3')){
     const entry=await buildLegacyProbe(root);
-    for(const [dir,expectNew] of [[old,false],[savedLatest,true]]){
+    for(const [snapshot,expectNew] of [[old,false],[savedLatest,true]]){
+      // RC3 preview disables integrations, but predates write rejection. Only
+      // a disposable clone may be opened by that server, even for a GET-only run.
+      const dir=path.join(await fs.mkdtemp(path.join(root,'RC3 disposable view ')),'workspace');
+      await fs.cp(snapshot,dir,{recursive:true,errorOnExist:true,force:false});
+      await proveEqual(snapshot,dir);
       const before=await state(dir);
       const profile=await fs.mkdtemp(path.join(root,'RC3 profile '));
-      await exerciseLegacyProbe({root,entry,profile,dir,runtime},async read=>{
+      await exercisePreviewServer({root,entry,profile,dir,runtime},async read=>{
         assert.deepEqual((await read('classroom/published/net-demo')).bundle,JSON.parse(current.body));
         const progress=await read('classroom/published/net-demo/progress?revision='+current.revision_id);
         // listProgress exposes the latest answer for a question. Its prior
@@ -187,8 +224,9 @@ try {
         assert.match(JSON.stringify(await read('notes/first-note')),/บันทึกจำลอง/);
       });
       assert.deepEqual(await state(dir),before,'Legacy preview changed workspace bytes or contents');
+      await proveEqual(snapshot,dir);
     }
-    console.log('PASS: pinned RC3 server reopened untouched original and separate post-upgrade recovery, including the new quiz response, without modifying either.');
+    console.log('PASS: pinned RC3 server read disposable clones of both recovery snapshots, including the new quiz response, without modifying the clones.');
   }
-  console.log('PASS: frozen RC3 workspace, whole-tree offline copy + negative controls, staged app reads courses/drafts/note/progress, persists new attempt after restart, separate old/new recovery snapshots.');
+  console.log('PASS: frozen RC3 workspace, whole-tree offline copy + negative controls, staged app reads courses/drafts/note/progress, persists new attempt after restart, separate old/new recovery snapshots, and dual-write divergence classified without overwriting either.');
 } finally { await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150}); }

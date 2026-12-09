@@ -27,7 +27,7 @@ Point `--data` and `--profile-dir` at **disjoint absolute test directories**. Fo
 tesseract-prototype[.exe] --data "<test copy>" --profile-dir "<separate test profile>" --port 14320 --opacity 100
 ```
 
-The launcher has two modes; the server is normally owned by the shell. Independent local MCP clients can run the launcher with an explicit installed resource root and marked-off test data root:
+The launcher has two modes; the server is normally owned by the shell. Independent local MCP clients can run the launcher with an explicit installed resource root and marked-off test data root: Use a disposable OS account or isolated HOME/USERPROFILE/AppData on the test machine as well. The MCP `--profile local` argument limits its tool profile; it does not isolate the OS user or credentials.
 
 ```text
 tesseract-sidecar[.exe] mcp-stdio --resources "<absolute p5>" --data "<test copy>" --profile local --agent prototype
