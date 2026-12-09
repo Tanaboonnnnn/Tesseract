@@ -142,35 +142,39 @@ function Terminal-Refusal([string]$prefix){
 }
 function Ready { Find-Ctrl 'Ready to import.'|Out-Null }
 function Enabled { return (Find-Ctrl 'Import workspace').Current.IsEnabled }
-$kinds=@('Select source type','Original workspace','Complete backup made while all writers were stopped','Partial or unknown copy (preview only)')
-function Observed-Kind($combo) {
- # Chromium may expose the visual selection as an item, the control's Value, or both.
- # Read these patterns only; never set the value or force the checkbox off.
- $observed=@()
- $p=$null
- if($combo.TryGetCurrentPattern([Windows.Automation.SelectionPattern]::Pattern,[ref]$p)){
-   foreach($item in $p.Current.GetSelection()){
-     $n=$item.Current.Name
-     if($n -cin $kinds){$observed+=$n}
+$kinds=@('No provenance selected','Original workspace','Complete backup made while all writers were stopped','Partial or unknown copy (preview only)')
+function Observed-Kind {
+ $selected=@()
+ foreach($label in $kinds[1..3]){
+   $radio=Child $window $label ([Windows.Automation.ControlType]::RadioButton)
+   if(!$radio -or !$radio.Current.IsEnabled){return 'native provenance radios not ready'}
+   $p=$null;$state=$null
+   if($radio.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$p)){
+     $state=[bool]$p.Current.IsSelected
    }
+   $p=$null
+   if($radio.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$p)){
+     $checked=$p.Current.ToggleState
+     if($checked -notin @([Windows.Automation.ToggleState]::On,[Windows.Automation.ToggleState]::Off)){
+       return 'native radio state not settled'
+     }
+     $toggleIsOn=$checked -eq [Windows.Automation.ToggleState]::On
+     if($null -ne $state -and $state -ne $toggleIsOn){return 'native radio patterns disagree'}
+     $state=$toggleIsOn
+   }
+   if($null -eq $state){return 'native radio selection not observable'}
+   if($state){$selected+=$label}
  }
- $p=$null
- if($combo.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$p)){
-   $n=$p.Current.Value
-   if($n -cin $kinds){$observed+=$n}
- }
- $unique=@($observed|Select-Object -Unique)
- if($unique.Count -eq 1){return $unique[0]}
- if($unique.Count -gt 1){return 'conflicting native selection observations'}
- return 'no recognized native selection'
+ if($selected.Count -gt 1){return 'multiple native provenance choices'}
+ if($selected.Count -eq 1){return $selected[0]}
+ return $kinds[0]
 }
 function Approval-Observation([string]$folder) {
- $c=Child $window 'What is this folder?' ([Windows.Automation.ControlType]::ComboBox)
  $t=Child $window 'I stopped all writers' ([Windows.Automation.ControlType]::CheckBox)
  $b=Child $window 'Import workspace' ([Windows.Automation.ControlType]::Button)
  $f=Child $window 'Or enter its full local path' ([Windows.Automation.ControlType]::Edit)
- if(!$c -or !$t -or !$b -or !$f){return $null}
- [pscustomobject]@{kind=Observed-Kind $c;
+ if(!$t -or !$b -or !$f){return $null}
+ [pscustomobject]@{kind=Observed-Kind;
    check=[string]$t.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState;
    enabled=$b.Current.IsEnabled; ready=[bool](Child $window 'Ready to import.');
    samePreviewPath=($f.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq $folder)}
@@ -196,29 +200,19 @@ function Wait-Approval([string]$phase,[string]$kind,[string]$check,[bool]$enable
    throw
  }
 }
-function Combo-ExpandedState {
- $c=Child $window 'What is this folder?' ([Windows.Automation.ControlType]::ComboBox)
- if($c){return $c.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Current.ExpandCollapseState}
-}
 function Select-Kind([ValidateSet('unknown','original')][string]$target) {
- $i=if($target -eq 'unknown'){3}else{1}
+ $label=if($target -eq 'unknown'){$kinds[3]}else{$kinds[1]}
  Activate-Window $h
- $c=Find-Ctrl 'What is this folder?' ([Windows.Automation.ControlType]::ComboBox)
- $c.SetFocus()
- Wait-For ("native provenance focus: "+$target) {
-   $item=Child $window 'What is this folder?' ([Windows.Automation.ControlType]::ComboBox)
-   return $item -and $item.Current.HasKeyboardFocus -and [TessFixtureInput]::GetForegroundWindow() -eq $h
+ $radio=Find-Ctrl $label ([Windows.Automation.ControlType]::RadioButton)
+ if(!$radio.Current.IsEnabled){throw 'Native provenance radio is disabled'}
+ $radio.SetFocus()
+ Wait-For ("named native provenance radio focus: "+$target) {
+   $item=Child $window $label ([Windows.Automation.ControlType]::RadioButton)
+   return $item -and $item.Current.HasKeyboardFocus -and !$item.Current.IsOffscreen -and
+      [TessFixtureInput]::GetForegroundWindow() -eq $h
  } 6|Out-Null
- # Navigate within the opened native dropdown and commit once; Home on the closed
- # control would commit an intermediate option and could hide a reset regression.
- Keys '%{DOWN}'
- Wait-For ("native provenance opened: "+$target) {(Combo-ExpandedState) -eq [Windows.Automation.ExpandCollapseState]::Expanded} 6|Out-Null
- $front=[TessFixtureInput]::GetForegroundWindow()
- if($front -ne $h -and @([TessFixtureInput]::VisibleOwnedPopups($h,$OwnedPid)) -notcontains $front){
-   throw 'Provenance keyboard input left the owned wizard'
- }
- Keys ('{HOME}'+('{DOWN}'*$i)+'{ENTER}')
- Wait-For ("native provenance committed: "+$target) {(Combo-ExpandedState) -eq [Windows.Automation.ExpandCollapseState]::Collapsed} 6|Out-Null
+ # A real Space on the exactly named native radio; no direct UIA property mutation.
+ Keys ' '
 }
 function Attest-OfflineOnce([string]$phase) {
  $c=Find-Ctrl 'I stopped all writers' ([Windows.Automation.ControlType]::CheckBox)
@@ -358,7 +352,8 @@ function Drop-RealFolder([string]$source,[string]$wal) {
    Add-Type -ReferencedAssemblies System,System.Windows.Forms,System.Drawing -Path (Join-Path $PSScriptRoot 'windows-ole-folder-fixture.cs')
    $proof=[WindowsOleFolderFixture]::Run($source,$h,$OwnedPid,[int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2))
    [Console]::WriteLine(($proof|ConvertTo-Json -Depth 4 -Compress))
-   if(!$proof.OfferedExactDirectory -or !$proof.SourceButtonDown -or !$proof.TargetHit -or !$proof.RequestedDrop -or
+   if(!$proof.OfferedExactDirectory -or !$proof.SourceButtonDown -or !$proof.SourceMouseDown -or
+      !$proof.SourceMouseMove -or !$proof.TargetHit -or !$proof.RequestedDrop -or
       !$proof.Joined -or $proof.HResult -cne '00040100' -or $proof.Effect -ne 1 -or $proof.FileDropReads -lt 1){
      throw 'Native drag did not deliver CF_HDROP as an OLE Copy into the verified wizard'
    }

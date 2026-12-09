@@ -110,110 +110,111 @@ def drive(pid, mode, source=None, wal=None):
         run('xdotool','key','ctrl+a');paste(s);click('Preview folder')
     def arm():
         R,S=Atspi.Role,Atspi.StateType
-        combo=find('What is this folder?',R.COMBO_BOX)
-        consent=find('I stopped all writers',R.CHECK_BOX)
-        confirm=find('Import workspace',R.PUSH_BUTTON)
         choices={
-            'Select source type':'not chosen',
             'Original workspace':'original',
             'Complete backup made while all writers were stopped':'backup',
             'Partial or unknown copy (preview only)':'unknown',
         }
+        shape={}
         def states(obj):
             # libatspi caches GetState, but this polling driver has no event loop.
             obj.clear_cache_single()
             return obj.get_state_set()
 
-        shape={}
-        def selected():
-            # WebKitGTK exposes the committed option through the Selection
-            # interface on the combo's MENU child, not its transient native popup.
-            # Clear cached child counts as well as states after a hidden/visible transition.
-            shape.clear()
-            pending=[combo]; seen=set(); options={}; marked=[]; menus=[]
-            while pending:
-                obj=pending.pop()
-                if obj in seen: continue
-                seen.add(obj)
-                assert len(seen)<=32,'Source selector accessibility tree exceeded its limit'
-                obj.clear_cache_single()
-                role=obj.get_role()
-                role_name=role.value_nick
-                shape[role_name]=shape.get(role_name,0)+1
-                if role in (R.MENU_ITEM,R.LIST_ITEM):
-                    state=obj.get_state_set()
-                    if state.contains(S.DEFUNCT): return 'unreadable'
-                    options[obj]=choices.get(obj.get_name(),'unexpected')
-                    if state.contains(S.SELECTED): marked.append(obj)
-                if role in (R.MENU,R.LIST_BOX) and 'Selection' in obj.get_interfaces():
-                    if obj.get_state_set().contains(S.DEFUNCT): return 'unreadable'
-                    menus.append(obj)
-                count=obj.get_child_count()
-                assert 0<=count<=32,'Unexpected source selector accessibility tree'
-                pending.extend(child for i in range(count) if (child:=obj.get_child_at_index(i)))
-            shape['marked']=len(marked)
-            shape['known-options']=sum(name!='unexpected' for name in options.values())
-            if len(marked)>1 or len(menus)>1: return 'ambiguous'
-            if menus:
-                menu=menus[0]
-                count=Atspi.Selection.get_n_selected_children(menu)
-                shape['selection-count']=min(32,max(-1,count))
-                if count!=1: return 'unreadable'
-                option=Atspi.Selection.get_selected_child(menu,0)
-                # Tying both reports to the same owned option rejects a stale
-                # accessibility state and never reads a similarly named app.
-                if option not in options or option.get_parent()!=menu: return 'unreadable'
-                if marked and marked[0]!=option: return 'ambiguous'
-                return options[option]
-            # Older providers without a Selection interface still need a single
-            # *named* selected option inside the exact owned combo.
-            return options[marked[0]] if marked else 'unreadable'
+        def choice_label(obj, document, membership):
+            labels={obj.get_name()}
+            # Read label relations only inside this exact owned document.
+            for relation in (obj.get_relation_set() or ())[:8]:
+                if relation.get_relation_type()!=Atspi.RelationType.LABELLED_BY: continue
+                for i in range(min(8,relation.get_n_targets())):
+                    label=relation.get_target(i)
+                    if membership.get(label)!=document: continue
+                    labels.add(label.get_name())
+                    if 'Text' in label.get_interfaces():
+                        n=Atspi.Text.get_character_count(label)
+                        if 0<n<=96: labels.add(Atspi.Text.get_text(label,0,n))
+            names=labels.intersection(choices)
+            return choices[next(iter(names))] if len(names)==1 else None
 
-        def focus_combo():
-            focus(w)
-            assert Atspi.Component.grab_focus(combo),'Could not focus the owned source selector'
+        def radios():
+            shape.clear()
+            shape.update(documents=0,radios=0,recognized=0)
+            found={}; membership={}; candidates=[]
+            try:
+                desktop=Atspi.get_desktop(0)
+                for i in range(desktop.get_child_count()):
+                    app=desktop.get_child_at_index(i)
+                    if app is None or app.get_process_id()!=pid: continue
+                    todo=[(app,None)]; seen=set()
+                    while todo:
+                        obj,document=todo.pop()
+                        if obj in seen: continue
+                        seen.add(obj)
+                        assert len(seen)<=2500,'Owned radio tree exceeded its limit'
+                        obj.clear_cache_single()
+                        role=obj.get_role()
+                        if role in (R.DOCUMENT_WEB,R.DOCUMENT_FRAME):
+                            document=obj;shape['documents']+=1
+                        if document is not None:
+                            membership[obj]=document
+                            if role==R.RADIO_BUTTON: candidates.append((obj,document))
+                        n=obj.get_child_count()
+                        assert 0<=n<=2500,'Unexpected owned accessible child count'
+                        for j in range(n):
+                            child=obj.get_child_at_index(j)
+                            if child is not None: todo.append((child,document))
+                shape['radios']=len(candidates)
+                if len(candidates)!=len(choices): return None
+                for obj,document in candidates:
+                    key=choice_label(obj,document,membership)
+                    if key is None or key in found: return None
+                    shape['recognized']+=1
+                    found[key]=obj
+            except GLib.Error: return None
+            return found
+        try: options=poll('three uniquely labeled owned provenance radios',radios,8)
+        except AssertionError as e:
+            raise AssertionError(f'{e}; provenance control counts = {shape}') from None
+        consent=find('I stopped all writers',R.CHECK_BOX)
+        confirm=find('Import workspace',R.PUSH_BUTTON)
+
+        def readable(state):
+            return (state.contains(S.VISIBLE) and not state.contains(S.DEFUNCT)
+                    and not state.contains(S.INDETERMINATE))
+
         def expect(label, kind, checked, armed):
-            # The native menu's accessible children can be lazy until focus.
-            # This reads selection after focus, without changing it.
-            focus_combo()
-            want=(kind,checked,armed)
+            want=((kind,) if kind else (),checked,armed)
             observed='unavailable'
             consecutive=0
             def stable():
                 nonlocal observed,consecutive
                 try:
-                    source_kind=selected()
+                    options_state={k:states(obj) for k,obj in options.items()}
                     box,button=states(consent),states(confirm)
-                    if (box.contains(S.CHECKABLE) and box.contains(S.VISIBLE)
-                            and box.contains(S.ENABLED) and button.contains(S.VISIBLE)
-                            and not box.contains(S.DEFUNCT) and not button.contains(S.DEFUNCT)
-                            and not box.contains(S.INDETERMINATE)
-                            and button.contains(S.ENABLED)==button.contains(S.SENSITIVE)):
-                        observed=(source_kind,box.contains(S.CHECKED),button.contains(S.ENABLED))
+                    if (all(readable(x) and x.contains(S.ENABLED) for x in options_state.values())
+                            and readable(box) and box.contains(S.CHECKABLE) and box.contains(S.ENABLED)
+                            and readable(button) and button.contains(S.ENABLED)==button.contains(S.SENSITIVE)):
+                        selected=tuple(k for k,x in options_state.items() if x.contains(S.CHECKED))
+                        observed=(selected,box.contains(S.CHECKED),button.contains(S.ENABLED))
                     else: observed='unavailable'
                 except GLib.Error: observed='unavailable'
                 consecutive=consecutive+1 if observed==want else 0
                 return consecutive>=2
             try: poll(label,stable,5)
             except AssertionError as e:
-                # Log only allowlisted labels and booleans, never source paths or a raw tree.
-                raise AssertionError(f'{e}; observed (provenance, consent, import) = {observed}; selector shape = {shape}') from None
+                # Fixed aliases and booleans only, no real accessible text or source paths.
+                raise AssertionError(f'{e}; observed (provenance radios, consent, import) = {observed}') from None
 
-        def choose(key):
-            focus_combo()
-            # Keep the HTML select collapsed: End and native character
-            # type-ahead commit a user-driven change instead of navigating a popup.
-            run('xdotool','key','--clearmodifiers',key)
-
-        expect('initial selection, consent off and Import disabled','not chosen',False,False)
-        choose('End')
-        expect('unknown selection readback, consent off and Import disabled','unknown',False,False)
+        focus(w)
+        expect('initial radios all clear, consent off and Import disabled',None,False,False)
+        assert Atspi.Action.do_action(options['unknown'],0),'Unknown provenance radio action failed'
+        expect('only Unknown selected, consent off and Import disabled','unknown',False,False)
         assert Atspi.Action.do_action(consent,0),'Unknown consent toggle failed'
-        expect('unknown with consent checked must not enable Import','unknown',True,False)
-        choose('o')  # The only option starting with O. No intermediate choice or manual reset.
-        expect('original selection automatically resets consent and disables Import','original',False,False)
+        expect('Unknown with consent checked must not enable Import','unknown',True,False)
+        assert Atspi.Action.do_action(options['original'],0),'Original provenance radio action failed'
+        expect('only Original selected, consent automatically reset and Import disabled','original',False,False)
         assert Atspi.Action.do_action(consent,0),'Original consent toggle failed'
-        expect('verified original and new consent enable Import','original',True,True)
+        expect('verified Original and fresh consent enable Import','original',True,True)
         print('Ubuntu native provenance and offline consent transitions verified.',flush=True)
     if mode in ('fresh','later'):
         click('Start fresh' if mode=='fresh' else 'Decide later');return

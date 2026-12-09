@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Drawing;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -18,15 +19,36 @@ public interface ITessFixtureDropSource {
 
 [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
 public sealed class TessFixtureDropSource : ITessFixtureDropSource {
+    private readonly Func<bool> isPhysicalButtonDown, approvedTargetStillOwned;
+    private readonly Stopwatch age = new Stopwatch();
     public volatile bool Stop, ReleaseOverOwnedWindow;
-    public int FeedbackCalls, LastFeedback;
-    public bool AskedToDrop;
+    public int FeedbackCalls, LastFeedback, QueryCalls, FirstKeyMask, InitialKeyGrace;
+    public bool RequestedDrop;
+    public string CancelReason = "none";
 
+    public TessFixtureDropSource(Func<bool> isPhysicalButtonDown, Func<bool> approvedTargetStillOwned) {
+        this.isPhysicalButtonDown=isPhysicalButtonDown;
+        this.approvedTargetStillOwned=approvedTargetStillOwned;
+    }
+    public void Begin() { age.Start(); }
+    private int Cancel(string reason) { CancelReason=reason; return 0x00040101; } // DRAGDROP_S_CANCEL
     public int QueryContinueDrag(bool escape, uint keyState) {
-        if (escape || Stop) return 0x00040101; // DRAGDROP_S_CANCEL
-        if ((keyState & 1u) != 0) return 0; // MK_LBUTTON
-        AskedToDrop = ReleaseOverOwnedWindow;
-        return AskedToDrop ? 0x00040100 : 0x00040101;
+        if(QueryCalls++==0) FirstKeyMask=(int)keyState;
+        if(escape)return Cancel("escape");
+        if(Stop)return Cancel("source stopped");
+        if((keyState&1u)!=0)return 0; // MK_LBUTTON
+        bool physicallyDown=isPhysicalButtonDown();
+        // A first OLE key snapshot can lag a delivered source mouse gesture. Only
+        // continue while the actual button stays down during the short startup window.
+        if(!ReleaseOverOwnedWindow && physicallyDown && age.IsRunning && age.ElapsedMilliseconds<=450){
+            InitialKeyGrace++;
+            return 0;
+        }
+        if(!ReleaseOverOwnedWindow)return Cancel(physicallyDown ? "OLE button mask did not latch" : "button released before owned target");
+        if(physicallyDown)return Cancel("OLE release did not match physical button up");
+        if(!approvedTargetStillOwned())return Cancel("target changed before OLE accepted release");
+        RequestedDrop=true;
+        return 0x00040100; // DRAGDROP_S_DROP only after a real owned button-up
     }
     public int GiveFeedback(uint effect) {
         FeedbackCalls++;
@@ -58,8 +80,10 @@ public sealed class TessFixtureFileOffer : Com.IDataObject {
 public sealed class TessFixtureDragProof {
     public string Stage = "initial", HResult = "not-called";
     public uint Effect;
-    public bool OfferedExactDirectory, SourceButtonDown, TargetHit, RequestedDrop, Joined;
-    public int FileDropReads, FeedbackCalls, LastFeedback;
+    public bool OfferedExactDirectory, SourceButtonDown, SourceMouseDown, SourceMouseMove, QueuedButtonDown,
+        TargetHit, RequestedDrop, Joined;
+    public int FileDropReads, FeedbackCalls, LastFeedback, QueryCalls, FirstKeyMask, InitialKeyGrace;
+    public string CancelReason = "not called";
     public string[] TargetChain = new string[0];
 }
 
@@ -83,6 +107,7 @@ public static class WindowsOleFolderFixture {
     [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
     private static extern IntPtr GetPropW(IntPtr hwnd, string name);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] private static extern short GetKeyState(int key);
     [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
     [DllImport("ole32.dll")] private static extern int OleInitialize(IntPtr reserved);
     [DllImport("ole32.dll")] private static extern void OleUninitialize();
@@ -154,7 +179,6 @@ public static class WindowsOleFolderFixture {
             result.OfferedExactDirectory = ExactFileDrop(native,folder);
             if (!result.OfferedExactDirectory) { result.Stage="CF_HDROP is not a single exact fixture"; return result; }
             var offer = new TessFixtureFileOffer(native);
-            var source = new TessFixtureDropSource();
             using (var form = new Form()) {
                 Bounds wizardBounds;
                 if (!PhysicalBounds(wizard,out wizardBounds)) { result.Stage="wizard bounds unavailable"; return result; }
@@ -174,54 +198,99 @@ public static class WindowsOleFolderFixture {
                     GetForegroundWindow()!=origin || !Owned(wizard,expectedPid,WindowFromPhysicalPoint(target))) {
                     result.Stage="source activation failed or overlaps wizard target"; return result;
                 }
-                int a=(rect.left+rect.right)/2, b=(rect.top+rect.bottom)/2;
-                if (WindowFromPhysicalPoint(new ScreenPoint(a,b))!=origin || !SetPhysicalCursorPos(a,b) || LeftDown()) {
-                    result.Stage="source window missed or button already down"; return result;
+                Rectangle client=form.RectangleToScreen(form.ClientRectangle);
+                int a=client.Left+client.Width/3, b=client.Top+client.Height/2;
+                int kick=a+Math.Max(12,SystemInformation.DragSize.Width+2);
+                if(kick>=client.Right-4 || WindowFromPhysicalPoint(new ScreenPoint(a,b))!=origin ||
+                    WindowFromPhysicalPoint(new ScreenPoint(kick,b))!=origin || !SetPhysicalCursorPos(a,b) || LeftDown()) {
+                    result.Stage="source client hit missed or button already down"; return result;
                 }
-                var mover = new Thread(delegate() {
-                    try {
-                        Thread.Sleep(180);
-                        for(int step=1;step<=16;step++) {
-                            if(source.Stop)return;
-                            var next = new ScreenPoint(a+(x-a)*step/16,b+(y-b)*step/16);
-                            IntPtr crossing = WindowFromPhysicalPoint(next);
-                            if (crossing!=origin && GetAncestor(crossing,2u)!=origin &&
-                                !Owned(wizard,expectedPid,crossing)) { result.Stage="pointer path crossed an unrelated HWND"; return; }
-                            if(!SetPhysicalCursorPos(next.x,next.y)){ result.Stage="pointer move rejected"; return; }
-                            Thread.Sleep(45);
-                        }
-                        Thread.Sleep(360);
+                Func<bool> targetStillOwned = delegate() {
+                    ScreenPoint actual;
+                    IntPtr front=GetForegroundWindow();
+                    return GetPhysicalCursorPos(out actual) && actual.x==x && actual.y==y &&
+                        (front==origin || front==wizard) && Owned(wizard,expectedPid,WindowFromPhysicalPoint(actual));
+                };
+                var source=new TessFixtureDropSource(LeftDown,targetStillOwned);
+                using(var press=new ManualResetEventSlim(false))
+                using(var ole=new ManualResetEventSlim(false))
+                using(var finished=new ManualResetEventSlim(false)) {
+                    // Pump actual messages on the WinForms source's STA. Win32's
+                    // asynchronous key state does not by itself put MK_LBUTTON in that queue.
+                    form.MouseDown += delegate(object sender, MouseEventArgs e) {
+                        if(e.Button!=MouseButtons.Left || !LeftDown() || GetForegroundWindow()!=origin)return;
+                        result.SourceButtonDown=true;
+                        result.SourceMouseDown=true;
+                        result.QueuedButtonDown=(GetKeyState(1)&0x8000)!=0;
+                        press.Set();
+                    };
+                    form.MouseMove += delegate(object sender, MouseEventArgs e) {
+                        if(ole.IsSet || !press.IsSet || e.Button!=MouseButtons.Left || !LeftDown())return;
                         ScreenPoint actual;
-                        IntPtr front = GetForegroundWindow();
-                        if (source.Stop || !GetPhysicalCursorPos(out actual) || actual.x!=x || actual.y!=y ||
-                            (front!=origin && front!=wizard)) { result.Stage="cursor or foreground changed before release"; return; }
-                        IntPtr hit = WindowFromPhysicalPoint(actual);
-                        result.TargetChain = DescribeHit(wizard,expectedPid,hit);
-                        result.TargetHit = Owned(wizard,expectedPid,hit);
-                        source.ReleaseOverOwnedWindow = result.TargetHit;
-                    } catch (Exception error) { result.Stage="input mover failed: "+error.GetType().Name; }
-                    finally { mouse_event(4u,0u,0u,0u,UIntPtr.Zero); }
-                });
-                mover.IsBackground=true;
-                bool moverStarted=false;
-                mouse_event(2u,0u,0u,0u,UIntPtr.Zero);
-                try {
-                    for(int i=0;i<50&&!LeftDown();i++) Thread.Sleep(20);
-                    result.SourceButtonDown=LeftDown();
-                    if(!result.SourceButtonDown) {result.Stage="real left down not observed"; return result;}
-                    result.Stage="OLE source called";
+                        if(!GetPhysicalCursorPos(out actual) || actual.x!=kick || actual.y!=b ||
+                           GetForegroundWindow()!=origin || WindowFromPhysicalPoint(actual)!=origin)return;
+                        result.SourceMouseMove=true;
+                        source.Begin();
+                        result.Stage="OLE called from held source MouseMove";
+                        ole.Set();
+                        try {
+                            uint effect;
+                            int hr=DoDragDrop(offer,source,1u,out effect); // DROPEFFECT_COPY only
+                            result.HResult=hr.ToString("X8");
+                            result.Effect=effect;
+                        } finally { source.Stop=true; }
+                    };
+                    var mover=new Thread(delegate() {
+                        try {
+                            mouse_event(2u,0u,0u,0u,UIntPtr.Zero);
+                            if(!press.Wait(1200)){ result.Stage="source WM_LBUTTONDOWN not observed"; return; }
+                            if(!LeftDown() || !SetPhysicalCursorPos(kick,b)){
+                                result.Stage="source-held drag threshold move failed"; return;
+                            }
+                            if(!ole.Wait(1200)){ result.Stage="source held WM_MOUSEMOVE not observed"; return; }
+                            Thread.Sleep(120);
+                            for(int step=1;step<=16;step++) {
+                                if(source.Stop)return;
+                                var next=new ScreenPoint(kick+(x-kick)*step/16,b+(y-b)*step/16);
+                                IntPtr crossing=WindowFromPhysicalPoint(next);
+                                if (crossing!=origin && GetAncestor(crossing,2u)!=origin && !Owned(wizard,expectedPid,crossing)) {
+                                    result.Stage="pointer path crossed an unrelated HWND"; return;
+                                }
+                                if(!SetPhysicalCursorPos(next.x,next.y)){ result.Stage="pointer move rejected"; return; }
+                                Thread.Sleep(45);
+                            }
+                            Thread.Sleep(360);
+                            if(source.Stop || !LeftDown() || !targetStillOwned()){
+                                result.Stage="cursor, foreground or button changed before release"; return;
+                            }
+                            result.TargetChain=DescribeHit(wizard,expectedPid,WindowFromPhysicalPoint(target));
+                            result.TargetHit=true;
+                            source.ReleaseOverOwnedWindow=true;
+                        } catch(Exception error){ result.Stage="input mover failed: "+error.GetType().Name; }
+                        finally {
+                            mouse_event(4u,0u,0u,0u,UIntPtr.Zero); // physical release, not an injected drop message
+                            finished.Set();
+                        }
+                    });
+                    mover.IsBackground=true;
                     mover.Start();
-                    moverStarted=true;
-                    uint effect;
-                    int hr=DoDragDrop(offer,source,1u,out effect); // DROPEFFECT_COPY only
-                    result.HResult=hr.ToString("X8");
-                    result.Effect=effect;
-                } finally {
-                    source.Stop=true;
-                    if (moverStarted) result.Joined=mover.Join(2500);
-                    mouse_event(4u,0u,0u,0u,UIntPtr.Zero);
+                    try {
+                        var pump=Stopwatch.StartNew();
+                        while(!finished.IsSet && pump.ElapsedMilliseconds<5000){
+                            Application.DoEvents();
+                            Thread.Sleep(10);
+                        }
+                    } finally {
+                        source.Stop=true;
+                        result.Joined=mover.Join(2000);
+                        mouse_event(4u,0u,0u,0u,UIntPtr.Zero);
+                    }
                 }
-                result.RequestedDrop=source.AskedToDrop;
+                result.RequestedDrop=source.RequestedDrop;
+                result.QueryCalls=source.QueryCalls;
+                result.FirstKeyMask=source.FirstKeyMask;
+                result.InitialKeyGrace=source.InitialKeyGrace;
+                result.CancelReason=source.CancelReason;
                 result.FeedbackCalls=source.FeedbackCalls;
                 result.LastFeedback=source.LastFeedback;
                 result.FileDropReads=offer.FileDropReads;

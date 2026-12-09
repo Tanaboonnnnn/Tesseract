@@ -1,6 +1,8 @@
 'use strict';
 (() => {
   const el=id=>document.getElementById(id);
+  const sourceOptions=['source-original','source-offline-backup','source-unknown'].map(el);
+  const selectedSource=()=>sourceOptions.find(option=>option.checked)?.value;
   const invoke=(cmd,args)=>window.__TAURI_INTERNALS__.invoke(cmd,args);
   let receipt=null,busy=false,generation=0,needsNoClassroom=false;
   const messages={
@@ -30,9 +32,9 @@
   function update(){
     for(const id of ['choose','source-path','preview','fresh','later','offline','source-kind'])el(id).disabled=busy;
     el('no-classroom').disabled=busy;
-    el('confirm').disabled=(needsNoClassroom&&!el('no-classroom').checked)||busy||!receipt||!['original','offline-backup'].includes(el('source-kind').value)||!el('offline').checked;
+    el('confirm').disabled=(needsNoClassroom&&!el('no-classroom').checked)||busy||!receipt||!['original','offline-backup'].includes(selectedSource())||!el('offline').checked;
   }
-  function clear(){generation++;needsNoClassroom=false;el('no-classroom').checked=false;el('no-classroom-note').hidden=true;receipt=null;el('offline').checked=false;el('source-kind').value='';el('review').hidden=true;el('summary').textContent='';update();}
+  function clear(){generation++;needsNoClassroom=false;el('no-classroom').checked=false;el('no-classroom-note').hidden=true;receipt=null;el('offline').checked=false;sourceOptions.forEach(option=>{option.checked=false;});el('review').hidden=true;el('summary').textContent='';update();}
   const fail=code=>note(messages[code]||'Setup could not finish safely. Preview the complete original or an intact offline backup again.');
   async function preview(path){
     if(busy||!path)return;clear();const turn=generation;busy=true;update();note('Inspecting the folder. Setup only reads this folder…');
@@ -59,12 +61,12 @@
     if(problem){el('source-path').value='';fail(problem);return;}
     el('source-path').value=path;return preview(path);
   };
-  el('source-kind').addEventListener('change',()=>{el('offline').checked=false;update();});
+  for(const option of sourceOptions)option.addEventListener('change',()=>{el('offline').checked=false;update();});
   el('no-classroom').addEventListener('change',update);
   el('offline').addEventListener('change',update);
   el('confirm').addEventListener('click',async()=>{
     if(el('confirm').disabled)return;const token=receipt;receipt=null;busy=true;update();note('Checking the source again and preparing the new workspace…');
-    try{await invoke('import_confirm',{token,sourceKind:el('source-kind').value,offlineConfirmed:el('offline').checked,...(needsNoClassroom?{noClassroomAcknowledged:el('no-classroom').checked}:{})});}
+    try{await invoke('import_confirm',{token,sourceKind:selectedSource(),offlineConfirmed:el('offline').checked,...(needsNoClassroom?{noClassroomAcknowledged:el('no-classroom').checked}:{})});}
     catch(e){clear();fail(String(e));}finally{busy=false;update();}
   });
   el('fresh').addEventListener('click',async()=>{
