@@ -268,15 +268,6 @@ jobs:
           cp -- "$src/$package" "$output/$package"
           cmp -- "$src/$package" "$output/$package"
           (cd -- "$output" && sha256sum -- "$package" > SHA256SUMS.transfer)
-      - name: Transfer the untested Ubuntu package to the runtime-only job
-        if: ${{ success() && steps.ubuntu_candidate_build.outcome == 'success' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: tesseract-candidate-ubuntu-24.04-amd64-untested
-          path: ${{ runner.temp }}/tesseract-ubuntu-untested/
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
       - name: Scope of this run
         if: always()
         shell: bash
@@ -288,11 +279,22 @@ jobs:
             echo "- Windows Preview is an isolated, unsigned test installation; CI does not publish a release."
             echo "- No live workspace, live credentials, or public Funnel tested."
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Transfer the untested Ubuntu package to the runtime-only job
+        if: ${{ success() && steps.ubuntu_candidate_build.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tesseract-candidate-ubuntu-24.04-amd64-untested
+          path: ${{ runner.temp }}/tesseract-ubuntu-untested/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
   ubuntu-candidate-runtime:
     name: Ubuntu 24.04 Candidate installed lifecycle
     needs: verify
-    if: ${{ github.ref_name == 'candidate/tauri-desktop-full' }}
+    # Windows failure must not hide Ubuntu results. A missing same-run Ubuntu handoff
+    # still fails the named download before apt, native tests, or any tested upload.
+    if: ${{ !cancelled() && github.ref_name == 'candidate/tauri-desktop-full' && (needs.verify.result == 'success' || needs.verify.result == 'failure') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:

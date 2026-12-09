@@ -1,9 +1,10 @@
-import { cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "@tesseract/core";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import * as vaultModule from "../src/tunnel-vault.ts";
 import { localMcpControl, windowsLocalMcpPersistence, type SavedLocalMcpLink } from "../src/local-mcp.ts";
 
 it("restores the same loopback URL after a server restart, never leaks it from state, and revokes on Stop", async () => {
@@ -50,32 +51,67 @@ it("restores the same loopback URL after a server restart, never leaks it from s
   }
 });
 
-it.runIf(process.platform === "win32")("does not transfer a saved URL to an upgrade copy with a new data path", async () => {
+it("does not transfer a saved URL to an upgrade copy with a new data path", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tesseract-saved-mcp-upgrade-"));
   const oldPath = join(dir, "old", "data");
   const newPath = join(dir, "new", "data");
   const vault = join(dir, "vault");
   mkdirSync(oldPath, {recursive:true});
-  const older = localMcpControl(new Store({dataDir:oldPath,agent:"older"}),windowsLocalMcpPersistence(oldPath,vault));
+  // Test workspace scoping, not PowerShell startup. Only inert markers reach disk;
+  // tunnel-vault.test.ts independently exercises real CurrentUser DPAPI on Windows.
+  const protectedRecords = new Map<string, string>();
+  const fakeVault = vi.spyOn(vaultModule, "desktopTunnelVault").mockImplementation((dir, purpose) => {
+    if (dir !== vault || purpose !== "local-mcp") throw new Error("Unexpected test vault");
+    const file = (slot: string) => join(dir, `${purpose}-key-${slot}.dpapi`);
+    return {
+      save(slot, record) {
+        writeFileSync(file(slot), "fixture", {flag:"wx"});
+        protectedRecords.set(file(slot), record);
+      },
+      read: (slot) => protectedRecords.get(file(slot)) ?? null,
+      remove(slot) {
+        rmSync(file(slot), {force:true});
+        protectedRecords.delete(file(slot));
+      },
+    };
+  });
+  function persistenceAt(dataPath: string) {
+    // On other hosts, select the Windows adapter for its synchronous construction
+    // only; never change the platform during store, filesystem copy or HTTP work.
+    const platform = process.platform === "win32" ? undefined :
+      vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    const calls = fakeVault.mock.calls.length;
+    try {
+      const adapter = windowsLocalMcpPersistence(dataPath, vault);
+      // Verify interception before any save/read can invoke an actual OS vault.
+      expect(fakeVault).toHaveBeenCalledTimes(calls + 1);
+      return adapter;
+    } finally { platform?.mockRestore(); }
+  }
+  let older: ReturnType<typeof localMcpControl> | undefined;
   let copied: ReturnType<typeof localMcpControl> | undefined;
   let samePath: ReturnType<typeof localMcpControl> | undefined;
   try {
+    older = localMcpControl(new Store({dataDir:oldPath,agent:"older"}),persistenceAt(oldPath));
     const old = await older.remember();
     if (!old || !("url" in old)) throw new Error("Expected a saved URL");
     await older.close();
     cpSync(oldPath,newPath,{recursive:true});
-    copied = localMcpControl(new Store({dataDir:newPath,agent:"copied"}),windowsLocalMcpPersistence(newPath,vault));
+    copied = localMcpControl(new Store({dataDir:newPath,agent:"copied"}),persistenceAt(newPath));
     await copied.restore();
     expect(copied.state()).toMatchObject({on:false,remembered:false});
     const next = await copied.remember();
     if (!next || !("url" in next)) throw new Error("Expected a saved URL for the copy");
     expect(new URL(next.url).pathname).not.toBe(new URL(old.url).pathname);
     await copied.stop();
-    samePath=localMcpControl(new Store({dataDir:oldPath,agent:"same-path-upgrade"}),windowsLocalMcpPersistence(oldPath,vault));
+    await copied.restore();
+    expect(copied.state()).toMatchObject({on:false,remembered:false});
+    samePath=localMcpControl(new Store({dataDir:oldPath,agent:"same-path-upgrade"}),persistenceAt(oldPath));
     await samePath.restore();
     expect(await samePath.start("link")).toMatchObject({url:old.url,remembered:true});
   } finally {
-    await Promise.all([older.close(),copied?.close(),samePath?.close()]);
+    fakeVault.mockRestore();
+    await Promise.all([older?.close(),copied?.close(),samePath?.close()]);
     rmSync(dir,{recursive:true,force:true});
   }
 },45_000);
