@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import * as fs from 'node:fs/promises';
+import {realpathSync} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -41,7 +42,15 @@ try{
   const v=launch(['--version']);let version='';v.stdout.on('data',b=>version+=b);await within(new Promise(r=>v.once('close',r)));assert.match(version,/^v24\./);metrics.node=version.trim();
   const free=createServer();const port=await bind(free);await close(free);const base='http://127.0.0.1:'+port;
   const hash=createHash('sha256');for(const f of [srv,path.join(web,'index.html')]){const b=await fs.readFile(f);hash.update(b.length+':').update(b);}
-  const real=await fs.realpath(data);const expected={version:'0.6.8-rc.3',build:hash.digest('hex'),workspace:createHash('sha256').update(win?real.toLowerCase():real).digest('hex')};
+  const real=await fs.realpath(data);
+  // Diagnostic on synthetic paths only; retain the independent async test oracle.
+  if(win){
+    const digest=p=>createHash('sha256').update(p.toLowerCase()).digest('hex');
+    console.log('fixture workspace digests',JSON.stringify({
+      asyncNative:digest(real),syncNative:digest(realpathSync.native(data)),legacySync:digest(realpathSync(data))
+    }));
+  }
+  const expected={version:'0.6.8-rc.3',build:hash.digest('hex'),workspace:createHash('sha256').update(win?real.toLowerCase():real).digest('hex')};
   const boot=async()=>{const start=performance.now(),s=launch([srv,'--desktop','--data',data,'--port',String(port)]);s.stdout.resume();
     let response;for(let t=0;t<200;t++){if(s.exitCode!==null)throw Error('server exited '+s.exitCode+' '+s.diag);try{response=await req(base+'/api/session');break;}catch{}await sleep(40);}
     assert(response?.ok);assert.deepEqual(await response.json(),{app:'tesseract',ok:true,local:true,desktop:expected});return [s,Math.round(performance.now()-start)];};

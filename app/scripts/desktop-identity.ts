@@ -7,7 +7,10 @@ export const DESKTOP_VERSION = "0.6.8-rc.3";
 type Identity = { version: string; build: string; workspace: string };
 
 export function desktopIdentity(entry: string, web: string, data: string): Identity {
-  const workspace = realpathSync(data);
+  // Windows identity must follow the filesystem's final spelling (including
+  // aliases), just like the native launcher and async Node realpath. The
+  // JS compatibility walk can preserve input components.
+  const workspace = process.platform === "win32" ? realpathSync.native(data) : realpathSync(data);
   if (!statSync(workspace).isDirectory()) throw new Error("Workspace must be a folder");
   const hash = createHash("sha256");
   // The esbuild entry points to content-hashed server chunks; Vite index points
