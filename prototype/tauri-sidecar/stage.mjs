@@ -42,8 +42,19 @@ if(!opts["launcher-only"]){
  await esbuild.build({absWorkingDir:app,entryPoints:{server:"apps/server/src/main.ts","mcp-stdio":"apps/mcp/src/main.ts"},bundle:true,platform:"node",format:"esm",target:"node24",splitting:true,chunkNames:"chunk-[hash]",outdir:join(work,"backend"),outExtension:{".js":".mjs"},banner:{js:"import { createRequire as __tRequire } from 'node:module'; const require = __tRequire(import.meta.url);"},logLevel:"warning"});
  await stat(join(work,"web/index.html"));
  await writeFile(join(work,"node","provenance.json"),JSON.stringify({version,archive,archiveSha256:expected,binarySha256:await sha(node)},null,2)+"\n");
- await rm(staged,{recursive:true,force:true});await rename(work,staged);console.log("Verified resources: "+staged);
- }finally{await rm(work,{recursive:true,force:true});}
+ const removeStage = path => rm(path,{recursive:true,force:true,maxRetries:6,retryDelay:200});
+ await removeStage(staged);
+ if(win){
+   // Windows can keep the temporary output directory open briefly after node.exe exits.
+   // Copy the finished stage; do not rename a tree with executable handles.
+   try { await cp(work,staged,{recursive:true,force:false,errorOnExist:true}); }
+   catch(error) { await removeStage(staged); throw error; }
+ } else await rename(work,staged);
+ const publishedNode = join(staged,"node","node"+ext);
+ const published = JSON.parse(await readFile(join(staged,"node","provenance.json"),"utf8"));
+ if(await sha(publishedNode)!==published.binarySha256) throw Error("Published portable runtime failed checksum");
+ console.log("Verified resources: "+staged);
+ }finally{await rm(work,{recursive:true,force:true,maxRetries:6,retryDelay:200});}
  }finally{await rm(scratch,{recursive:true,force:true});}
 }
 if(!opts["resources-only"]){
