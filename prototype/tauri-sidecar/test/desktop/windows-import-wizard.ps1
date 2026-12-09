@@ -6,8 +6,7 @@ $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:TESSERACT_INSTALLER_SMOKE -ne '1'){throw 'Requires disposable hosted runner'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms,System.Drawing
 Add-Type -ReferencedAssemblies System,System.Windows.Forms,System.Drawing -TypeDefinition @'
-using System; using System.Threading; using System.Windows.Forms; using System.Drawing;
-using System.Runtime.InteropServices; using System.Collections.Specialized;
+using System; using System.Runtime.InteropServices;
 using System.Collections.Generic; using System.Text;
 public static class TessFixtureInput {
  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
@@ -91,21 +90,7 @@ public static class TessFixtureInput {
  public static bool ClickDialogButton(IntPtr button){
    return PostMessageW(button,0x00f5u,IntPtr.Zero,IntPtr.Zero); // BM_CLICK on the owned dialog's real IDOK
  }
- [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
- [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
- public static void FolderDrop(string folder,int x,int y){
-   using(Form f=new Form()){
-     var rect=SystemInformation.VirtualScreen;
-     f.Text="Synthetic QA file drag source";f.StartPosition=FormStartPosition.Manual;f.Size=new Size(100,75);
-     f.Location=new Point(rect.Left+3,rect.Top+3);f.TopMost=true;f.Show();Application.DoEvents();
-     int a=f.Left+35,b=f.Top+45; var data=new DataObject();var paths=new StringCollection();paths.Add(folder);data.SetFileDropList(paths);
-     SetCursorPos(a,b);mouse_event(2,0,0,0,UIntPtr.Zero);
-     var mover=new Thread(()=>{try{Thread.Sleep(250);for(int i=1;i<=18;i++){SetCursorPos(a+(x-a)*i/18,b+(y-b)*i/18);Thread.Sleep(38);}Thread.Sleep(250);}
-       finally{mouse_event(4,0,0,0,UIntPtr.Zero);}});
-     mover.IsBackground=true;mover.Start();
-     try{f.DoDragDrop(data,DragDropEffects.Copy);}finally{mover.Join(3000);mouse_event(4,0,0,0,UIntPtr.Zero);}
-   }
- }
+
 }
 '@
 function Wait-For([string]$label,[scriptblock]$read,[int]$seconds=18) {
@@ -337,6 +322,59 @@ function Choose-RealFolder([string]$folder) {
    throw
  }
 }
+function Observe-Drop([string]$source,[string]$wal) {
+ $field=Child $window 'Or enter its full local path' ([Windows.Automation.ControlType]::Edit)
+ $value=if($field){$field.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value}
+ $path=if($value -eq $source){'expected-drop'}elseif($value -eq $wal){'prior-wal'}elseif(!$value){'empty'}else{'other'}
+ $consent=Child $window 'I stopped all writers' ([Windows.Automation.ControlType]::CheckBox)
+ $button=Child $window 'Import workspace' ([Windows.Automation.ControlType]::Button)
+ $status='no recognized status'
+ if(Child $window 'A writer or database companion was detected. Stop the old app, separate MCP servers and sync; then preview again.'){$status='writer-refused'}
+ if(Child $window 'Preview this folder before importing.'){$status='requires-preview'}
+ if(Child $window 'The folder changed. Stop all writers and preview the entire data folder again.'){$status='source-changed'}
+ if(Child $window 'Ready to import.'){$status='ready'}
+ [pscustomobject]@{path=$path;status=$status;
+   consent=$(if($consent){[string]$consent.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState});
+   importEnabled=$(if($button){$button.Current.IsEnabled})}
+}
+function Drop-RealFolder([string]$source,[string]$wal) {
+ if([string]::IsNullOrEmpty($source) -or [string]::IsNullOrEmpty($wal) -or $source -eq $wal){
+   throw 'OLE proof requires a different eligible fixture from the refused WAL fixture'
+ }
+ $phase='prior WAL refusal settled'
+ try {
+   Wait-For $phase {
+     $old=Observe-Drop $source $wal
+     $preview=Child $window 'Preview folder' ([Windows.Automation.ControlType]::Button)
+     $choose=Child $window 'Choose folder' ([Windows.Automation.ControlType]::Button)
+     return $old.path -eq 'prior-wal' -and $old.status -eq 'writer-refused' -and
+       $preview -and $preview.Current.IsEnabled -and $choose -and $choose.Current.IsEnabled
+   } 7|Out-Null
+   $phase='owned OLE source and target'
+   Activate-Window $h
+   $label=Find-Ctrl 'Drop one folder here'
+   $r=$label.Current.BoundingRectangle
+   if($label.Current.IsOffscreen -or $r.IsEmpty){throw 'No visible owned native drop target'}
+   Add-Type -ReferencedAssemblies System,System.Windows.Forms,System.Drawing -Path (Join-Path $PSScriptRoot 'windows-ole-folder-fixture.cs')
+   $proof=[WindowsOleFolderFixture]::Run($source,$h,$OwnedPid,[int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2))
+   [Console]::WriteLine(($proof|ConvertTo-Json -Depth 4 -Compress))
+   if(!$proof.OfferedExactDirectory -or !$proof.SourceButtonDown -or !$proof.TargetHit -or !$proof.RequestedDrop -or
+      !$proof.Joined -or $proof.HResult -cne '00040100' -or $proof.Effect -ne 1 -or $proof.FileDropReads -lt 1){
+     throw 'Native drag did not deliver CF_HDROP as an OLE Copy into the verified wizard'
+   }
+   $phase='fresh preview immediately after real OLE drop'
+   Wait-For $phase {
+     $o=Observe-Drop $source $wal
+     return $o.path -eq 'expected-drop' -and $o.status -eq 'ready' -and $o.consent -eq 'Off' -and $o.importEnabled -eq $false
+   }|Out-Null
+ }catch{
+   try{
+     [Console]::Error.WriteLine(([pscustomobject]@{phase=$phase;wizard=(Observe-Drop $source $wal)}|ConvertTo-Json -Depth 4 -Compress))
+   }catch{[Console]::Error.WriteLine('No recognized owned wizard drop status could be read.')}
+   throw
+ }
+ Write-Output 'Windows owned wizard received a real OLE CF_HDROP Copy, verified its exact synthetic folder, and left import unapproved.'
+}
 if($Mode -eq 'fresh'){Click-Ctrl 'Start fresh';return}
 if($Mode -eq 'later'){Click-Ctrl 'Decide later';return}
 if($Mode -in @('commit','conflict','stale')){
@@ -356,12 +394,6 @@ if($Mode -eq 'precheck'){
  Type-Preview (Join-Path (Split-Path $Wal) 'stale main only');Terminal-Refusal 'Setup cannot verify this Classroom database journal mode.'
  Choose-RealFolder $Source
  Type-Preview $Wal;Terminal-Refusal 'A writer or database companion was detected.'
- $r=(Find-Ctrl 'Drop one folder here').Current.BoundingRectangle
- if($r.IsEmpty){throw 'No visible native drop target'}
- [TessFixtureInput]::FolderDrop($Source,[int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2))
- Ready
- $fv=(Find-Ctrl 'Or enter its full local path' ([Windows.Automation.ControlType]::Edit)).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
- if($fv -ne $Source){throw 'OS drop did not load the offered folder'}
- Write-Output 'Windows native folder chooser and OLE FileDrop reached a verified preview.'
+ Drop-RealFolder $Source $Wal
 }
 Type-Preview $Source;Ready;Arm $Source

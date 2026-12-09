@@ -124,22 +124,58 @@ def drive(pid, mode, source=None, wal=None):
             obj.clear_cache_single()
             return obj.get_state_set()
 
+        shape={}
         def selected():
-            # Read the actual selected WebKit menu option, not the highlight
-            # in a transient GTK popup or the index we intended to select.
-            pending=[combo]; budget=32; labels=[]
-            while pending and budget:
-                budget-=1
+            # WebKitGTK exposes the committed option through the Selection
+            # interface on the combo's MENU child, not its transient native popup.
+            # Clear cached child counts as well as states after a hidden/visible transition.
+            shape.clear()
+            pending=[combo]; seen=set(); options={}; marked=[]; menus=[]
+            while pending:
                 obj=pending.pop()
-                if obj.get_role() in (R.MENU_ITEM,R.LIST_ITEM) and states(obj).contains(S.SELECTED):
-                    labels.append(choices.get(obj.get_name(),'unexpected'))
+                if obj in seen: continue
+                seen.add(obj)
+                assert len(seen)<=32,'Source selector accessibility tree exceeded its limit'
+                obj.clear_cache_single()
+                role=obj.get_role()
+                role_name=role.value_nick
+                shape[role_name]=shape.get(role_name,0)+1
+                if role in (R.MENU_ITEM,R.LIST_ITEM):
+                    state=obj.get_state_set()
+                    if state.contains(S.DEFUNCT): return 'unreadable'
+                    options[obj]=choices.get(obj.get_name(),'unexpected')
+                    if state.contains(S.SELECTED): marked.append(obj)
+                if role in (R.MENU,R.LIST_BOX) and 'Selection' in obj.get_interfaces():
+                    if obj.get_state_set().contains(S.DEFUNCT): return 'unreadable'
+                    menus.append(obj)
                 count=obj.get_child_count()
                 assert 0<=count<=32,'Unexpected source selector accessibility tree'
                 pending.extend(child for i in range(count) if (child:=obj.get_child_at_index(i)))
-            assert not pending,'Source selector accessibility tree exceeded its limit'
-            return labels[0] if len(labels)==1 else 'unreadable'
+            shape['marked']=len(marked)
+            shape['known-options']=sum(name!='unexpected' for name in options.values())
+            if len(marked)>1 or len(menus)>1: return 'ambiguous'
+            if menus:
+                menu=menus[0]
+                count=Atspi.Selection.get_n_selected_children(menu)
+                shape['selection-count']=min(32,max(-1,count))
+                if count!=1: return 'unreadable'
+                option=Atspi.Selection.get_selected_child(menu,0)
+                # Tying both reports to the same owned option rejects a stale
+                # accessibility state and never reads a similarly named app.
+                if option not in options or option.get_parent()!=menu: return 'unreadable'
+                if marked and marked[0]!=option: return 'ambiguous'
+                return options[option]
+            # Older providers without a Selection interface still need a single
+            # *named* selected option inside the exact owned combo.
+            return options[marked[0]] if marked else 'unreadable'
 
+        def focus_combo():
+            focus(w)
+            assert Atspi.Component.grab_focus(combo),'Could not focus the owned source selector'
         def expect(label, kind, checked, armed):
+            # The native menu's accessible children can be lazy until focus.
+            # This reads selection after focus, without changing it.
+            focus_combo()
             want=(kind,checked,armed)
             observed='unavailable'
             consecutive=0
@@ -161,11 +197,10 @@ def drive(pid, mode, source=None, wal=None):
             try: poll(label,stable,5)
             except AssertionError as e:
                 # Log only allowlisted labels and booleans, never source paths or a raw tree.
-                raise AssertionError(f'{e}; observed (provenance, consent, import) = {observed}') from None
+                raise AssertionError(f'{e}; observed (provenance, consent, import) = {observed}; selector shape = {shape}') from None
 
         def choose(key):
-            focus(w)
-            assert Atspi.Component.grab_focus(combo)
+            focus_combo()
             # Keep the HTML select collapsed: End and native character
             # type-ahead commit a user-driven change instead of navigating a popup.
             run('xdotool','key','--clearmodifiers',key)
