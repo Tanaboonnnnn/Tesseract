@@ -5,6 +5,8 @@ edition = "2021"
 [features]
 # Only used in the disposable Windows desktop CI, never in normal builds.
 qa-webview = []
+# Only the opt-in NSIS preview; debug/native prototype behavior stays unchanged.
+windows-preview = []
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 [dependencies]

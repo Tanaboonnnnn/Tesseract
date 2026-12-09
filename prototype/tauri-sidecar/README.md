@@ -1,6 +1,6 @@
 # Tesseract sidecar proof (#5)
 
-Base: tag v0.6.8-rc.3 at e88e38e4c77f91ced04751760a09fcb0b5fa51d8. This is a local, throwaway prototype, not a migration tool, installer, updater or release. Keep the original app and its shortcuts running normally; do not test at a port they already own. The native shell and its managed server are separate from any external client-owned stdio session.
+Base: tag v0.6.8-rc.3 at e88e38e4c77f91ced04751760a09fcb0b5fa51d8. This is a disposable prototype, not a migration tool or a production update. The isolated Windows x64 Preview installer is covered by the [Preview installation and restart instructions](../../docs/RELEASE-WINDOWS-PREVIEW.md). Keep the original app and its shortcuts running normally; do not test at a port they already own. The native shell and its managed server are separate from any external client-owned stdio session.
 
 ## Build locally on the target OS (x64)
 
@@ -15,7 +15,7 @@ cargo build --locked --manifest-path prototype/tauri-sidecar/src-tauri/Cargo.tom
 cargo test --locked --manifest-path prototype/tauri-sidecar/src-tauri/Cargo.toml
 ```
 
-On Windows PowerShell, use `npm.cmd ci` if PowerShell does not allow the npm shim. The staging script verifies the official runtime archive against its pinned digest. If direct Node download is blocked, download that version from nodejs.org and pass `stage.mjs --archive <absolute path>`; the same verification still runs. Staging writes only build outputs in this checkout. Do not publish them. Before any actual distribution, review the complete dependency notices and OS-specific signing/update requirements.
+On Windows PowerShell, use `npm.cmd ci` if PowerShell does not allow the npm shim. The staging script verifies the official runtime archive against its pinned digest. If direct Node download is blocked, download that version from nodejs.org and pass `stage.mjs --archive <absolute path>`; the same verification still runs. Staging writes only build outputs in this checkout. Do not publish raw staging output. Only the exact tested Windows Preview setup file and checksum are candidates for a separate pre-release. Before production distribution, review dependency notices and OS-specific signing/update requirements.
 
 For a developer build, keep the **whole native output directory** together (shell, sibling launcher and the resource directory `p5/`). Check the resource layout after building; copying the shell executable alone does not work. This proof does not make an AppImage mount path a persistent external MCP command.
 

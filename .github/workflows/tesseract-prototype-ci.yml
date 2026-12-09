@@ -124,6 +124,38 @@ jobs:
       - name: Windows native WebView2 Classroom visual and lifecycle fixture
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.windows_qa.outcome == 'success' }}
         run: node prototype/tauri-sidecar/test/desktop/windows-webview-smoke.mjs
+      - name: Build, install and remove the isolated Windows preview
+        id: windows_preview
+        if: ${{ success() && runner.os == 'Windows' }}
+        env:
+          TESSERACT_INSTALLER_SMOKE: '1'
+        shell: pwsh
+        run: |
+          node prototype/tauri-sidecar/build-preview.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = 'prototype/tauri-sidecar/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis'
+          $setup = @(Get-ChildItem -LiteralPath $bundle -Filter '*-setup.exe' -File)
+          if ($setup.Count -ne 1) { throw "Expected exactly one Windows preview installer; got $($setup.Count)" }
+          node prototype/tauri-sidecar/test/desktop/windows-installer-smoke.mjs --installer $setup[0].FullName --product-name 'Tesseract Preview'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $output = Join-Path $env:RUNNER_TEMP 'tesseract-preview-windows-x64'
+          New-Item -ItemType Directory -Path $output -ErrorAction Stop | Out-Null
+          $releaseFile = Join-Path $output 'Tesseract-Preview-windows-x64-setup.exe'
+          Copy-Item -LiteralPath $setup[0].FullName -Destination $releaseFile
+          $sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup[0].FullName).Hash.ToLowerInvariant()
+          $releaseHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $releaseFile).Hash.ToLowerInvariant()
+          if ($sourceHash -ne $releaseHash) { throw 'Installer contents changed when staged for upload' }
+          "$releaseHash  Tesseract-Preview-windows-x64-setup.exe" | Set-Content -Encoding ascii -Path (Join-Path $output 'SHA256SUMS.txt')
+          "Tested Windows Preview: $((Get-Item -LiteralPath $releaseFile).Length) bytes, SHA-256 $releaseHash" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+      - name: Upload tested Windows preview installer
+        if: ${{ success() && steps.windows_preview.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tesseract-preview-windows-x64
+          path: ${{ runner.temp }}/tesseract-preview-windows-x64/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
       - name: Scope of this run
         if: always()
         shell: bash
@@ -132,5 +164,6 @@ jobs:
             echo "### Prototype-only checks"
             echo "- Windows uses a standard Windows Server runner, not Windows 11 desktop."
             echo "- The synthetic Classroom scene probes native engines; Xvfb/software rendering and HWND opacity readback do not establish hardware performance, compositor parity, or the in-app opacity slider."
-            echo "- No installer, release, live credentials, or public Funnel tested."
+            echo "- Windows Preview is an isolated, unsigned test installation; CI does not publish a release."
+            echo "- No live workspace, live credentials, or public Funnel tested."
           } >> "$GITHUB_STEP_SUMMARY"

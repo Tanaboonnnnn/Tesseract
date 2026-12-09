@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Tesseract Preview",
+  "version": "0.6.8-desktop-preview.1",
+  "identifier": "dev.tesseract.desktop-preview",
+  "bundle": {
+    "targets": ["nsis"],
+    "createUpdaterArtifacts": false,
+    "publisher": "Tesseract Preview",
+    "shortDescription": "Isolated Tesseract desktop test build",
+    "licenseFile": "../../../LICENSE",
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "nsis": { "installMode": "currentUser", "installerIcon": "icons/icon.ico" }
+    }
+  }
+}

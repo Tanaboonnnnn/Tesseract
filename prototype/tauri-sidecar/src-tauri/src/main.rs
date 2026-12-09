@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(windows, feature = "windows-preview", not(test)),
+    windows_subsystem = "windows"
+)]
+
 // Prototype only. Browser JS never receives shell or process permissions.
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,6 +17,20 @@ use std::{
 };
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+// The preview installer has its own distribution version; its bundled server
+// still comes from the RC3-based protocol (app/scripts/desktop-identity.ts).
+const BACKEND_PROTOCOL_VERSION: &str = "0.6.8-rc.3";
+#[cfg(all(windows, feature = "windows-preview", feature = "qa-webview"))]
+compile_error!("Do not enable the WebView debug feature in the Windows preview");
+#[cfg(all(windows, feature = "windows-preview"))]
+const PRODUCT_TITLE: &str = "Tesseract Preview";
+#[cfg(not(all(windows, feature = "windows-preview")))]
+const PRODUCT_TITLE: &str = "Tesseract Prototype";
+#[cfg(all(windows, feature = "windows-preview"))]
+const DEFAULT_PORT: u16 = 14320;
+#[cfg(not(all(windows, feature = "windows-preview")))]
+const DEFAULT_PORT: u16 = 4320;
 
 struct Lease {
     child: Child,
@@ -158,12 +177,13 @@ fn hash_build(root: &Path) -> Result<String> {
     }
     Ok(format!("{:x}", h.finalize()))
 }
+
 fn owned_session(v: &serde_json::Value, build: &str, ws: &str, id: &str) -> bool {
     let d = &v["desktop"];
     v["app"] == "tesseract"
         && v["ok"] == true
         && v["local"] == true
-        && d["version"] == env!("CARGO_PKG_VERSION")
+        && d["version"] == BACKEND_PROTOCOL_VERSION
         && d["build"] == build
         && d["workspace"] == ws
         && d["launchId"] == id
@@ -257,12 +277,18 @@ fn system_browser(url: tauri::Url) {
 
 fn run() -> Result<()> {
     let o = opts()?;
-    let port = o.port.unwrap_or(4320);
+    let port = o.port.unwrap_or(DEFAULT_PORT);
     let app = tauri::Builder::default()
         .setup(move |app| {
+            #[cfg(all(windows, feature = "windows-preview"))]
+            if app.config().identifier != "dev.tesseract.desktop-preview" {
+                return Err(
+                    "Refusing preview mode without the isolated packaging configuration".into(),
+                );
+            }
             let t = Instant::now();
             let temporary = tempfile::Builder::new()
-                .prefix("Tesseract prototype ")
+                .prefix(&format!("{PRODUCT_TITLE} "))
                 .tempdir()?;
             let default_data = temporary.path().join("workspace");
             let data = if let Some(p) = o.data.as_ref() {
@@ -399,7 +425,7 @@ fn run() -> Result<()> {
             let owner = Arc::new(Mutex::new(Some(lease)));
             let nav_owner = owner.clone();
             let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title("Tesseract Prototype")
+                .title(PRODUCT_TITLE)
                 .inner_size(1200., 800.)
                 .data_directory(temporary.path().join("webview-profile"))
                 .on_navigation(move |u| {
@@ -505,9 +531,38 @@ fn opacity(_: &tauri::WebviewWindow, _: u8) -> Result<()> {
 }
 fn main() {
     if let Err(e) = run() {
-        eprintln!("Tesseract prototype: {e}");
+        eprintln!("{PRODUCT_TITLE}: {e}");
+        #[cfg(all(windows, feature = "windows-preview", not(test)))]
+        report_startup_failure(&e.to_string());
         std::process::exit(1);
     }
+}
+
+#[cfg(all(windows, feature = "windows-preview", not(test)))]
+fn report_startup_failure(message: &str) {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(id: u32) -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(window: isize, message: *const u16, title: *const u16, flags: u32) -> i32;
+    }
+    let stderr = unsafe { GetStdHandle((-12i32) as u32) };
+    // Explorer's normal Start shortcut supplies no diagnostic console. Retain
+    // stderr/exit behavior for automated smoke tests with redirected stderr.
+    if !stderr.is_null() && stderr as isize != -1 {
+        return;
+    }
+    let wide = |s: &str| {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>()
+    };
+    let body = wide(&format!("Could not start Tesseract Preview.\n\n{message}"));
+    let caption = wide(PRODUCT_TITLE);
+    unsafe { MessageBoxW(0, body.as_ptr(), caption.as_ptr(), 0x10) }; // MB_ICONERROR
 }
 
 #[cfg(test)]
