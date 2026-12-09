@@ -115,6 +115,8 @@ it("keeps v1 unchanged across an ISO v2 publish/restore and rejects unsupported 
   expect(store.getPublished(v2.course_id)).toEqual(original);
 });
 
+// Keep all 102 independent, durable attempt writes before checking the history cap.
+// This case took 28.4s on a hosted Windows runner; leave the other test deadlines unchanged.
 it("resumes only identical questions across published revisions, independently of the recent history limit", () => {
   const original = bundle();
   const initial = { ...original, lessons: original.lessons.map(lesson => ({
@@ -163,7 +165,7 @@ it("resumes only identical questions across published revisions, independently o
   if (!other.ok) throw new Error(JSON.stringify(other.issues));
   store.publish(other.revision_id);
   expect(store.listProgress(other.revision_id)).toEqual([]);
-}, 20_000);
+}, process.platform === "win32" ? 60_000 : 20_000);
 
 it("trashes only unpublished drafts and keeps staging, review and exact retries consistent", () => {
   const original = store.submit({request_id:"trash-first",bundle:bundle()});
