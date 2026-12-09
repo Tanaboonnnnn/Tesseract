@@ -108,15 +108,78 @@ def drive(pid, mode, source=None, wal=None):
         focus(w)
         assert Atspi.Component.grab_focus(field())
         run('xdotool','key','ctrl+a');paste(s);click('Preview folder')
-    def choose_kind(key):
-        focus(w);assert Atspi.Component.grab_focus(find('What is this folder?',Atspi.Role.COMBO_BOX))
-        run('xdotool','key','space','Home',*(('Down',)*key),'Return')
-        time.sleep(.2)
     def arm():
-        assert not enabled()
-        choose_kind(3);click('I stopped all writers');assert not enabled(),'Unknown provenance was accepted'
-        choose_kind(1);assert not enabled(),'Changing provenance retained offline consent'
-        click('I stopped all writers');assert enabled()
+        R,S=Atspi.Role,Atspi.StateType
+        combo=find('What is this folder?',R.COMBO_BOX)
+        consent=find('I stopped all writers',R.CHECK_BOX)
+        confirm=find('Import workspace',R.PUSH_BUTTON)
+        choices={
+            'Select source type':'not chosen',
+            'Original workspace':'original',
+            'Complete backup made while all writers were stopped':'backup',
+            'Partial or unknown copy (preview only)':'unknown',
+        }
+        def states(obj):
+            # libatspi caches GetState, but this polling driver has no event loop.
+            obj.clear_cache_single()
+            return obj.get_state_set()
+
+        def selected():
+            # Read the actual selected WebKit menu option, not the highlight
+            # in a transient GTK popup or the index we intended to select.
+            pending=[combo]; budget=32; labels=[]
+            while pending and budget:
+                budget-=1
+                obj=pending.pop()
+                if obj.get_role() in (R.MENU_ITEM,R.LIST_ITEM) and states(obj).contains(S.SELECTED):
+                    labels.append(choices.get(obj.get_name(),'unexpected'))
+                count=obj.get_child_count()
+                assert 0<=count<=32,'Unexpected source selector accessibility tree'
+                pending.extend(child for i in range(count) if (child:=obj.get_child_at_index(i)))
+            assert not pending,'Source selector accessibility tree exceeded its limit'
+            return labels[0] if len(labels)==1 else 'unreadable'
+
+        def expect(label, kind, checked, armed):
+            want=(kind,checked,armed)
+            observed='unavailable'
+            consecutive=0
+            def stable():
+                nonlocal observed,consecutive
+                try:
+                    source_kind=selected()
+                    box,button=states(consent),states(confirm)
+                    if (box.contains(S.CHECKABLE) and box.contains(S.VISIBLE)
+                            and box.contains(S.ENABLED) and button.contains(S.VISIBLE)
+                            and not box.contains(S.DEFUNCT) and not button.contains(S.DEFUNCT)
+                            and not box.contains(S.INDETERMINATE)
+                            and button.contains(S.ENABLED)==button.contains(S.SENSITIVE)):
+                        observed=(source_kind,box.contains(S.CHECKED),button.contains(S.ENABLED))
+                    else: observed='unavailable'
+                except GLib.Error: observed='unavailable'
+                consecutive=consecutive+1 if observed==want else 0
+                return consecutive>=2
+            try: poll(label,stable,5)
+            except AssertionError as e:
+                # Log only allowlisted labels and booleans, never source paths or a raw tree.
+                raise AssertionError(f'{e}; observed (provenance, consent, import) = {observed}') from None
+
+        def choose(key):
+            focus(w)
+            assert Atspi.Component.grab_focus(combo)
+            # Keep the HTML select collapsed: End and native character
+            # type-ahead commit a user-driven change instead of navigating a popup.
+            run('xdotool','key','--clearmodifiers',key)
+
+        expect('initial selection, consent off and Import disabled','not chosen',False,False)
+        choose('End')
+        expect('unknown selection readback, consent off and Import disabled','unknown',False,False)
+        assert Atspi.Action.do_action(consent,0),'Unknown consent toggle failed'
+        expect('unknown with consent checked must not enable Import','unknown',True,False)
+        choose('o')  # The only option starting with O. No intermediate choice or manual reset.
+        expect('original selection automatically resets consent and disables Import','original',False,False)
+        assert Atspi.Action.do_action(consent,0),'Original consent toggle failed'
+        expect('verified original and new consent enable Import','original',True,True)
+        print('Ubuntu native provenance and offline consent transitions verified.',flush=True)
     if mode in ('fresh','later'):
         click('Start fresh' if mode=='fresh' else 'Decide later');return
     if mode=='commit':

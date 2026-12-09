@@ -157,22 +157,103 @@ function Terminal-Refusal([string]$prefix){
 }
 function Ready { Find-Ctrl 'Ready to import.'|Out-Null }
 function Enabled { return (Find-Ctrl 'Import workspace').Current.IsEnabled }
-function Select-Kind([int]$index){
- $c=Find-Ctrl 'What is this folder?' ([Windows.Automation.ControlType]::ComboBox);$c.SetFocus();Keys '{HOME}'
- for($i=0;$i -lt $index;$i++){Keys '{DOWN}'}
- Keys '{TAB}'
+$kinds=@('Select source type','Original workspace','Complete backup made while all writers were stopped','Partial or unknown copy (preview only)')
+function Observed-Kind($combo) {
+ # Chromium may expose the visual selection as an item, the control's Value, or both.
+ # Read these patterns only; never set the value or force the checkbox off.
+ $observed=@()
+ $p=$null
+ if($combo.TryGetCurrentPattern([Windows.Automation.SelectionPattern]::Pattern,[ref]$p)){
+   foreach($item in $p.Current.GetSelection()){
+     $n=$item.Current.Name
+     if($n -cin $kinds){$observed+=$n}
+   }
+ }
+ $p=$null
+ if($combo.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$p)){
+   $n=$p.Current.Value
+   if($n -cin $kinds){$observed+=$n}
+ }
+ $unique=@($observed|Select-Object -Unique)
+ if($unique.Count -eq 1){return $unique[0]}
+ if($unique.Count -gt 1){return 'conflicting native selection observations'}
+ return 'no recognized native selection'
 }
-function Consent {
+function Approval-Observation([string]$folder) {
+ $c=Child $window 'What is this folder?' ([Windows.Automation.ControlType]::ComboBox)
+ $t=Child $window 'I stopped all writers' ([Windows.Automation.ControlType]::CheckBox)
+ $b=Child $window 'Import workspace' ([Windows.Automation.ControlType]::Button)
+ $f=Child $window 'Or enter its full local path' ([Windows.Automation.ControlType]::Edit)
+ if(!$c -or !$t -or !$b -or !$f){return $null}
+ [pscustomobject]@{kind=Observed-Kind $c;
+   check=[string]$t.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState;
+   enabled=$b.Current.IsEnabled; ready=[bool](Child $window 'Ready to import.');
+   samePreviewPath=($f.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq $folder)}
+}
+function Wait-Approval([string]$phase,[string]$kind,[string]$check,[bool]$enabled,[string]$folder) {
+ $trace=@{last=$null;stable=0}
+ try{
+   # Observe the renderer's accessibility state after its async UIA updates settle.
+   Wait-For ('approval '+$phase) {
+     $o=Approval-Observation $folder
+     $trace.last=$o
+     if($o -and $o.kind -ceq $kind -and $o.check -eq $check -and $o.enabled -eq $enabled -and $o.ready -and $o.samePreviewPath){
+       $trace.stable++
+       return $trace.stable -ge 2
+     }
+     $trace.stable=0
+     return $false
+   } 7|Out-Null
+ }catch{
+   # Exact allowed labels and booleans only; never log source paths or edit text.
+   [Console]::Error.WriteLine(([pscustomobject]@{phase=$phase;expectedKind=$kind;expectedCheck=$check;
+     expectedEnabled=$enabled;observed=$trace.last}|ConvertTo-Json -Depth 4 -Compress))
+   throw
+ }
+}
+function Combo-ExpandedState {
+ $c=Child $window 'What is this folder?' ([Windows.Automation.ControlType]::ComboBox)
+ if($c){return $c.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Current.ExpandCollapseState}
+}
+function Select-Kind([ValidateSet('unknown','original')][string]$target) {
+ $i=if($target -eq 'unknown'){3}else{1}
+ Activate-Window $h
+ $c=Find-Ctrl 'What is this folder?' ([Windows.Automation.ControlType]::ComboBox)
+ $c.SetFocus()
+ Wait-For ("native provenance focus: "+$target) {
+   $item=Child $window 'What is this folder?' ([Windows.Automation.ControlType]::ComboBox)
+   return $item -and $item.Current.HasKeyboardFocus -and [TessFixtureInput]::GetForegroundWindow() -eq $h
+ } 6|Out-Null
+ # Navigate within the opened native dropdown and commit once; Home on the closed
+ # control would commit an intermediate option and could hide a reset regression.
+ Keys '%{DOWN}'
+ Wait-For ("native provenance opened: "+$target) {(Combo-ExpandedState) -eq [Windows.Automation.ExpandCollapseState]::Expanded} 6|Out-Null
+ $front=[TessFixtureInput]::GetForegroundWindow()
+ if($front -ne $h -and @([TessFixtureInput]::VisibleOwnedPopups($h,$OwnedPid)) -notcontains $front){
+   throw 'Provenance keyboard input left the owned wizard'
+ }
+ Keys ('{HOME}'+('{DOWN}'*$i)+'{ENTER}')
+ Wait-For ("native provenance committed: "+$target) {(Combo-ExpandedState) -eq [Windows.Automation.ExpandCollapseState]::Collapsed} 6|Out-Null
+}
+function Attest-OfflineOnce([string]$phase) {
  $c=Find-Ctrl 'I stopped all writers' ([Windows.Automation.ControlType]::CheckBox)
  $p=$c.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
- if($p.Current.ToggleState -ne [Windows.Automation.ToggleState]::Off){throw 'Consent was not cleared'}
+ if($p.Current.ToggleState -ne [Windows.Automation.ToggleState]::Off){
+   throw ('Refusing to toggle an already-checked attestation: '+$phase)
+ }
  $p.Toggle()
 }
-function Arm {
- if(Enabled){throw 'Preview alone authorized import'}
- Select-Kind 3;Consent;if(Enabled){throw 'Unknown copy accepted'}
- Select-Kind 1;if(Enabled){throw 'Source choice retained checkbox consent'}
- Consent;if(!(Enabled)){throw 'Consent did not enable verified original import'}
+function Arm([string]$source) {
+ Wait-Approval 'preview not authorized' $kinds[0] 'Off' $false $source
+ Select-Kind 'unknown'
+ Wait-Approval 'unknown selected before attestation' $kinds[3] 'Off' $false $source
+ Attest-OfflineOnce 'unknown copy'
+ Wait-Approval 'unknown attested but not authorized' $kinds[3] 'On' $false $source
+ Select-Kind 'original'
+ Wait-Approval 'original must clear prior attestation' $kinds[1] 'Off' $false $source
+ Attest-OfflineOnce 'verified original'
+ Wait-Approval 'original newly authorized' $kinds[1] 'On' $true $source
+ Write-Output 'Windows native provenance verified: unknown stays blocked, switching to Original clears consent, and a new attestation enables import.'
 }
 function Observe-PickerPopups {
  # Do not discover this modal in UIA Control View or require BROWSEINFO's optional
@@ -283,4 +364,4 @@ if($Mode -eq 'precheck'){
  if($fv -ne $Source){throw 'OS drop did not load the offered folder'}
  Write-Output 'Windows native folder chooser and OLE FileDrop reached a verified preview.'
 }
-Type-Preview $Source;Ready;Arm
+Type-Preview $Source;Ready;Arm $Source
