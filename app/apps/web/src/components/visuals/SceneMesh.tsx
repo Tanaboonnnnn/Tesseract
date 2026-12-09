@@ -1,5 +1,5 @@
 import { lessonLabels } from "../../lib/lesson-language.ts";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Scene } from "@tesseract/core";
 
 type Entity=Scene["entities"][number] & {opacity:number;z:number};
@@ -8,7 +8,7 @@ type Camera={yaw:number;pitch:number;zoom:number};
 type Stage="upright"|"tabletop";
 const worldPoint=(x:number,y:number,z:number,stage:Stage):Vec=>stage==="tabletop"
   ? [(x-50)/50,(z-50)/50,(y-50)/50] : [(x-50)/50,(50-y)/50,(z-50)/50];
-type Target={id:string;position:Vec;radius:number;color:Vec};
+type Target={id:string;entity:Entity;position:Vec;radius:number;color:Vec};
 const upright={yaw:.48,pitch:.28,zoom:1};
 const tabletop={yaw:.18,pitch:.84,zoom:1.07};
 const colors:Record<NonNullable<Entity["tone"]>,Vec>={neutral:[.50,.63,.73],primary:[.48,.83,.92],secondary:[.52,.78,.67],caution:[.86,.68,.49]};
@@ -144,7 +144,7 @@ function createRenderer(canvas:HTMLCanvasElement,stage:Stage) {
         gl.drawArrays(gl.TRIANGLES,0,path.count);
       }
       for(const t of targets){
-        const e=entities.find(x=>x.id===t.id)!;
+        const e=t.entity;
         const buffer=buffers[e.kind==="box"?0:1]!;
         const size=t.radius;
         gl.uniform3fv(uniforms.center!,t.position);gl.uniform3fv(uniforms.tint!,t.color);
@@ -211,12 +211,13 @@ export default function SceneMesh({entities,highlighted,onSelect,onUnavailable,l
   useEffect(()=>()=>{if(animation.current)cancelAnimationFrame(animation.current);},[]);
   const [geometrySize,setGeometrySize]=useState(0);
   const drag=useRef<{x:number;y:number;yaw:number;pitch:number;pointer:number;moved:boolean}|null>(null);
-  const targets=entities.filter(e=>e.kind!=="path" && e.opacity>0).map(e=>({
-    id:e.id,position:worldPoint(e.x,e.y,e.z,stage),
+  // Camera-only updates reuse target projections. Draw directly from the matching entity.
+  const targets=useMemo(()=>entities.filter(e=>e.kind!=="path" && e.opacity>0).map(e=>({
+    id:e.id,entity:e,position:worldPoint(e.x,e.y,e.z,stage),
     radius:(e.width??(e.kind==="point"?8:22))/100,
     color:e.kind==="box" ? (highlighted.has(e.id)?[.55,.72,.80] as Vec : [ .39,.49,.57 ] as Vec) :
       highlighted.has(e.id)?[.82,.69,.47] as Vec:colors[e.tone??"neutral"],
-  }));
+  })),[entities,highlighted,stage]);
   useEffect(()=>{
     const el=canvas.current!;
     try{renderer.current=createRenderer(el,stage);}catch{onUnavailable();return;}
