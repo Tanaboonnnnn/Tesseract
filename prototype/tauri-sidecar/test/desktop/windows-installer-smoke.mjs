@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, realpath } from 'node:fs';
 import fs from 'node:fs/promises';
 import { createServer } from 'node:http';
 import net from 'node:net';
@@ -24,10 +24,27 @@ assert(process.env.TESSERACT_INSTALLER_SMOKE === '1' && process.env.CI === 'true
 const product = values['product-name'];
 assert.equal(product, 'Tesseract Preview', 'Refusing a non-preview package');
 assert(values.installer && path.isAbsolute(values.installer), 'Pass the absolute CI-built NSIS installer path');
-const installer = await fs.realpath(values.installer);
-const expectedOutput = await fs.realpath(fileURLToPath(new URL('../../src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis', import.meta.url)));
-const equalPath = (a, b) => !!a && !!b && path.isAbsolute(a) && path.isAbsolute(b) &&
-  path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+const realWindowsPath = promisify(realpath.native);
+const localPath = input => {
+  if (typeof input !== 'string') return null;
+  let p = input.replaceAll('/', '\\');
+  // Namespace prefix is only a spelling difference for an absolute DOS path.
+  // Do not admit device paths, UNC paths, drive-relative inputs or NTFS streams.
+  if (/^\\\\\?\\[a-z]:\\/i.test(p)) p = p.slice(4);
+  if (!/^[a-z]:\\/i.test(p) || /[:\0]/.test(p.slice(2))) return null;
+  return path.resolve(p);
+};
+const equalPath = (a, b) => !!localPath(a) && !!localPath(b) &&
+  localPath(a).toLowerCase() === localPath(b).toLowerCase();
+async function physicalPath(location) {
+  assert(localPath(location), 'Expected an absolute local Windows path: ' + JSON.stringify(location));
+  const resolved = await realWindowsPath(location);
+  const physical = localPath(resolved);
+  assert(physical, 'Native result is not a local drive path: ' + JSON.stringify({ requested: location, resolved }));
+  return physical;
+}
+const installer = await physicalPath(values.installer);
+const expectedOutput = await physicalPath(fileURLToPath(new URL('../../src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis', import.meta.url)));
 assert(equalPath(path.dirname(installer), expectedOutput), 'Refusing an installer outside the preview build output');
 assert.match(path.basename(installer), /-setup\.exe$/i);
 const proof = JSON.parse(await fs.readFile(path.join(expectedOutput, 'preview-build.json'), 'utf8'));
@@ -146,7 +163,14 @@ async function readShortcut(link) {
   { P5_START_LINK: link }));
 }
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'Tesseract preview smoke ไทย '));
+const namedTemp = os.tmpdir();
+const canonicalTemp = await physicalPath(namedTemp);
+const createdRoot = await fs.mkdtemp(path.join(canonicalTemp, 'Tesseract preview smoke ไทย '));
+const root = await physicalPath(createdRoot);
+const rootIdentity = await fs.lstat(root, { bigint: true });
+assert(rootIdentity.isDirectory() && !rootIdentity.isSymbolicLink() && equalPath(root, createdRoot) &&
+  equalPath(path.dirname(root), canonicalTemp), 'Refusing a redirected private installer root');
+console.log('NSIS smoke isolated root: ' + JSON.stringify({ reportedTemp: namedTemp, canonicalTemp, root }));
 const installation = path.join(root, 'Installed Preview');
 const app = path.join(installation, shellName);
 const launcher = path.join(installation, 'tesseract-sidecar.exe');
@@ -170,11 +194,50 @@ const unwrap = txt => txt.trim().replace(/^"(.*)"$/, '$1');
 const launchIds = new Set();
 let ownsRegistration = false, installAttempted = false, current, primaryError, byteSize, sha256, build;
 
+async function checkRoot() {
+  const now = await fs.lstat(root, { bigint: true });
+  assert(now.isDirectory() && !now.isSymbolicLink() && now.ino === rootIdentity.ino && now.dev === rootIdentity.dev &&
+    equalPath(await physicalPath(root), root), 'Private installer root moved or changed identity');
+}
+
+async function ownedNative(entry, type = 'file') {
+  await checkRoot();
+  const relative = path.relative(root, entry);
+  const levels = relative.split(path.sep);
+  assert(!path.isAbsolute(relative) && levels[0] === path.basename(installation),
+    'Probed path is not under the private install root: ' + JSON.stringify(entry));
+  let part = root;
+  for (const [index, segment] of levels.entries()) {
+    const wanted = index === levels.length - 1 ? type : 'directory';
+    part = path.join(part, segment);
+    let info, observed;
+    try { info = await fs.lstat(part); observed = await physicalPath(part); }
+    catch (err) { throw Error('Cannot inspect installed ' + wanted + ': ' + JSON.stringify({ expected: part, code: err.code, detail: err.message }), { cause: err }); }
+    const regular = wanted === 'file' ? info.isFile() && info.nlink === 1 : info.isDirectory();
+    if (!regular || info.isSymbolicLink() || !equalPath(part, observed)) {
+      throw Error('Missing or redirected installed ' + wanted + ': ' + JSON.stringify({
+        expected: part, native: observed, legacy: await fs.realpath(part).catch(() => null),
+        isFile: info.isFile(), isDirectory: info.isDirectory(), reparseLink: info.isSymbolicLink(), nlink: info.nlink,
+      }));
+    }
+  }
+  return part;
+}
+
+async function exactReference(raw, expected, label) {
+  const actual = await physicalPath(raw);
+  assert(equalPath(actual, expected), label + ': ' + JSON.stringify({ expected, supplied: raw, actual }));
+}
+
 async function checkRegistration() {
+  await ownedNative(uninstaller);
   const regs = await registry();
-  assert(regs.length > 0 && regs.every(row => row.hive === 'CurrentUser' && row.name === product &&
-    equalPath(unwrap(row.location), installation) && equalPath(unwrap(row.command), uninstaller)),
-  'Expected only per-user registration for the exact disposable install');
+  assert(regs.length > 0 && regs.every(row => row.hive === 'CurrentUser' && row.name === product),
+    'Expected only per-user preview registration: ' + JSON.stringify(regs.map(({hive,view,name}) => ({hive,view,name}))));
+  for (const row of regs) {
+    await exactReference(unwrap(row.location), installation, 'Unexpected installed registry location');
+    await exactReference(unwrap(row.command), uninstaller, 'Unexpected registered uninstaller');
+  }
   ownsRegistration = true;
 }
 
@@ -195,13 +258,17 @@ async function verifyGuiBinary(file) {
 }
 
 async function install() {
+  await checkRoot();
   assert(!(await exists(app)) && !(await registry()).length && !(await exists(startLink)), 'Before install, expected absence');
+  if (await exists(installation)) {
+    await ownedNative(installation, 'directory');
+    assert(!(await fs.readdir(installation)).length, 'Refusing a nonempty preview install target');
+  }
   installAttempted = true;
   await runNSIS(installer, ['/S', '/D=' + installation], 'Silent per-user preview install');
   await checkRegistration();
-  for (const file of [app, launcher, runtime, uninstaller]) {
-    assert((await fs.lstat(file)).isFile() && equalPath(await fs.realpath(file), file), 'Missing or redirected installed file');
-  }
+  for (const file of [app, launcher, runtime, path.join(resources, 'node', 'provenance.json'),
+    path.join(resources, 'backend', 'server.mjs'), path.join(resources, 'web', 'index.html')]) await ownedNative(file);
   await verifyGuiBinary(app);
   assert(!(await exists(path.join(special.CommonPrograms, linkName))) && !(await exists(path.join(special.CommonDesktopDirectory, linkName))),
     'Preview must not create a system-wide shortcut');
@@ -217,16 +284,16 @@ async function install() {
   assert(!build || build === candidate, 'Reinstall used different app assets');
   build = candidate;
   const menu = await readShortcut(startLink);
-  assert(equalPath(menu.target, app) && !menu.arguments.trim(), 'Start shortcut must target exact installed executable without arguments');
-  assert(!menu.cwd || equalPath(menu.cwd, installation), 'Start shortcut working directory escaped the isolated install');
-  if (await exists(desktopLink)) assert(equalPath((await readShortcut(desktopLink)).target, app), 'Unexpected desktop link target');
+  await exactReference(menu.target, app, 'Unexpected Start shortcut target');
+  assert(!menu.arguments.trim(), 'Start shortcut must not have arguments');
+  if (menu.cwd) await exactReference(menu.cwd, installation, 'Start shortcut working directory escaped the isolated install');
+  if (await exists(desktopLink)) await exactReference((await readShortcut(desktopLink)).target, app, 'Unexpected desktop link target');
   return menu;
 }
 
 async function uninstall() {
   if (!ownsRegistration) return;
   await checkRegistration();
-  assert((await fs.lstat(uninstaller)).isFile() && equalPath(await fs.realpath(uninstaller), uninstaller));
   // The documented _?= switch disables NSIS's asynchronous self-copy. Run a
   // private copy ourselves so the original installed executable can be deleted.
   const runner = path.join(root, 'owned uninstaller ' + randomUUID() + '.exe');
@@ -280,7 +347,7 @@ async function start(menu, custom = false) {
     return result;
   }, 45000);
   if (custom) {
-    const expected = createHash('sha256').update((await fs.realpath(data)).toLowerCase()).digest('hex');
+    const expected = createHash('sha256').update((await realWindowsPath(data)).toLowerCase()).digest('hex');
     assert.equal(state.desktop.workspace, expected, 'Explicit synthetic workspace escaped test copy');
   } else {
     // Check that the session's actual storage is under this fixture, not the user's or RC3's.
@@ -290,7 +357,7 @@ async function start(menu, custom = false) {
     const keys = [];
     for (const dir of candidates) {
       if (!(await exists(path.join(dir, '.tesseract-prototype-workspace')))) continue;
-      keys.push(createHash('sha256').update((await fs.realpath(dir)).toLowerCase()).digest('hex'));
+      keys.push(createHash('sha256').update((await realWindowsPath(dir)).toLowerCase()).digest('hex'));
     }
     assert(keys.includes(state.desktop.workspace), 'No-args default workspace must resolve inside isolated test paths');
   }
@@ -300,13 +367,22 @@ async function start(menu, custom = false) {
 
 async function quit() {
   const child = current;
-  const vars = { P5_SMOKE_PID: String(child.pid), P5_SMOKE_EXE: app, P5_SMOKE_WINDOW: product };
-  await until('native installed Tauri window', async () => (await runPS(`
-    $p=Get-Process -Id ([int]$env:P5_SMOKE_PID); if($p.Path -ne $env:P5_SMOKE_EXE){throw 'Not the owned installed executable'};
-    if($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -eq $env:P5_SMOKE_WINDOW){'found'}`, vars)) === 'found', 30000);
+  const vars = { P5_SMOKE_PID: String(child.pid), P5_SMOKE_WINDOW: product };
+  const window = await until('native installed Tauri window', async () => {
+    const observation = await runPS(`
+      $p=Get-Process -Id ([int]$env:P5_SMOKE_PID);
+      if($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -eq $env:P5_SMOKE_WINDOW){
+        [pscustomobject]@{executable=$p.Path;birth=[string]$p.StartTime.ToUniversalTime().Ticks}|ConvertTo-Json -Compress
+      }`, vars);
+    return observation && JSON.parse(observation);
+  }, 30000);
+  await ownedNative(app);
+  await exactReference(window.executable, app, 'Native window does not belong to installed preview');
   await runPS(`
-    $p=Get-Process -Id ([int]$env:P5_SMOKE_PID); if($p.Path -ne $env:P5_SMOKE_EXE -or $p.MainWindowHandle -eq 0 -or $p.MainWindowTitle -ne $env:P5_SMOKE_WINDOW){throw 'Not the owned installed window'};
-    if(-not $p.CloseMainWindow()){throw 'Failed to close owned native window'}`, vars);
+    $p=Get-Process -Id ([int]$env:P5_SMOKE_PID);
+    if($p.Path -ne $env:P5_SMOKE_EXE -or [string]$p.StartTime.ToUniversalTime().Ticks -ne $env:P5_SMOKE_BIRTH -or $p.MainWindowHandle -eq 0 -or $p.MainWindowTitle -ne $env:P5_SMOKE_WINDOW){throw 'Not the owned installed window'};
+    if(-not $p.CloseMainWindow()){throw 'Failed to close owned native window'}`,
+  { ...vars, P5_SMOKE_EXE: window.executable, P5_SMOKE_BIRTH: window.birth });
   await waitOwned(child, 'Native installed window quit', 15000);
   await until('preview backend port released after window quit', () => closed(previewPort));
   current = null;
@@ -389,7 +465,8 @@ try {
   } finally {
     if (legacy.listening) { legacy.closeAllConnections(); await close(legacy); }
     // If our targeted uninstall failed, leave the disposable runner state for diagnostics.
-    if (!ownsRegistration && !installAttempted) await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(err => {
+    if (!ownsRegistration && !installAttempted) await checkRoot().then(() =>
+      fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })).catch(err => {
       if (!primaryError) throw err;
       console.error('Secondary fixture cleanup issue: ' + err.message);
     });
