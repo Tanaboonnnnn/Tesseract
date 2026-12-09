@@ -14,6 +14,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
+import { candidateNativeShellEnv } from './candidate-native-shell-env.mjs';
 
 const { values } = parseArgs({ options: { installer: { type: 'string' }, 'product-name': { type: 'string' }, candidate: { type: 'boolean' } } });
 assert.equal(process.platform, 'win32');
@@ -254,6 +255,9 @@ const env = { PATH: empty, TMP: privateTemp, TEMP: privateTemp, TMPDIR: privateT
 for (const key of ['SystemRoot', 'WINDIR', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'ComSpec', 'PATHEXT']) {
   if (process.env[key]) env[key] = process.env[key];
 }
+// Match a real Candidate Start Menu process's OS KnownFolder context on this
+// disposable runner. Preview and independent MCP keep their existing fake env.
+const shellEnv = isCandidate ? candidateNativeShellEnv(env, process.env) : env;
 const unwrap = txt => txt.trim().replace(/^"(.*)"$/, '$1');
 const launchIds = new Set();
 let ownsRegistration = false, installAttempted = false, current, primaryError, byteSize, sha256, build;
@@ -440,7 +444,7 @@ async function closed(port) {
 async function start(menu, custom = false) {
   assert(!current && await closed(previewPort), 'Preview port must be free before using it');
   const args = !isCandidate && custom ? ['--data', data, '--profile-dir', profile] : [];
-  current = ownedSpawn(menu.target, args, { cwd: menu.cwd || installation, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  current = ownedSpawn(menu.target, args, { cwd: menu.cwd || installation, env: shellEnv, stdio: ['ignore', 'pipe', 'pipe'] });
   const origin = `http://${host}:${previewPort}`;
   const state = await until('installed app verified session', async () => {
     if (current.error) throw current.error;
@@ -525,6 +529,10 @@ try {
     assert(!(await exists(forbidden)) && !(await registry()).length, 'Rejected /D modified its target or registrations');
   }
   await Promise.all([...(isCandidate ? [] : [data, profile]), privateTemp, roaming, local, home, empty, path.dirname(oldDB)].map(d => fs.mkdir(d, { recursive: true })));
+  if (isCandidate) {
+    const probe = await runPS('[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)', shellEnv);
+    await exactReference(probe, localAppData, 'Candidate shell cannot resolve hosted LocalAppData');
+  }
   const db = new DatabaseSync(oldDB);
   try { db.exec(await fs.readFile(new URL('../migration/rc3-classroom.sql', import.meta.url), 'utf8')); }
   finally { db.close(); }

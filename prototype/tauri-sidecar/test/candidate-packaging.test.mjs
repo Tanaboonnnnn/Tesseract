@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import test from 'node:test';
+import { candidateNativeShellEnv } from './desktop/candidate-native-shell-env.mjs';
 import { patchCandidateTemplate } from '../candidate-template.mjs';
 
 test('candidate has a distinct per-user Windows identity, no updater, and no silent downgrade', async () => {
@@ -26,4 +27,16 @@ test('NSIS path guards use LogicLib integer comparisons for Windows attributes',
   assert.match(source, /\$0 <> 16/);
   assert.match(source, /\$0 <> .*expectedType/);
   assert.doesNotMatch(source, /\$0 != (?:0x10|.*expectedType)/);
+});
+
+test('Candidate outer shell preserves only the native known-folder environment', () => {
+  const fixture = { PATH: 'empty-path', TMP: 'thai-temp', HOME: 'standalone-home',
+    USERPROFILE: 'fixture-user', LOCALAPPDATA: 'fixture-local', APPDATA: 'fixture-roaming' };
+  const native = { USERPROFILE: 'native-user', LOCALAPPDATA: 'native-local', APPDATA: 'native-roaming',
+    HOME: 'native-home', TMP: 'native-temp', PATH: 'includes-node', USER_TOKEN: 'must-not-inherit' };
+  const actual = candidateNativeShellEnv(fixture, native);
+  assert.deepEqual(actual, { PATH: 'empty-path', TMP: 'thai-temp', HOME: 'standalone-home',
+    USERPROFILE: 'native-user', LOCALAPPDATA: 'native-local', APPDATA: 'native-roaming' });
+  assert.equal(fixture.USERPROFILE, 'fixture-user');
+  assert.throws(() => candidateNativeShellEnv(fixture, { ...native, USERPROFILE: '' }), /missing USERPROFILE/);
 });

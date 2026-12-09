@@ -307,7 +307,11 @@ fn run() -> Result<()> {
                 if app.config().identifier != "dev.tesseract.desktop-candidate" {
                     return Err("Refusing the wrong Candidate package identity".into());
                 }
-                candidate_paths::open(&app.path().local_data_dir()?, &std::env::current_exe()?)?
+                let local_data = app
+                    .path()
+                    .local_data_dir()
+                    .map_err(|e| format!("Resolve the current Windows user's LocalAppData: {e}"))?;
+                candidate_paths::open(&local_data, &std::env::current_exe()?)?
             };
             #[cfg(all(windows, feature = "windows-candidate"))]
             let data = paths.workspace;
@@ -338,7 +342,11 @@ fn run() -> Result<()> {
                 ws.to_owned()
             };
             let ws_hash = format!("{:x}", Sha256::digest(key.as_bytes()));
-            let resources = app.path().resource_dir()?.join("p5");
+            let resources = app
+                .path()
+                .resource_dir()
+                .map_err(|e| format!("Resolve bundled desktop resources: {e}"))?
+                .join("p5");
             #[cfg(debug_assertions)]
             let resources = if !resources.is_dir() {
                 std::env::current_exe()?
