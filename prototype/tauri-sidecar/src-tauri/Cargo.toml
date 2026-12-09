@@ -9,6 +9,8 @@ qa-webview = []
 windows-preview = []
 # Opt-in package separate from the RC3, Preview, and prototype identities.
 windows-candidate = []
+# Opt-in Ubuntu Debian package; debug/native prototype behavior stays unchanged.
+linux-candidate = []
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 [dependencies]

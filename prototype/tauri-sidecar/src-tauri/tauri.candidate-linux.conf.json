@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Tesseract Desktop Candidate",
+  "mainBinaryName": "tesseract-desktop-candidate",
+  "version": "0.6.8-desktop-candidate.1",
+  "identifier": "dev.tesseract.desktop-candidate",
+  "bundle": {
+    "targets": [
+      "deb"
+    ],
+    "createUpdaterArtifacts": false,
+    "publisher": "Tesseract Desktop Candidate",
+    "shortDescription": "Isolated Tesseract desktop candidate",
+    "licenseFile": "../../../LICENSE",
+    "externalBin": [],
+    "resources": {
+      "staged/": "p5/",
+      "binaries/tesseract-sidecar-x86_64-unknown-linux-gnu": "p5/tesseract-candidate-sidecar"
+    },
+    "linux": {
+      "deb": {
+        "section": "education",
+        "depends": [
+          "libc6 (>= 2.39)",
+          "libstdc++6",
+          "libgcc-s1"
+        ],
+        "desktopTemplate": "candidate-linux.desktop"
+      }
+    }
+  }
+}

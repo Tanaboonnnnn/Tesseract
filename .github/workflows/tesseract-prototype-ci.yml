@@ -237,6 +237,29 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+      - name: Build the Ubuntu 24.04 amd64 Candidate package
+        id: ubuntu_candidate_build
+        if: ${{ success() && runner.os == 'Linux' && github.ref_name == 'candidate/tauri-desktop-full' }}
+        shell: bash
+        run: |
+          set -eu
+          node prototype/tauri-sidecar/build-candidate-linux.mjs
+          src=prototype/tauri-sidecar/src-tauri/target/candidate-linux/x86_64-unknown-linux-gnu/release/bundle/deb
+          package=Tesseract-Desktop-Candidate-ubuntu-24.04-amd64.deb
+          output="$RUNNER_TEMP/tesseract-ubuntu-untested"
+          mkdir "$output"
+          cp -- "$src/$package" "$output/$package"
+          cmp -- "$src/$package" "$output/$package"
+          (cd -- "$output" && sha256sum -- "$package" > SHA256SUMS.transfer)
+      - name: Transfer the untested Ubuntu package to the runtime-only job
+        if: ${{ success() && steps.ubuntu_candidate_build.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tesseract-candidate-ubuntu-24.04-amd64-untested
+          path: ${{ runner.temp }}/tesseract-ubuntu-untested/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
       - name: Scope of this run
         if: always()
         shell: bash
@@ -248,6 +271,66 @@ jobs:
             echo "- Windows Preview is an isolated, unsigned test installation; CI does not publish a release."
             echo "- No live workspace, live credentials, or public Funnel tested."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  ubuntu-candidate-runtime:
+    name: Ubuntu 24.04 Candidate installed lifecycle
+    needs: verify
+    if: ${{ github.ref_name == 'candidate/tauri-desktop-full' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tesseract-candidate-ubuntu-24.04-amd64-untested
+          path: ${{ runner.temp }}/tesseract-ubuntu-untested/
+      - name: Install only the native display and accessibility harness
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth x11-utils openbox wmctrl desktop-file-utils \
+            dbus-x11 libglib2.0-bin at-spi2-core gir1.2-atspi-2.0 python3-gi
+      - name: Install, launch, restart and remove the exact Ubuntu Candidate
+        id: ubuntu_candidate
+        env:
+          TESSERACT_INSTALLER_SMOKE: '1'
+        shell: bash
+        run: |
+          set -eu
+          transfer="$RUNNER_TEMP/tesseract-ubuntu-untested"
+          package=Tesseract-Desktop-Candidate-ubuntu-24.04-amd64.deb
+          sums=SHA256SUMS-ubuntu-24.04-amd64.txt
+          read -r expected manifest_package < "$transfer/SHA256SUMS.transfer"
+          test "$package" = "$manifest_package"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          test "$(wc -l < "$transfer/SHA256SUMS.transfer")" -eq 1
+          (cd -- "$transfer" && sha256sum --strict -c SHA256SUMS.transfer)
+          test "$(find "$transfer" -mindepth 1 -maxdepth 1 | wc -l)" -eq 2
+          # This runner intentionally does not install the build SDK or any -dev
+          # packages; apt must resolve the artifact's runtime dependencies.
+          xvfb-run -a -s '-screen 0 1440x1000x24' dbus-run-session -- \
+            /usr/bin/python3 prototype/tauri-sidecar/test/desktop/ubuntu-installer-smoke.py "$transfer/$package" "$expected"
+          output="$RUNNER_TEMP/tesseract-candidate-ubuntu-24.04-amd64"
+          mkdir "$output"
+          cp -- "$transfer/$package" "$output/$package"
+          cp -- "$transfer/SHA256SUMS.transfer" "$output/$sums"
+          (cd -- "$output" && sha256sum --strict -c "$sums")
+          {
+            echo "Tested Ubuntu 24.04 Candidate: $(stat -c %s "$output/$package") bytes, SHA-256 $expected"
+            echo "Native Xvfb X11 and software rendering only; no Wayland, live workspace or live integrations."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload tested Ubuntu 24.04 amd64 Candidate package
+        if: ${{ success() && steps.ubuntu_candidate.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tesseract-candidate-ubuntu-24.04-amd64
+          path: ${{ runner.temp }}/tesseract-candidate-ubuntu-24.04-amd64/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
 
   candidate-profile:
     name: Windows paired installer profile (diagnostic)

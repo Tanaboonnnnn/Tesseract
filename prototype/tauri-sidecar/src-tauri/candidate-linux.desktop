@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Tesseract Desktop Candidate
+Comment=Isolated Tesseract learning and workspace candidate
+Exec=/usr/bin/tesseract-desktop-candidate
+TryExec=/usr/bin/tesseract-desktop-candidate
+Icon=tesseract-desktop-candidate
+Terminal=false
+Categories=Education;

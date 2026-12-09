@@ -1,0 +1,113 @@
+// Build only the Ubuntu 24.04 amd64 package. Does not install or publish it.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+assert(process.platform === 'linux' && process.arch === 'x64', 'Linux x64 runner required');
+assert.equal(process.argv.length, 2, 'No package or build-directory overrides');
+const osRelease = await fs.readFile('/etc/os-release', 'utf8');
+assert(/(?:^|\n)ID="?ubuntu"?(?:\n|$)/.test(osRelease) && /(?:^|\n)VERSION_ID="?24\.04"?(?:\n|$)/.test(osRelease),
+  'Build the shipping package on Ubuntu 24.04 to prevent unverified newer libc requirements');
+const root = fileURLToPath(new URL('.', import.meta.url));
+const app = path.join(root, 'src-tauri');
+const configName = 'tauri.candidate-linux.conf.json';
+const config = JSON.parse(await fs.readFile(path.join(app, configName), 'utf8'));
+const cli = '@tauri-apps/cli@2.13.0';
+const triple = 'x86_64-unknown-linux-gnu';
+const debName = 'tesseract-desktop-candidate';
+const fileName = 'Tesseract-Desktop-Candidate-ubuntu-24.04-amd64.deb';
+const releaseTarget = path.join(app, 'target', 'candidate-linux');
+const bundle = path.join(releaseTarget, triple, 'release', 'bundle', 'deb');
+assert.equal(config.identifier, 'dev.tesseract.desktop-candidate');
+assert.equal(config.mainBinaryName, debName);
+assert.match(config.version, /^0\.6\.8-desktop-candidate\.[1-9]\d*$/);
+assert.deepEqual(config.bundle.targets, ['deb']);
+assert.equal(config.bundle.createUpdaterArtifacts, false);
+assert.deepEqual(config.bundle.externalBin, [], 'Do not install a generic global sidecar');
+
+async function sha256(file) {
+  const hash = createHash('sha256');
+  for await (const block of createReadStream(file)) hash.update(block);
+  return hash.digest('hex');
+}
+async function stagedFile(file, executable = false) {
+  const stat = await fs.lstat(file);
+  assert(stat.isFile() && !stat.isSymbolicLink() && (!executable || (stat.mode & 0o111) !== 0),
+    'Run stage.mjs first and provide a regular staged file: ' + file);
+}
+function run(file, args, opts = {}) {
+  const p = spawnSync(file, args, { cwd: root, maxBuffer: 2 * 1024 * 1024, ...opts });
+  if (p.error || p.status !== 0) {
+    throw p.error ?? Error(file + ' exited ' + p.status + ': ' + (p.stderr?.toString() ?? ''));
+  }
+  return p.stdout;
+}
+
+const resources = path.join(app, 'staged');
+const nodePath = path.join(resources, 'node', 'node');
+const nodeProof = JSON.parse(await fs.readFile(path.join(resources, 'node', 'provenance.json'), 'utf8'));
+const sidecar = path.join(app, 'binaries', 'tesseract-sidecar-' + triple);
+await stagedFile(sidecar, true);
+await stagedFile(nodePath, true);
+assert.match(nodeProof.version, /^24\./);
+assert.equal(await sha256(nodePath), nodeProof.binarySha256, 'Staged Linux Node bytes changed');
+const kept = ['backend/server.mjs', 'backend/mcp-stdio.mjs', 'web/index.html', 'node/LICENSE', 'node/provenance.json',
+  'licenses/TESSERACT-LICENSE', 'licenses/COMGU-LICENSE'];
+for (const rel of kept) await stagedFile(path.join(resources, rel));
+const previous = await fs.readdir(bundle).catch(e => {
+  if (e.code === 'ENOENT') return [];
+  throw e;
+});
+assert.equal(previous.length, 0, 'Refusing stale Debian output; use a fresh build directory');
+
+const env = { ...process.env };
+for (const key of Object.keys(env)) {
+  if (/^(TAURI_(CONFIG|SIGNING_.*|BUNDLER_.*)|CARGO_BUILD_TARGET|CARGO_TARGET_DIR)$/i.test(key)) delete env[key];
+}
+env.CARGO_TARGET_DIR = releaseTarget;
+run('npm', ['exec', '--yes', '--package=' + cli, '--', 'tauri', 'build',
+  '--config', 'src-tauri/' + configName, '--features', 'linux-candidate',
+  '--target', triple, '--bundles', 'deb', '--', '--locked'], { env, stdio: 'inherit' });
+
+const built = (await fs.readdir(bundle)).filter(f => f.endsWith('.deb'));
+assert.deepEqual(built, [config.productName + '_' + config.version + '_amd64.deb'], 'Unexpected Debian build output');
+const artifact = path.join(bundle, built[0]);
+const controlField = field => run('dpkg-deb', ['--field', artifact, field], { encoding: 'utf8' }).trim();
+assert.deepEqual([controlField('Package'), controlField('Architecture'), controlField('Version')],
+  [debName, 'amd64', config.version], 'Wrong Debian package identity');
+for (const field of ['Conflicts', 'Replaces', 'Provides']) assert.equal(controlField(field), '', 'No package overrides');
+const depends = controlField('Depends');
+for (const dep of ['libwebkit2gtk-4.1-0', 'libgtk-3-0', 'libc6 (>= 2.39)', 'libstdc++6', 'libgcc-s1']) {
+  assert(depends.split(',').map(x => x.trim()).includes(dep), 'Missing Debian runtime dependency: ' + dep);
+}
+assert(!/\bnodejs\b/.test(depends), 'Do not depend on a host Node.js install');
+const scripts = run('tar', ['-tf', '-'], { input: run('dpkg-deb', ['--ctrl-tarfile', artifact]), encoding: 'utf8' });
+assert(!/(^|\/)(?:preinst|postinst|prerm|postrm)\s*$/m.test(scripts), 'Package must not run maintainer scripts');
+const listing = run('dpkg-deb', ['--contents', artifact], { encoding: 'utf8' }).split('\n');
+const packageRoot = './usr/lib/' + config.productName + '/p5';
+function required(name, executable = false) {
+  const line = listing.find(x => x.endsWith(' ' + name));
+  assert(line && line.startsWith('-') && /^\S+\s+(?:root\/root|0\/0)\s/.test(line) &&
+    (!executable || line[3] === 'x'), 'Wrong Debian file type, owner or mode: ' + name);
+}
+required('./usr/bin/' + debName, true);
+required('./usr/share/applications/' + config.productName + '.desktop');
+required(packageRoot + '/tesseract-candidate-sidecar', true);
+required(packageRoot + '/node/node', true);
+for (const rel of kept) required(packageRoot + '/' + rel);
+assert(!listing.some(x => x.endsWith(' ./usr/bin/tesseract-sidecar')), 'Generic sidecar leaked into /usr/bin');
+
+const bytes = (await fs.stat(artifact)).size;
+const hash = await sha256(artifact);
+const output = path.join(bundle, fileName);
+await fs.rename(artifact, output);
+assert.equal(await sha256(output), hash, 'Package changed while naming the release artifact');
+const report = { type: 'ubuntu-24.04-amd64-deb-candidate', product: config.productName, package: debName,
+  version: config.version, filename: fileName, architecture: 'amd64', target: triple, defaultCandidatePort: 24320,
+  setupBytes: bytes, setupSha256: hash, node: nodeProof.version, tauriCli: cli };
+await fs.writeFile(path.join(bundle, 'candidate-linux-build.json'), JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
+console.log(JSON.stringify(report, null, 2));

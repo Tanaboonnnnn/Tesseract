@@ -25,19 +25,21 @@ const BACKEND_PROTOCOL_VERSION: &str = "0.6.8-rc.3";
 compile_error!("The Candidate cannot use Preview or QA WebView features");
 #[cfg(all(windows, feature = "windows-preview", feature = "qa-webview"))]
 compile_error!("Do not enable the WebView debug feature in the Windows preview");
-#[cfg(all(windows, feature = "windows-candidate"))]
+#[cfg(all(target_os = "linux", feature = "linux-candidate", any(feature = "windows-preview", feature = "windows-candidate", feature = "qa-webview")))]
+compile_error!("The Ubuntu Candidate cannot use Windows packaging or QA WebView features");
+#[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
 mod candidate_paths;
-#[cfg(all(windows, feature = "windows-candidate"))]
+#[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
 const PRODUCT_TITLE: &str = "Tesseract Desktop Candidate";
 #[cfg(all(windows, feature = "windows-preview", not(feature = "windows-candidate")))]
 const PRODUCT_TITLE: &str = "Tesseract Preview";
-#[cfg(not(all(windows, any(feature = "windows-preview", feature = "windows-candidate"))))]
+#[cfg(not(any(all(windows, any(feature = "windows-preview", feature = "windows-candidate")), all(target_os = "linux", feature = "linux-candidate"))))]
 const PRODUCT_TITLE: &str = "Tesseract Prototype";
-#[cfg(all(windows, feature = "windows-candidate"))]
+#[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
 const DEFAULT_PORT: u16 = 24320;
 #[cfg(all(windows, feature = "windows-preview", not(feature = "windows-candidate")))]
 const DEFAULT_PORT: u16 = 14320;
-#[cfg(not(all(windows, any(feature = "windows-preview", feature = "windows-candidate"))))]
+#[cfg(not(any(all(windows, any(feature = "windows-preview", feature = "windows-candidate")), all(target_os = "linux", feature = "linux-candidate"))))]
 const DEFAULT_PORT: u16 = 4320;
 
 struct Lease {
@@ -79,7 +81,7 @@ struct Opts {
     qa_webview_port: Option<u16>,
 }
 fn opts() -> Result<Opts> {
-    #[cfg(all(windows, feature = "windows-candidate"))]
+    #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
     if std::env::args_os().nth(1).is_some() {
         return Err("The Candidate uses its own workspace, profile and port; start it without arguments".into());
     }
@@ -288,6 +290,8 @@ fn system_browser(url: tauri::Url) {
 }
 
 fn run() -> Result<()> {
+    #[cfg(all(target_os = "linux", feature = "linux-candidate"))]
+    candidate_paths::ensure_regular_user()?;
     let o = opts()?;
     let port = o.port.unwrap_or(DEFAULT_PORT);
     let app = tauri::Builder::default()
@@ -302,20 +306,26 @@ fn run() -> Result<()> {
             let temporary = tempfile::Builder::new()
                 .prefix(&format!("{PRODUCT_TITLE} "))
                 .tempdir()?;
-            #[cfg(all(windows, feature = "windows-candidate"))]
+            #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
             let paths = {
                 if app.config().identifier != "dev.tesseract.desktop-candidate" {
                     return Err("Refusing the wrong Candidate package identity".into());
                 }
+                #[cfg(windows)]
                 let local_data = app
                     .path()
                     .local_data_dir()
                     .map_err(|e| format!("Resolve the current Windows user's LocalAppData: {e}"))?;
+                #[cfg(target_os = "linux")]
+                let local_data = app
+                    .path()
+                    .local_data_dir()
+                    .map_err(|e| format!("Resolve the current user's XDG data directory: {e}"))?;
                 candidate_paths::open(&local_data, &std::env::current_exe()?)?
             };
-            #[cfg(all(windows, feature = "windows-candidate"))]
+            #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
             let data = paths.workspace;
-            #[cfg(not(all(windows, feature = "windows-candidate")))]
+            #[cfg(not(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate"))))]
             let data = {
             let default_data = temporary.path().join("workspace");
             let data = if let Some(p) = o.data.as_ref() {
@@ -342,12 +352,15 @@ fn run() -> Result<()> {
                 ws.to_owned()
             };
             let ws_hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+            #[cfg(all(target_os = "linux", feature = "linux-candidate"))]
+            let resources = candidate_paths::linux_resources()?;
+            #[cfg(not(all(target_os = "linux", feature = "linux-candidate")))]
             let resources = app
                 .path()
                 .resource_dir()
                 .map_err(|e| format!("Resolve bundled desktop resources: {e}"))?
                 .join("p5");
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, not(all(target_os = "linux", feature = "linux-candidate"))))]
             let resources = if !resources.is_dir() {
                 std::env::current_exe()?
                     .parent()
@@ -359,6 +372,9 @@ fn run() -> Result<()> {
             let resources = dunce::canonicalize(resources)?;
             let build = hash_build(&resources)?;
             let id = uuid::Uuid::new_v4().to_string();
+            #[cfg(all(target_os = "linux", feature = "linux-candidate"))]
+            let sibling = candidate_paths::linux_sidecar(&resources)?;
+            #[cfg(not(all(target_os = "linux", feature = "linux-candidate")))]
             let sibling = std::env::current_exe()?
                 .parent()
                 .ok_or("no executable directory")?
@@ -398,9 +414,9 @@ fn run() -> Result<()> {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             // In the proof, discovery of the real user's CLI profiles/tokens is never needed.
-            #[cfg(all(windows, feature = "windows-candidate"))]
+            #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
             let home = paths.home;
-            #[cfg(not(all(windows, feature = "windows-candidate")))]
+            #[cfg(not(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate"))))]
             let home = if let Some(input) = o.profile.as_ref() {
                 fixture_dir(input, ".tesseract-prototype-profile")?
             } else {
@@ -459,9 +475,9 @@ fn run() -> Result<()> {
             let expected = url.origin();
             let owner = Arc::new(Mutex::new(Some(lease)));
             let nav_owner = owner.clone();
-            #[cfg(all(windows, feature = "windows-candidate"))]
+            #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
             let webview_profile = paths.webview;
-            #[cfg(not(all(windows, feature = "windows-candidate")))]
+            #[cfg(not(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate"))))]
             let webview_profile = temporary.path().join("webview-profile");
             let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title(PRODUCT_TITLE)
