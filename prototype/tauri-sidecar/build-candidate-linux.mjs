@@ -87,19 +87,37 @@ for (const dep of ['libwebkit2gtk-4.1-0', 'libgtk-3-0', 'libc6 (>= 2.39)', 'libs
 assert(!/\bnodejs\b/.test(depends), 'Do not depend on a host Node.js install');
 const scripts = run('tar', ['-tf', '-'], { input: run('dpkg-deb', ['--ctrl-tarfile', artifact]), encoding: 'utf8' });
 assert(!/(^|\/)(?:preinst|postinst|prerm|postrm)\s*$/m.test(scripts), 'Package must not run maintainer scripts');
-const listing = run('dpkg-deb', ['--contents', artifact], { encoding: 'utf8' }).split('\n');
-const packageRoot = './usr/lib/' + config.productName + '/p5';
-function required(name, executable = false) {
-  const line = listing.find(x => x.endsWith(' ' + name));
-  assert(line && line.startsWith('-') && /^\S+\s+(?:root\/root|0\/0)\s/.test(line) &&
-    (!executable || line[3] === 'x'), 'Wrong Debian file type, owner or mode: ' + name);
+const listing = run('dpkg-deb', ['--contents', artifact], {
+  encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+}).trimEnd().split('\n');
+const members = new Map();
+for (const line of listing) {
+  const entry = /^([d-][rwx-]{9})\s+(0\/0|root\/root)\s+\d+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+(.+)$/.exec(line);
+  assert(entry, 'Unexpected Debian member type, owner or listing: ' + line);
+  const [, mode, , archivePath] = entry;
+  // Tauri stores paths relative to the data directory with no dot prefix.
+  // Some other Debian tools print the same name as "./usr/...".
+  let name = archivePath.replace(/^\.\//, '');
+  if (mode[0] === 'd') name = name.replace(/\/$/, '');
+  if (mode[0] === 'd' && (archivePath === './' || archivePath === '.')) continue;
+  assert(name.split('/').every(part => part && part !== '.' && part !== '..'),
+    'Refusing a noncanonical Debian member: ' + line);
+  assert(mode[5] !== 'w' && mode[8] !== 'w', 'Group- or world-writable Debian member: ' + line);
+  assert(!members.has(name), 'Duplicate normalized Debian member: ' + line);
+  members.set(name, { mode, line });
 }
-required('./usr/bin/' + debName, true);
-required('./usr/share/applications/' + config.productName + '.desktop');
+const packageRoot = 'usr/lib/' + config.productName + '/p5';
+function required(name, executable = false) {
+  const member = members.get(name);
+  assert(member && member.mode[0] === '-' && (!executable || member.mode[3] === 'x'),
+    'Missing or invalid Debian file: ' + name + ' (observed ' + (member?.line ?? 'no matching member') + ')');
+}
+required('usr/bin/' + debName, true);
+required('usr/share/applications/' + config.productName + '.desktop');
 required(packageRoot + '/tesseract-candidate-sidecar', true);
 required(packageRoot + '/node/node', true);
 for (const rel of kept) required(packageRoot + '/' + rel);
-assert(!listing.some(x => x.endsWith(' ./usr/bin/tesseract-sidecar')), 'Generic sidecar leaked into /usr/bin');
+assert(!members.has('usr/bin/tesseract-sidecar'), 'Generic sidecar leaked into /usr/bin');
 
 const bytes = (await fs.stat(artifact)).size;
 const hash = await sha256(artifact);
