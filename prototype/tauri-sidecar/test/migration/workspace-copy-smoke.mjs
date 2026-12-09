@@ -8,6 +8,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { buildLegacyProbe, exerciseLegacyProbe } from "./legacy-rc3.mjs";
+assert(process.argv.slice(2).every(arg => arg === "--legacy-rc3"), "Only a synthetic legacy RC3 rehearsal may be requested");
 
 const resources = path.resolve(import.meta.dirname, '../../src-tauri/staged');
 const win = process.platform === 'win32';
@@ -166,5 +168,24 @@ try {
   await proveEqual(candidate,savedLatest);
   assert.ok(inspect(savedLatest).attempts.some(r=>r.attempt_id===newAttempt));
   assert.ok(inspect(old).attempts.some(r=>r.attempt_id==='prior-answer'));
+  if(process.argv.includes('--legacy-rc3')){
+    const entry=await buildLegacyProbe(root);
+    for(const [dir,expectNew] of [[old,false],[savedLatest,true]]){
+      const before=await state(dir);
+      const profile=await fs.mkdtemp(path.join(root,'RC3 profile '));
+      await exerciseLegacyProbe({root,entry,profile,dir,runtime},async read=>{
+        assert.deepEqual((await read('classroom/published/net-demo')).bundle,JSON.parse(current.body));
+        const progress=await read('classroom/published/net-demo/progress?revision='+current.revision_id);
+        // listProgress exposes the latest answer for a question. Its prior
+        // revision row must still exist, although it is superseded in this view.
+        assert.ok(progress.some(r=>r.attempt_id===(expectNew?newAttempt:'prior-answer')));
+        assert.equal(progress.some(r=>r.attempt_id===newAttempt),expectNew);
+        assert.ok(inspect(dir).attempts.some(r=>r.attempt_id==='prior-answer'));
+        assert.match(JSON.stringify(await read('notes/first-note')),/บันทึกจำลอง/);
+      });
+      assert.deepEqual(await state(dir),before,'Legacy preview changed workspace bytes or contents');
+    }
+    console.log('PASS: pinned RC3 server reopened untouched original and separate post-upgrade recovery, including the new quiz response, without modifying either.');
+  }
   console.log('PASS: frozen RC3 workspace, whole-tree offline copy + negative controls, staged app reads courses/drafts/note/progress, persists new attempt after restart, separate old/new recovery snapshots.');
 } finally { await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150}); }

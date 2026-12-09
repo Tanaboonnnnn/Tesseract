@@ -67,6 +67,12 @@ jobs:
       - name: Preserve legacy courses on a disposable workspace copy
         if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         run: node prototype/tauri-sidecar/test/migration/workspace-copy-smoke.mjs
+      - name: Reopen both recovery snapshots with the original RC3 server
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        shell: bash
+        run: |
+          git fetch --depth=1 origin tag v0.6.8-rc.3
+          node prototype/tauri-sidecar/test/migration/workspace-copy-smoke.mjs --legacy-rc3
       - name: Owned-process cleanup and stdio
         if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         shell: bash

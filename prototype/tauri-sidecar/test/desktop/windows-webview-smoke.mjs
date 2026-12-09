@@ -16,6 +16,16 @@ assert.equal(process.platform,'win32','Requires Windows WebView2');
 const exe = fileURLToPath(new URL('../../src-tauri/target/debug/tesseract-prototype.exe',import.meta.url));
 const exec = promisify(execFile);
 const powershell = path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+// Standard CI uses Windows Server. Select this strict gate only on a
+// disposable Windows 11 Desktop test host; CPU architecture is native, not emulation.
+if(process.env.TESSERACT_QA_REQUIRE_WIN11_X64==='1'){
+  const script="$ErrorActionPreference='Stop'; $o=Get-CimInstance Win32_OperatingSystem; $p=Get-CimInstance Win32_Processor; [pscustomobject]@{product=[int]$o.ProductType;build=[int]$o.BuildNumber;architecture=@($p|ForEach-Object{[int]$_.Architecture})}|ConvertTo-Json -Compress";
+  const info=JSON.parse((await exec(powershell,['-NoProfile','-NonInteractive','-Command',script],{timeout:15000,windowsHide:true})).stdout);
+  assert.equal(info.product,1,'Windows Server is not Windows 11 Desktop');
+  assert(info.build>=22000,'Windows 11 build is required');
+  assert(Array.isArray(info.architecture)&&info.architecture.length&&info.architecture.every(x=>x===9),'Windows 11 native x64 hardware is required');
+  console.log('Verified Windows Desktop x64 OS build',info.build);
+}
 const scratch = await fs.mkdtemp(path.join(os.tmpdir(),'Tesseract WebView2 ไทย '));
 const data=path.join(scratch,'workspace'), profile=path.join(scratch,'profile');
 const empty=path.join(scratch,'empty-path'), temp=path.join(scratch,'tmp');
