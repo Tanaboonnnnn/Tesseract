@@ -60,6 +60,40 @@ function snapshotRelation(baseline, oldCurrent, newCurrent) {
 }
 async function state(dir) { return { rows: inspect(dir), files: await tree(dir) }; }
 
+// Private fixture-only rehearsal: no caller-supplied workspaces or concurrent
+// users of the staging parent. This catches visible changes, not all live-copy
+// races (e.g. writes that are later undone). Real migration still needs quiescence.
+async function verifiedFixtureCopy(from,to,afterCopy=async()=>{}) {
+  const base=await fs.realpath(root);
+  const source=await fs.realpath(from);
+  const parent=await fs.realpath(path.dirname(to));
+  const target=path.join(parent,path.basename(to));
+  function inside(dir, child) {
+    const rel=path.relative(dir,child);
+    return rel===''||(!path.isAbsolute(rel)&&rel.split(path.sep)[0]!=='..');
+  }
+  assert(inside(base,source)&&source!==base&&inside(base,target)&&!inside(source,target)&&!inside(target,source),
+    'Non-overlapping private fixture paths required');
+  async function absent() {
+    try { await fs.lstat(target); } catch(e) { if(e.code==='ENOENT')return; throw e; }
+    throw Error('Snapshot destination already exists');
+  }
+  await absent();
+  const before=await state(source);
+  const stage=await fs.mkdtemp(path.join(parent,'.verified-snapshot-'));
+  const copy=path.join(stage,'workspace');
+  try {
+    await fs.cp(source,copy,{recursive:true,errorOnExist:true,force:false});
+    await afterCopy(copy);
+    assert.deepEqual(await state(source),before,'Source changed during snapshot');
+    assert.deepEqual(await state(copy),before,'Snapshot copy failed verification');
+    await absent();
+    await fs.rename(copy,target);
+    return before;
+  } finally { await fs.rm(stage,{recursive:true,force:true,maxRetries:5}); }
+}
+
+
 async function exerciseStagedSidecar(dir, operation) {
   const reserve = createServer();
   await new Promise((resolve,reject) => { reserve.once('error',reject); reserve.listen(0,'127.0.0.1',resolve); });
@@ -118,7 +152,39 @@ try {
   assert.ok(original.rows.journal.length >= 5);
 
   // No writers exist: this test seeded and closed the only DB in its private temp directory.
-  await fs.cp(old, candidate,{recursive:true,errorOnExist:true,force:false});
+  await verifiedFixtureCopy(old,candidate);
+  await proveEqual(old,candidate);
+
+  const raceSource=path.join(root,'source changed mid-copy');
+  const raceTarget=path.join(root,'must not publish changed source');
+  await fs.cp(old,raceSource,{recursive:true,errorOnExist:true,force:false});
+  await assert.rejects(verifiedFixtureCopy(raceSource,raceTarget,async()=>{
+    // Same length, different content, so a count/size-only check would miss it.
+    await fs.writeFile(path.join(raceSource,'attachments/แผนภาพ.bin'),Buffer.from([0xff,0x00,0x12]));
+  }),/Source changed during snapshot/);
+  await assert.rejects(fs.lstat(raceTarget),{code:"ENOENT"});
+  const badTarget=path.join(root,'must not publish altered copy');
+  await assert.rejects(verifiedFixtureCopy(old,badTarget,async copied=>{
+    await fs.writeFile(path.join(copied,'attachments/แผนภาพ.bin'),Buffer.from([0xff,0x00,0x12]));
+  }),/Snapshot copy failed verification/);
+  await assert.rejects(fs.lstat(badTarget),{code:"ENOENT"});
+  await assert.rejects(verifiedFixtureCopy(old,candidate),/destination already exists/);
+  const contender=path.join(root,'destination appears during copy');
+  const marker=path.join(contender,'keep.txt');
+  await assert.rejects(verifiedFixtureCopy(old,contender,async()=>{
+    await fs.mkdir(contender);
+    await fs.writeFile(marker,'Unrelated owner data');
+  }),/destination already exists/);
+  assert.deepEqual(await fs.readdir(contender),['keep.txt']);
+  assert.equal(await fs.readFile(marker,'utf8'),'Unrelated owner data');
+  await assert.rejects(verifiedFixtureCopy(old,path.join(old,'nested clone')),/Non-overlapping/);
+  const alias=path.join(root,'alias to original');
+  await fs.symlink(old,alias,win?'junction':'dir');
+  try {
+    await assert.rejects(verifiedFixtureCopy(old,path.join(alias,'nested via alias')),/Non-overlapping/);
+    await assert.rejects(fs.lstat(path.join(old,'nested via alias')),{code:"ENOENT"});
+  } finally { await fs.unlink(alias); }
+  assert(!(await fs.readdir(root)).some(name=>name.startsWith('.verified-snapshot-')));
   await proveEqual(old,candidate);
   // Adversarial controls: same item count with an altered unpublished revision title; missing DB; non-DB file mismatch.
   const damaged = path.join(root,'damaged copy');
@@ -168,7 +234,7 @@ try {
   assert.deepEqual(await state(old),original,'original workspace must remain untouched');
   // Explicitly prove recovery of BOTH histories while retaining the current active workspace.
   const savedLatest=path.join(root,'recovery after new work');
-  await fs.cp(candidate,savedLatest,{recursive:true,errorOnExist:true,force:false});
+  await verifiedFixtureCopy(candidate,savedLatest);
   await proveEqual(candidate,savedLatest);
   assert.ok(inspect(savedLatest).attempts.some(r=>r.attempt_id===newAttempt));
   assert.ok(inspect(old).attempts.some(r=>r.attempt_id==='prior-answer'));
@@ -228,5 +294,5 @@ try {
     }
     console.log('PASS: pinned RC3 server read disposable clones of both recovery snapshots, including the new quiz response, without modifying the clones.');
   }
-  console.log('PASS: frozen RC3 workspace, whole-tree offline copy + negative controls, staged app reads courses/drafts/note/progress, persists new attempt after restart, separate old/new recovery snapshots, and dual-write divergence classified without overwriting either.');
+  console.log('PASS: frozen RC3 workspace, whole-tree offline copy + source-mutation, damaged copy, overlap and existing-target negative controls, staged app reads courses/drafts/note/progress, persists new attempt after restart, separate old/new recovery snapshots, and dual-write divergence classified without overwriting either.');
 } finally { await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150}); }
