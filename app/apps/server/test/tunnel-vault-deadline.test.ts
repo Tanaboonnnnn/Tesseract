@@ -27,6 +27,11 @@ it.runIf(["win32", "linux"].includes(process.platform)).each([
     const save = () => desktopTunnelVault(dir).save("fixture", secret);
     expect(save).toThrow(new Error(expected));
     expect(runHelper).toHaveBeenCalledTimes(1);
+    expect(runHelper.mock.calls[0]?.[2]).toMatchObject({
+      timeout: process.platform === "win32" ? 12_000 : 4_000,
+      windowsHide: true,
+      maxBuffer: 16_384,
+    });
     expect(readdirSync(dir)).toEqual([]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

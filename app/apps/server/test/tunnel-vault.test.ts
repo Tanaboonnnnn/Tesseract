@@ -20,4 +20,4 @@ it.runIf(process.platform === "win32")("protects a synthetic key with CurrentUse
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-}, 20_000);
+}, 45_000);

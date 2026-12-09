@@ -16,8 +16,12 @@ const winScript = (encrypt: boolean) =>
     ? '$bytes=[Text.Encoding]::UTF8.GetBytes($value); [Console]::Out.Write([Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Protect($bytes,$null,$scope)))'
     : '$bytes=[Convert]::FromBase64String($value); [Console]::Out.Write([Text.Encoding]::UTF8.GetString([System.Security.Cryptography.ProtectedData]::Unprotect($bytes,$null,$scope)))');
 
-function run(command: string, args: string[], input?: string): string {
-  const res = spawnSync(command, args, { input, encoding: "utf8", windowsHide: true, timeout: 4_000, maxBuffer: 16_384 });
+const defaultHelperTimeoutMs = 4_000;
+// Cold PowerShell + LoadAssembly + CurrentUser DPAPI can take more than four
+// seconds on Windows. Keep a hard per-call deadline without retrying a write.
+const windowsDpapiTimeoutMs = 12_000;
+function run(command: string, args: string[], input?: string, timeout = defaultHelperTimeoutMs): string {
+  const res = spawnSync(command, args, { input, encoding: "utf8", windowsHide: true, timeout, maxBuffer: 16_384 });
   // Do not expose subprocess errors or stdout/stderr on failure; they may contain secret-bearing text.
   if ((res.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
     throw new Error("The operating system credential store timed out. Try again.");
@@ -30,7 +34,7 @@ export function desktopTunnelVault(dir: string, purpose: "tunnel" | "local-mcp" 
   const platform = process.platform;
   const windows = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const ps = (encrypt: boolean, value: string) =>
-    run(windows, ["-NoProfile", "-NonInteractive", "-Command", winScript(encrypt)], value);
+    run(windows, ["-NoProfile", "-NonInteractive", "-Command", winScript(encrypt)], value, windowsDpapiTimeoutMs);
   const attributes = (slot: string) => ["application", "tesseract", "purpose", "openai-tunnel", "slot", slot];
   const file = (slot: string) => join(dir, `${purpose}-key-${slot}.dpapi`);
 

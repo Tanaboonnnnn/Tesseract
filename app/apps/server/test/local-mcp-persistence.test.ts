@@ -78,4 +78,4 @@ it.runIf(process.platform === "win32")("does not transfer a saved URL to an upgr
     await Promise.all([older.close(),copied?.close(),samePath?.close()]);
     rmSync(dir,{recursive:true,force:true});
   }
-},20_000);
+},45_000);
