@@ -11,7 +11,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, networkInterfaces } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { desktopIdentity } from "../../../scripts/desktop-identity.ts";
 import { serve } from "@hono/node-server";
 import { Store } from "@tesseract/core";
@@ -61,6 +61,12 @@ const dataDir = arg("--data");
 if (preview && (!dataDir || dataDir.startsWith("--") || ["--lan", "--desktop", "--allow-host", "--reset-token"].some(flag))) {
   throw new Error("Restore preview requires explicit --data and loopback only");
 }
+const supervised = process.env.TESSERACT_SUPERVISED === "1";
+const webOverride = process.env.TESSERACT_WEB_DIR;
+if (webOverride !== undefined && (!isAbsolute(webOverride) || !existsSync(join(webOverride, "index.html")))) {
+  throw new Error("TESSERACT_WEB_DIR must be an absolute built web directory containing index.html");
+}
+const webDir = webOverride ?? resolve(import.meta.dirname, "../../web/dist");
 const store = new Store({ agent: "web-ui", dataDir, gitCommit: !preview && process.env.BRAIN_GIT_COMMIT === "1" });
 
 // Google Calendar: syncs at start and every 15 min while running (once connected).
@@ -92,9 +98,14 @@ const phone = flag("--desktop")
     })
   : undefined;
 
-const webDir = resolve(import.meta.dirname, "../../web/dist");
-const desktop = !preview && flag("--desktop") && process.argv[1] && existsSync(join(webDir,"index.html"))
+const desktopBase = !preview && flag("--desktop") && process.argv[1] && existsSync(join(webDir,"index.html"))
   ? desktopIdentity(process.argv[1], webDir, store.dataDir) : undefined;
+// A prototype shell must positively identify its own freshly started listener.
+const launchId = supervised ? process.env.TESSERACT_LAUNCH_ID : undefined;
+if (launchId !== undefined && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(launchId)) {
+  throw new Error("Invalid prototype launch ID");
+}
+const desktop = desktopBase && (launchId === undefined ? desktopBase : { ...desktopBase, launchId });
 
 function buildApp() {
   return createApp(store, {
@@ -120,7 +131,23 @@ function buildApp() {
 }
 let app = buildApp();
 process.on("exit", () => remote?.dispose());
-for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => process.exit(0));
+let closing = false;
+async function shutdown() {
+  if (closing) return;
+  closing = true;
+  // A remote client may keep a connection open. Never wait forever to release our own ports.
+  const deadline = setTimeout(() => process.exit(1), 2500);
+  try {
+    const drained = new Promise<void>((done) => server.close(() => done()));
+    // close() preserves remembered links; stop() and Gemini disconnect() change saved settings.
+    await Promise.all([drained, localMcp?.close()]);
+    process.exit(0);
+  } catch (error) {
+    console.error("Sidecar shutdown failed:", error);
+    process.exit(1);
+  } finally { clearTimeout(deadline); }
+}
+for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => { void shutdown(); });
 
 // --idle-exit <minutes>: quit after this long without requests (desktop launcher restarts it).
 // An open app window pings /api/session every few minutes, so this only fires once it is closed.
@@ -131,7 +158,7 @@ if (idleMinutes > 0) {
     // While remote access is on, ChatGPT needs this server even with the window closed.
     if (Date.now() - lastRequest > idleMinutes * 60_000 && !remote?.state().on && !localMcp?.state().on && !gemini?.running()) {
       console.log(`Idle for ${idleMinutes} min, exiting.`);
-      process.exit(0);
+      void shutdown();
     }
   }, 30_000).unref();
 }
@@ -155,14 +182,31 @@ function listen() {
   return s as typeof s & { closeAllConnections?: () => void };
 }
 let server = listen();
-server.once("listening", () => { void localMcp?.restore(); void gemini?.restore(); });
+server.once("listening", () => { if (!closing) { void localMcp?.restore(); void gemini?.restore(); } });
+if (supervised) {
+  // This pipe belongs to the GUI server only; external MCP clients own their own stdio.
+  let line = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk: string) => {
+    for (const c of chunk) {
+      if (c === "\n") {
+        if (line === "QUIT" || line === "QUIT\r") void shutdown();
+        line = "";
+      } else if (line.length < 6) line += c;
+    }
+  });
+  process.stdin.once("end", () => { void shutdown(); });
+  process.stdin.once("error", () => { void shutdown(); });
+}
 
 /** Phone switch: rebuild the app for the new mode and listen again on the new address — no process restart. */
 function relisten(lan: boolean) {
+  if (closing) return;
   setMode(lan);
   app = buildApp();
   const old = server;
   old.close(() => {
+    if (closing) return;
     server = listen();
     server.on("error", (e) => {
       // e.g. the LAN address can't be bound: fall back to this computer only, so the app keeps working

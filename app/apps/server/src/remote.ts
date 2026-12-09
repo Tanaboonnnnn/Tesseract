@@ -14,7 +14,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { BrainError } from "@tesseract/core";
 import { desktopTunnelVault, type TunnelVault } from "./tunnel-vault.ts";
 import { homedir, constants as osConstants, setPriority } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
 export const REMOTE_HOURS = [1, 8, 24] as const;
 
@@ -64,6 +64,11 @@ const PROBLEMS: [RegExp, string][] = [
 export function remoteControl(options: RemoteOptions = {}): RemoteControl {
   const dir = options.dir ?? join(homedir(), ".tesseract");
   const appDir = options.appDir ?? resolve(import.meta.dirname, "../../..");
+  const bundledEntry = process.env.TESSERACT_MCP_ENTRY;
+  if (bundledEntry !== undefined && (!isAbsolute(bundledEntry) || /["\r\n]/.test(bundledEntry))) {
+    throw new Error("MCP entry override must be an absolute path without quotes or newlines");
+  }
+  const mcpEntry = bundledEntry ?? join(appDir, "apps", "mcp", "src", "main.ts");
   const spawn = options.spawn ?? defaultSpawn;
   const now = options.now ?? Date.now;
   const vault = options.vault ?? desktopTunnelVault(dir);
@@ -202,7 +207,7 @@ export function remoteControl(options: RemoteOptions = {}): RemoteControl {
       error = null;
       // The MCP server the tunnel starts: this repo's server, least-privilege profile, its own agent name.
       const cleanup = protectedKey ? ` --import data:text/javascript,delete%20process.env.${envKey}` : "";
-      const mcp = `"${fwd(process.execPath)}"${cleanup} "${fwd(join(appDir, "apps", "mcp", "src", "main.ts"))}" --agent remote-chatgpt --profile remote`;
+      const mcp = `"${fwd(process.execPath)}"${cleanup} "${fwd(mcpEntry)}" --agent remote-chatgpt --profile remote`;
       let healthPath: string | undefined;
       if (protectedKey) {
         try {

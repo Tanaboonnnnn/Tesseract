@@ -192,6 +192,22 @@ describe("protected tunnel setup", () => {
   });
 });
 
+it("uses an absolute packaged MCP entry without changing the remote profile", () => {
+  const entry = join(tmpdir(), "ชุดทดสอบ with spaces", "mcp-stdio.mjs");
+  vi.stubEnv("TESSERACT_MCP_ENTRY", entry);
+  try {
+    const {remote, calls} = setup();
+    expect(remote.start(1).on).toBe(true);
+    const args = calls[0]!.args;
+    expect(args[args.indexOf("--mcp.command") + 1]).toContain(
+      `"${entry.replaceAll("\\", "/")}" --agent remote-chatgpt --profile remote`,
+    );
+    remote.dispose();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 it("forwards the resolved workspace separately from the MCP command", () => {
   const {remote, calls, dir} = setup();
   expect(remote.start(1).on).toBe(true);

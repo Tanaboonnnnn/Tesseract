@@ -1,0 +1,524 @@
+// Prototype only. Browser JS never receives shell or process permissions.
+use sha2::{Digest, Sha256};
+use std::{
+    error::Error,
+    fs,
+    net::{Ipv4Addr, TcpListener},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+struct Lease {
+    child: Child,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take()); // EOF: supervisor performs owned-tree shutdown
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        // This handle is exclusively ours. The launcher's guardian/job owns its descendants.
+        if let Err(e) = self.child.kill() {
+            eprintln!("Owned supervisor termination: {e}");
+        }
+        if let Err(e) = self.child.wait() {
+            eprintln!("Could not reap owned supervisor: {e}");
+        }
+    }
+}
+struct Session {
+    lease: Arc<Mutex<Option<Lease>>>,
+    _temp: tempfile::TempDir,
+}
+
+#[derive(Default)]
+struct Opts {
+    data: Option<PathBuf>,
+    profile: Option<PathBuf>,
+    port: Option<u16>,
+    opacity: Option<u8>,
+}
+fn opts() -> Result<Opts> {
+    let mut o = Opts::default();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(k) = args.next() {
+        let v = args.next().ok_or("missing option argument")?;
+        match k.to_str() {
+            Some("--profile-dir") => o.profile = Some(v.into()),
+            Some("--data") => o.data = Some(v.into()),
+            Some("--port") => o.port = Some(v.to_str().ok_or("invalid port")?.parse()?),
+            Some("--opacity") => o.opacity = Some(v.to_str().ok_or("invalid opacity")?.parse()?),
+            _ => return Err("unknown argument".into()),
+        }
+    }
+    if o.port == Some(0) || matches!(o.opacity, Some(0 | 101..=255)) {
+        return Err("invalid port or opacity".into());
+    }
+    Ok(o)
+}
+// Resolve even non-existent fixture paths without making or marking them.
+fn prospective(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err("Prototype fixtures must use absolute paths".into());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Do not use .. in a fixture path".into());
+    }
+    if path.exists() {
+        return Ok(dunce::canonicalize(path)?);
+    }
+    let parent = path.parent().ok_or("invalid fixture path")?;
+    Ok(prospective(parent)?.join(path.file_name().ok_or("missing directory name")?))
+}
+fn distinct_fixtures(data: &Path, profile: &Path) -> Result<()> {
+    let d = prospective(data)?;
+    let p = prospective(profile)?;
+    #[cfg(windows)]
+    let (d, p) = (
+        PathBuf::from(d.to_str().ok_or("non-UTF8 path")?.to_lowercase()),
+        PathBuf::from(p.to_str().ok_or("non-UTF8 path")?.to_lowercase()),
+    );
+    if d.starts_with(&p) || p.starts_with(&d) {
+        return Err("Workspace and profile must not overlap".into());
+    }
+    Ok(())
+}
+fn fixture_dir(input: &Path, marker_name: &str) -> Result<PathBuf> {
+    if !input.is_absolute() {
+        return Err("Prototype fixture path must be absolute".into());
+    }
+    fs::create_dir_all(input)?;
+    let path = dunce::canonicalize(input)?;
+    if path.parent().is_none()
+        || ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .filter_map(|p| dunce::canonicalize(p).ok())
+            .any(|p| p == path)
+    {
+        return Err("Refusing system root or actual user profile".into());
+    }
+    let marker = path.join(marker_name);
+    if !fs::symlink_metadata(&marker)
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
+        if fs::read_dir(&path)?.next().is_some() {
+            return Err(format!(
+                "Refusing non-empty directory without test fixture marker {marker_name}"
+            )
+            .into());
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(marker)?;
+    }
+    Ok(path)
+}
+fn hash_build(root: &Path) -> Result<String> {
+    let mut h = Sha256::new();
+    for rel in ["backend/server.mjs", "web/index.html"] {
+        let b = fs::read(root.join(rel))?;
+        h.update(format!("{}:", b.len()));
+        h.update(b);
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
+fn owned_session(v: &serde_json::Value, build: &str, ws: &str, id: &str) -> bool {
+    let d = &v["desktop"];
+    v["app"] == "tesseract"
+        && v["ok"] == true
+        && v["local"] == true
+        && d["version"] == env!("CARGO_PKG_VERSION")
+        && d["build"] == build
+        && d["workspace"] == ws
+        && d["launchId"] == id
+}
+fn allowed_popup(url: &tauri::Url) -> bool {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    if matches!(
+        (url.host_str(), url.path()),
+        (Some("gemini.google.com"), "/customize/connectors")
+            | (
+                Some("platform.openai.com"),
+                "/settings/organization/tunnels"
+            )
+            | (Some("github.com"), "/openai/tunnel-client/releases/latest")
+    ) {
+        return url.query().is_none();
+    }
+    if (url.host_str(), url.path()) != (Some("accounts.google.com"), "/o/oauth2/v2/auth") {
+        return false;
+    }
+    let mut redirects = url.query_pairs().filter(|(k, _)| k == "redirect_uri");
+    let Some((_, target)) = redirects.next() else {
+        return false;
+    };
+    if redirects.next().is_some() {
+        return false;
+    }
+    let Ok(t) = tauri::Url::parse(&target) else {
+        return false;
+    };
+    t.scheme() == "http"
+        && t.host_str() == Some("127.0.0.1")
+        && t.port().is_some_and(|port| port != 0)
+        && t.path() == "/callback"
+        && t.query().is_none()
+        && t.fragment().is_none()
+        && t.username().is_empty()
+        && t.password().is_none()
+}
+
+fn system_browser(url: tauri::Url) {
+    // No process arguments or shell source are constructed from URL pieces.
+    thread::spawn(move || {
+        #[cfg(target_os = "linux")]
+        if !Command::new("/usr/bin/gio")
+            .arg("open")
+            .arg(url.as_str())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            eprintln!("Could not open the allowed destination in a browser");
+        }
+        #[cfg(windows)]
+        {
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(
+                    hwnd: isize,
+                    op: *const u16,
+                    file: *const u16,
+                    params: *const u16,
+                    dir: *const u16,
+                    show: i32,
+                ) -> isize;
+            }
+            let target: Vec<_> = url.as_str().encode_utf16().chain(Some(0)).collect();
+            let open: Vec<_> = "open".encode_utf16().chain(Some(0)).collect();
+            let result = unsafe {
+                ShellExecuteW(
+                    0,
+                    open.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                )
+            };
+            if result <= 32 {
+                eprintln!("Could not open the allowed destination in a browser");
+            }
+        }
+    });
+}
+
+fn run() -> Result<()> {
+    let o = opts()?;
+    let port = o.port.unwrap_or(4320);
+    let app = tauri::Builder::default()
+        .setup(move |app| {
+            let t = Instant::now();
+            let temporary = tempfile::Builder::new()
+                .prefix("Tesseract prototype ")
+                .tempdir()?;
+            let default_data = temporary.path().join("workspace");
+            let data = if let Some(p) = o.data.as_ref() {
+                p.as_path()
+            } else {
+                default_data.as_path()
+            };
+            let default_profile = temporary.path().join("home");
+            let prospective_profile = o.profile.as_deref().unwrap_or(default_profile.as_path());
+            distinct_fixtures(data, prospective_profile)?;
+            let data = fixture_dir(data, ".tesseract-prototype-workspace")?;
+            let ws = data.to_str().ok_or("non-UTF-8 workspace path")?;
+            let key = if cfg!(windows) {
+                ws.to_lowercase()
+            } else {
+                ws.to_owned()
+            };
+            let ws_hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+            let resources = app.path().resource_dir()?.join("p5");
+            #[cfg(debug_assertions)]
+            let resources = if !resources.is_dir() {
+                std::env::current_exe()?
+                    .parent()
+                    .ok_or("no executable directory")?
+                    .join("p5")
+            } else {
+                resources
+            };
+            let resources = dunce::canonicalize(resources)?;
+            let build = hash_build(&resources)?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let sibling = std::env::current_exe()?
+                .parent()
+                .ok_or("no executable directory")?
+                .join(format!("tesseract-sidecar{}", std::env::consts::EXE_SUFFIX));
+            // Fail closed if *anything* is listening. Never adopt or terminate by port.
+            let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+                .map_err(|e| format!("Loopback port {port} unavailable: {e}"))?;
+            drop(reservation);
+            let mut cmd = Command::new(sibling);
+            cmd.env_clear();
+            for k in [
+                "PATH",
+                "SystemRoot",
+                "WINDIR",
+                "COMSPEC",
+                "PATHEXT",
+                "LANG",
+                "LC_ALL",
+                "TZ",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+            ] {
+                if let Some(v) = std::env::var_os(k) {
+                    cmd.env(k, v);
+                }
+            }
+            cmd.arg("server")
+                .arg("--resources")
+                .arg(resources)
+                .arg("--data")
+                .arg(&data)
+                .arg("--port")
+                .arg(port.to_string())
+                .env("TESSERACT_LAUNCH_ID", &id)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // In the proof, discovery of the real user's CLI profiles/tokens is never needed.
+            let home = if let Some(input) = o.profile.as_ref() {
+                fixture_dir(input, ".tesseract-prototype-profile")?
+            } else {
+                temporary.path().join("home")
+            };
+            for (key, rel) in [
+                ("HOME", ""),
+                ("USERPROFILE", ""),
+                ("APPDATA", "roaming"),
+                ("LOCALAPPDATA", "local"),
+                ("XDG_CONFIG_HOME", "config"),
+                ("XDG_DATA_HOME", "share"),
+                ("XDG_CACHE_HOME", "cache"),
+                ("XDG_STATE_HOME", "state"),
+            ] {
+                let dir = home.join(rel);
+                fs::create_dir_all(&dir)?;
+                cmd.env(key, dir);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            let mut lease = Lease {
+                child: cmd.spawn()?,
+            };
+            let agent = ureq::AgentBuilder::new()
+                .try_proxy_from_env(false)
+                .redirects(0)
+                .timeout(Duration::from_millis(700))
+                .build();
+            let origin = format!("http://127.0.0.1:{port}");
+            loop {
+                if let Some(s) = lease.child.try_wait()? {
+                    return Err(format!("Supervisor exited before readiness: {s}").into());
+                }
+                if let Ok(r) = agent.get(&format!("{origin}/api/session")).call() {
+                    use std::io::Read;
+                    let v: serde_json::Value =
+                        serde_json::from_reader(r.into_reader().take(65536))?;
+                    if !owned_session(&v, &build, &ws_hash, &id) {
+                        return Err(
+                            "Refusing unverified build, workspace or launcher session".into()
+                        );
+                    }
+                    break;
+                }
+                if t.elapsed() > Duration::from_secs(25) {
+                    return Err("Timed out waiting for verified /api/session".into());
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            eprintln!("verified_session_ms={}", t.elapsed().as_millis());
+            let url: tauri::Url = origin.parse()?;
+            let expected = url.origin();
+            let owner = Arc::new(Mutex::new(Some(lease)));
+            let nav_owner = owner.clone();
+            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+                .title("Tesseract Prototype")
+                .inner_size(1200., 800.)
+                .data_directory(temporary.path().join("webview-profile"))
+                .on_navigation(move |u| {
+                    u.origin() == expected
+                        && u.username().is_empty()
+                        && u.password().is_none()
+                        && nav_owner
+                            .lock()
+                            .ok()
+                            .and_then(|mut guard| {
+                                guard
+                                    .as_mut()
+                                    .map(|lease| matches!(lease.child.try_wait(), Ok(None)))
+                            })
+                            .unwrap_or(false)
+                })
+                .on_new_window(move |url, _| {
+                    if allowed_popup(&url) {
+                        system_browser(url);
+                    }
+                    tauri::webview::NewWindowResponse::Deny
+                })
+                .build()?;
+            if let Some(level) = o.opacity {
+                opacity(&window, level)?;
+            }
+            app.manage(Session {
+                lease: owner,
+                _temp: temporary,
+            });
+            let handle = app.handle().clone();
+            thread::spawn(move || loop {
+                thread::sleep(Duration::from_millis(100));
+                let Some(session) = handle.try_state::<Session>() else {
+                    return;
+                };
+                let dead = match session.lease.lock() {
+                    Ok(mut guard) => match guard.as_mut() {
+                        Some(lease) => !matches!(lease.child.try_wait(), Ok(None)),
+                        None => return,
+                    },
+                    Err(_) => true,
+                };
+                if dead {
+                    handle.exit(1);
+                    return;
+                }
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())?;
+    app.run(|h, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(s) = h.try_state::<Session>() {
+                if let Ok(mut l) = s.lease.lock() {
+                    drop(l.take());
+                }
+            }
+        }
+    });
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+fn opacity(w: &tauri::WebviewWindow, pct: u8) -> Result<()> {
+    use gtk::prelude::WidgetExt;
+    w.gtk_window()?.set_opacity(f64::from(pct) / 100.);
+    Ok(())
+}
+#[cfg(windows)]
+fn opacity(w: &tauri::WebviewWindow, pct: u8) -> Result<()> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(h: isize, i: i32) -> isize;
+        fn SetWindowLongPtrW(h: isize, i: i32, v: isize) -> isize;
+        fn SetLayeredWindowAttributes(h: isize, c: u32, a: u8, f: u32) -> i32;
+    }
+    let h = w.hwnd()?.0 as isize;
+    unsafe {
+        let style = GetWindowLongPtrW(h, -20);
+        SetWindowLongPtrW(h, -20, style | 0x80000);
+        if SetLayeredWindowAttributes(h, 0, ((u16::from(pct) * 255 + 50) / 100) as u8, 2) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+#[cfg(not(any(windows, target_os = "linux")))]
+fn opacity(_: &tauri::WebviewWindow, _: u8) -> Result<()> {
+    Err("unsupported platform".into())
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("Tesseract prototype: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn popup_allowlist_rejects_arbitrary_handoffs() {
+        let is_allowed = |s| allowed_popup(&tauri::Url::parse(s).unwrap());
+        assert!(is_allowed("https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http%3A%2F%2F127.0.0.1%3A52361%2Fcallback"));
+        assert!(is_allowed("https://gemini.google.com/customize/connectors"));
+        assert!(!is_allowed(
+            "https://gemini.google.com/customize/connectors?next=https://example.com/"
+        ));
+        assert!(!is_allowed("https://accounts.google.com.evil.invalid/o/oauth2/v2/auth?redirect_uri=http://127.0.0.1:10000/callback"));
+        assert!(!is_allowed("https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http://example.com:10000/callback"));
+        assert!(!is_allowed("https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http://127.0.0.1:10000/callback&redirect_uri=http://example.com/callback"));
+        assert!(!is_allowed("https://accounts.google.com:444/o/oauth2/v2/auth?redirect_uri=http://127.0.0.1:10000/callback"));
+    }
+    #[test]
+    fn rejects_overlaps_before_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("data");
+        let b = a.join("profile");
+        assert!(distinct_fixtures(&a, &a).is_err());
+        assert!(distinct_fixtures(&a, &b).is_err());
+        assert!(distinct_fixtures(&b, &a).is_err());
+        assert!(distinct_fixtures(&a, &tmp.path().join("data-profile")).is_ok());
+        assert!(!a.exists());
+    }
+    #[test]
+    fn fixtures_refuse_unmarked_data() {
+        let p = tempfile::tempdir().unwrap();
+        fs::write(p.path().join("precious"), b"untouched").unwrap();
+        assert!(fixture_dir(p.path(), ".marker").is_err());
+        assert!(!p.path().join(".marker").exists());
+        let fresh = p.path().join("fixture");
+        assert!(fixture_dir(&fresh, ".marker").is_ok());
+        assert!(fixture_dir(&fresh, ".marker").is_ok());
+        assert!(fixture_dir(Path::new("relative"), ".marker").is_err());
+    }
+    #[test]
+    fn foreign_build_workspace_or_launch_is_rejected() {
+        let v = json!({"app":"tesseract","ok":true,"local":true,"desktop":{"version":env!("CARGO_PKG_VERSION"),"build":"B","workspace":"W","launchId":"L"}});
+        assert!(owned_session(&v, "B", "W", "L"));
+        for (b, w, id) in [("b", "W", "L"), ("B", "w", "L"), ("B", "W", "l")] {
+            assert!(!owned_session(&v, b, w, id));
+        }
+        let mut remote = v.clone();
+        remote["local"] = json!(false);
+        assert!(!owned_session(&remote, "B", "W", "L"));
+    }
+}

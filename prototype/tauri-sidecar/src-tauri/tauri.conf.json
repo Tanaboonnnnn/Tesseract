@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Tesseract Prototype",
+  "version": "0.6.8-rc.3",
+  "identifier": "dev.tesseract.prototype",
+  "build": {"frontendDist":"bootstrap"},
+  "app": {"windows":[], "withGlobalTauri":false, "security":{"capabilities":[]}},
+  "bundle": {"active":true,"externalBin":["binaries/tesseract-sidecar"],"resources":{"staged/":"p5/"},"icon":["icons/icon.png","icons/icon.ico"]}
+}

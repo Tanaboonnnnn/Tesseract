@@ -61,7 +61,7 @@ export interface AppOptions {
   allowedHosts: string[];
   /** Built web app (Vite dist). Served with SPA fallback when present. */
   webDir?: string;
-  desktop?: {version:string;build:string;workspace:string};
+  desktop?: {version:string;build:string;workspace:string;launchId?:string};
   /** Access token for devices other than this machine. Undefined = remote access off. */
   token?: string;
   /** Client address of a request. Injectable for tests. */

@@ -1,0 +1,7 @@
+/.cache/
+/src-tauri/.stage-*/
+/src-tauri/staged/
+/src-tauri/binaries/
+/src-tauri/target/
+/src-tauri/gen/
+/launcher/target/
