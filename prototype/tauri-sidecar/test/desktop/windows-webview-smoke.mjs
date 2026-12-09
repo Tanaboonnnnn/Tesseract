@@ -121,9 +121,30 @@ try {
     assert.equal(ws.protocol,'ws:');assert(['127.0.0.1','localhost'].includes(ws.hostname));assert.equal(ws.port,String(debugPort));
     assert.equal(ws.username+ws.password+ws.search+ws.hash,'');assert(ws.pathname.startsWith('/devtools/page/'));
     ws.hostname='127.0.0.1';cdp=await connectCdp(ws.href);
-    const identity=await cdp.execute(async()=>{
-      const r=await fetch('/api/session',{redirect:'error'});return (await r.json()).desktop?.launchId;
-    });
+    // Target discovery reports the requested URL before the renderer necessarily
+    // replaces its initial about:blank document. Check the live JS origin first.
+    const committed=await cdp.call('Page.navigate',{url:origin+'/'});
+    assert(!committed.errorText,committed.errorText);
+    let observed='no execution context';
+    await until('verified app document in leased WebView2',async()=>{
+      try {
+        const page=await cdp.execute(expected=>{
+          const same=location.origin===expected && document.location.origin===expected;
+          return {same,ready:document.readyState,protocol:location.protocol,hasRoot:!!document.getElementById('root')};
+        },origin);
+        observed=page.protocol+' '+page.ready+' root='+page.hasRoot;
+        return page.same&&page.ready==='complete'&&page.hasRoot;
+      } catch(e) {
+        if(/context|navigat/i.test(e.message))return false;
+        throw e;
+      }
+    },20000).catch(e=>{throw Error(e.message+'; renderer='+observed,{cause:e});});
+    const identity=await cdp.execute(async expected=>{
+      if(location.origin!==expected)throw Error('Lost the owned app document');
+      const r=await fetch(expected+'/api/session',{redirect:'error',signal:AbortSignal.timeout(3000)});
+      if(!r.ok)throw Error('Owned app session HTTP '+r.status);
+      return (await r.json()).desktop?.launchId;
+    },origin);
     assert.match(identity,/^[a-f0-9-]{36}$/i);
     assert.equal(identity,(await json(origin+'/api/session')).desktop.launchId);
     return identity;
