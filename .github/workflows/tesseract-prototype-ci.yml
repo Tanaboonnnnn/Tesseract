@@ -1,0 +1,79 @@
+name: Tesseract sidecar prototype
+on:
+  push:
+    branches: [prototype/tauri-v2-sidecar]
+permissions:
+  contents: read
+concurrency:
+  group: tesseract-sidecar-prototype
+  cancel-in-progress: true
+jobs:
+  verify:
+    name: ${{ matrix.os }} prototype
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+      - name: Install Ubuntu build and virtual display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth x11-utils dbus-x11
+      - name: Set up Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          rustc --version
+      - name: Workspace tests
+        working-directory: app
+        shell: bash
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+      - name: Build and stage portable runtime
+        run: node prototype/tauri-sidecar/stage.mjs
+      - name: Clean-PATH packaged backend
+        run: node prototype/tauri-sidecar/test/backend-smoke.mjs prototype/tauri-sidecar/src-tauri/staged
+      - name: Owned-process cleanup and stdio
+        shell: bash
+        run: |
+          root=prototype/tauri-sidecar/src-tauri
+          if [ "$RUNNER_OS" = Windows ]; then
+            python "$root/../launcher/smoke.py" "$root/binaries/tesseract-sidecar-x86_64-pc-windows-msvc.exe" "$root/staged/node/node.exe"
+          else
+            python3 "$root/../launcher/smoke.py" "$root/binaries/tesseract-sidecar-x86_64-unknown-linux-gnu" "$root/staged/node/node"
+          fi
+      - name: Build native debug shell and run shell unit tests
+        working-directory: prototype/tauri-sidecar/src-tauri
+        shell: bash
+        run: |
+          cargo build --locked
+          cargo test --locked
+      - name: Ubuntu native WebKit window and crash containment
+        if: runner.os == 'Linux'
+        run: xvfb-run -a dbus-run-session -- node prototype/tauri-sidecar/test/desktop/ubuntu-shell-smoke.mjs
+      - name: Scope of this run
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Prototype-only checks"
+            echo "- Windows uses a standard Windows Server runner, not Windows 11 desktop."
+            echo "- The Ubuntu window smoke is headless WebKitGTK under Xvfb, not GPU/ISO/opacity parity."
+            echo "- No installer, release, live credentials, or public Funnel tested."
+          } >> "$GITHUB_STEP_SUMMARY"
