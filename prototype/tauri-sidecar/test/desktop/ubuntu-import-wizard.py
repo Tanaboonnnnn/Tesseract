@@ -145,6 +145,101 @@ def drive(pid, mode, source=None, wal=None):
                     if child is not None: todo.append(child)
             return matches[0] if len(matches)==1 else None
 
+        def modal_snapshot(chooser, dlg, loc):
+            # Read-only diagnostics. Never dump accessible text, external windows,
+            # XIDs, screenshot pixels, environment values or filesystem paths.
+            from collections import deque
+            import re
+            view={}
+            try:
+                if chooser is None or window(CHOOSE,pid)!=chooser: return {'owned-modal':False}
+                view['owned-modal']=True
+                view['foreground']=int(run('xdotool','getactivewindow'))==int(chooser,16)
+                view['x-input-focus']=int(run('xdotool','getwindowfocus','-f'))==int(chooser,16)
+                props=run('xprop','-id',chooser,'_NET_WM_WINDOW_TYPE','_NET_WM_STATE','WM_TRANSIENT_FOR')
+                parent=re.search(r'WM_TRANSIENT_FOR.*# (0x[0-9a-fA-F]+)',props)
+                view['x11-dialog'] = '_NET_WM_WINDOW_TYPE_DIALOG' in props
+                view['x11-modal'] = '_NET_WM_STATE_MODAL' in props
+                view['x11-transient-for-setup'] = bool(parent and int(parent[1],16)==int(w,16))
+            except (sp.SubprocessError,ValueError): view['x11-query-unavailable']=True
+            if not view.get('owned-modal'): return view
+            if loc is not None:
+                try:
+                    txt=states(loc)
+                    count=Atspi.Text.get_n_selections(loc)
+                    n=min(4096,max(0,Atspi.Text.get_character_count(loc)))
+                    sel=Atspi.Text.get_selection(loc,0) if count==1 else None
+                    view['location-state']={
+                        'focused':txt.contains(S.FOCUSED), 'editable':txt.contains(S.EDITABLE),
+                        'showing':txt.contains(S.SHOWING), 'chars':n,
+                        'caret':min(4096,max(-1,Atspi.Text.get_caret_offset(loc))),
+                        'selections':min(8,max(-1,count)),
+                        'selected-directory-separator':bool(sel and sel.start_offset==len(s) and sel.end_offset==len(s)+1 and n==len(s)+1),
+                    }
+                except GLib.Error: view['location-state']='unavailable'
+            if dlg is None: return view
+            outer=dlg
+            ancestor=dlg
+            parents=[]
+            for _ in range(6):
+                ancestor=ancestor.get_parent()
+                if ancestor is None or ancestor.get_process_id()!=pid: break
+                role=ancestor.get_role()
+                if role in (R.APPLICATION,R.DESKTOP_FRAME): break
+                matched=role in (R.FILE_CHOOSER,R.DIALOG,R.FRAME,R.WINDOW) and ancestor.get_name()==CHOOSE
+                parents.append((role.value_nick,matched))
+                if matched: outer=ancestor
+            view['owned-ancestors']=parents
+            app=outer.get_application()
+            if app is not None and app.get_process_id()==pid and loc is not None:
+                popups=[]
+                for i in range(min(12,app.get_child_count())):
+                    candidate=app.get_child_at_index(i)
+                    if candidate is None or candidate==outer: continue
+                    for rel in (candidate.get_relation_set() or ())[:8]:
+                        if rel.get_relation_type()!=Atspi.RelationType.POPUP_FOR: continue
+                        if any(rel.get_target(j)==loc for j in range(min(8,rel.get_n_targets()))):
+                            st=states(candidate)
+                            popups.append((candidate.get_role().value_nick,st.contains(S.SHOWING),st.contains(S.ACTIVE)))
+                view['owned-location-popups']=popups
+            aliases={'choose folder':'choose-folder','open':'open','select':'select','select folder':'select-folder',
+                     'cancel':'cancel','location':'location','search':'search','home':'home'}
+            action_names={'click','press','activate','select','toggle','open','expand or contract','dismiss'}
+            flags=(S.FOCUSED,S.FOCUSABLE,S.VISIBLE,S.SHOWING,S.ENABLED,S.SENSITIVE,S.IS_DEFAULT,S.MODAL,S.ACTIVE,S.EDITABLE,S.SELECTED)
+            interesting=(R.PUSH_BUTTON,R.TOGGLE_BUTTON,R.MENU,R.MENU_ITEM,R.ENTRY,R.TEXT,R.TABLE,R.TREE_TABLE,R.LIST,R.LIST_BOX,R.DIALOG,R.ALERT)
+            todo=deque([(outer,0)]); seen=set(); summary={}; controls_seen=[]
+            end=time.monotonic()+2
+            while todo and len(seen)<220 and time.monotonic()<end:
+                obj,depth=todo.popleft()
+                if obj in seen: continue
+                seen.add(obj)
+                try:
+                    obj.clear_cache_single()
+                    role=obj.get_role()
+                    summary[role.value_nick]=summary.get(role.value_nick,0)+1
+                    if (role in interesting or depth==0) and len(controls_seen)<30:
+                        st=obj.get_state_set()
+                        label=aliases.get((obj.get_name() or '').replace('_','').strip().lower().rstrip(':'),'other')
+                        actions=[]
+                        if 'Action' in obj.get_interfaces():
+                            for index in range(min(6,Atspi.Action.get_n_actions(obj))):
+                                k=(Atspi.Action.get_action_name(obj,index) or '').lower()
+                                actions.append(k if k in action_names else 'other')
+                        controls_seen.append((depth,role.value_nick,label,[x.value_nick for x in flags if st.contains(x)],actions))
+                    if depth<12:
+                        for j in range(min(56,obj.get_child_count())):
+                            child=obj.get_child_at_index(j)
+                            if child is not None: todo.append((child,depth+1))
+                except GLib.Error: continue
+            view['roles']=summary
+            view['controls']=controls_seen
+            view['scan-limited']=bool(todo)
+            return view
+
+        def safe_snapshot(chooser, dlg, loc):
+            try: return modal_snapshot(chooser,dlg,loc)
+            except Exception: return {'diagnostic':'unavailable'}
+
         def report_status():
             known={
                 'Ready to import.':'ready',
@@ -160,6 +255,8 @@ def drive(pid, mode, source=None, wal=None):
             }
             return next((code for prefix,code in known.items() if nodes(prefix=prefix)),'other-or-unreadable')
 
+        chooser=dlg=loc=None
+        before_return=None
         try:
             click('Choose folder')
             chooser=stage('owned GTK folder chooser mapped',lambda:window(CHOOSE,pid))
@@ -196,6 +293,8 @@ def drive(pid, mode, source=None, wal=None):
             run('xdotool','key','--clearmodifiers','ctrl+a')
             paste(s,entered)
 
+            before_return=safe_snapshot(chooser,dlg,loc)
+
             # GTK Location is an activates-default entry, and the native
             # chooser's default response is ACCEPT. Use that real keyboard
             # action once; a particular header-bar button need not be exposed.
@@ -222,6 +321,11 @@ def drive(pid, mode, source=None, wal=None):
             assert confirm.contains(S.VISIBLE) and not confirm.contains(S.DEFUNCT)
             assert not confirm.contains(S.ENABLED) and not confirm.contains(S.SENSITIVE),'Picker armed Import'
         except AssertionError as e:
+            if chooser is not None:
+                import json
+                print('GTK modal diagnostic: '+json.dumps({
+                    'before-return':before_return,'after-failure':safe_snapshot(chooser,dlg,loc)
+                },separators=(',',':')),file=sys.stderr,flush=True)
             evidence['status']=report_status()
             # Only fixed stage names and categories are reported, never path text or raw UI.
             raise AssertionError(f'{e}; GTK chooser evidence = {evidence}') from None
