@@ -14,7 +14,7 @@ const root = fileURLToPath(new URL('.', import.meta.url));
 const app = path.join(root, 'src-tauri');
 const installerConfig = path.join(app, 'tauri.candidate.conf.json');
 const config = JSON.parse(await fs.readFile(installerConfig, 'utf8'));
-assert.match(config.version, /^0\.6\.8-desktop-candidate\.[1-9]\d*$/);
+assert.equal(config.version, "1.0.0", "Stable package version does not match this release");
 assert.equal(config.identifier, 'dev.tesseract.desktop-candidate');
 const importBuild = spawnSync(process.execPath, [path.join(root, 'stage.mjs'), '--candidate-import-only'], {cwd:root, stdio:'inherit'});
 if (importBuild.error || importBuild.status !== 0) throw importBuild.error ?? Error('Candidate import staging failed');

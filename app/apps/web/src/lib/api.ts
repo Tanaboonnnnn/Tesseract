@@ -217,7 +217,7 @@ export const api = {
   googleDisconnect: () => request<{ ok: true }>("POST", "/google/disconnect", {}),
 
   session: async () => {
-    const result = await request<{ app: "tesseract"; ok: true; local: boolean; desktop?:{version:string;build:string} }>("GET", "/session", undefined, AbortSignal.timeout(4_000));
+    const result = await request<{ app: "tesseract"; ok: true; local: boolean; desktop?:{version:string;release?:string;build:string} }>("GET", "/session", undefined, AbortSignal.timeout(4_000));
     if (result.app !== "tesseract" || result.ok !== true || typeof result.local !== "boolean") throw new Error("Unexpected host response");
     return result;
   },

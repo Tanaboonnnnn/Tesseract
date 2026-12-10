@@ -6,11 +6,13 @@ import { patchCandidateTemplate } from '../candidate-template.mjs';
 
 test('candidate has a distinct per-user Windows identity, no updater, and no silent downgrade', async () => {
   const read = async name => JSON.parse(await fs.readFile(new URL('../src-tauri/tauri.' + name + '.conf.json', import.meta.url), 'utf8'));
-  const [preview, candidate] = await Promise.all([read('preview'), read('candidate')]);
+  const [preview, candidate, ubuntu] = await Promise.all([read('preview'), read('candidate'), read('candidate-linux')]);
   assert.deepEqual([candidate.productName, candidate.identifier, candidate.mainBinaryName],
     ['Tesseract Desktop Candidate', 'dev.tesseract.desktop-candidate', 'tesseract-desktop-candidate']);
   for (const field of ['productName', 'identifier', 'version']) assert.notEqual(candidate[field], preview[field]);
-  assert.match(candidate.version, /^0\.6\.8-desktop-candidate\.[1-9]\d*$/);
+  assert.equal(candidate.version, '1.0.0');
+  assert.deepEqual([ubuntu.version, ubuntu.identifier, ubuntu.productName, ubuntu.mainBinaryName],
+    [candidate.version, candidate.identifier, candidate.productName, candidate.mainBinaryName]);
   assert.deepEqual(candidate.bundle.targets, ['nsis']);
   assert.equal(candidate.bundle.createUpdaterArtifacts, false);
   assert.equal(candidate.bundle.windows.allowDowngrades, false);

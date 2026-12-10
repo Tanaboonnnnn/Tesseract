@@ -9,7 +9,7 @@
   }]}},
   "productName": "Tesseract Desktop Candidate",
   "mainBinaryName": "tesseract-desktop-candidate",
-  "version": "0.6.8-desktop-candidate.1",
+  "version": "1.0.0",
   "identifier": "dev.tesseract.desktop-candidate",
   "bundle": {
     "targets": [
@@ -17,7 +17,7 @@
     ],
     "createUpdaterArtifacts": false,
     "publisher": "Tesseract Desktop Candidate",
-    "shortDescription": "Isolated Tesseract desktop candidate",
+    "shortDescription": "Tesseract Desktop 1.0 Studio (retains the Candidate workspace)",
     "licenseFile": "../../../LICENSE",
     "windows": {
       "allowDowngrades": false,

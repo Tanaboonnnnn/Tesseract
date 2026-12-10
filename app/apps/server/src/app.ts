@@ -63,7 +63,7 @@ export interface AppOptions {
   webDir?: string;
   /** A loopback recovery preview must never accept mutation requests. */
   recoveryPreview?: boolean;
-  desktop?: {version:string;build:string;workspace:string;launchId?:string};
+  desktop?: {version:string;release?:string;build:string;workspace:string;launchId?:string};
   /** Access token for devices other than this machine. Undefined = remote access off. */
   token?: string;
   /** Client address of a request. Injectable for tests. */

@@ -72,7 +72,7 @@ function LatestDraftReceipt(){
       <span role="status">{receipt.isPending?"Checking…":receipt.isError?"Could not check":receipt.data?.status==="staged"?"Saved":"No draft receipt found"}</span>
       {!receipt.isError&&receipt.data?.status==="staged"&&<Link className="font-medium underline underline-offset-2" to={`/learning/drafts/${receipt.data.revision_id}`}>Open draft</Link>}
     </p>
-    {session.data?.desktop&&<p className="mt-1 text-xs muted">Tesseract {session.data.desktop.version} · Build {session.data.desktop.build.slice(0,8)}</p>}
+    {session.data?.desktop&&<p className="mt-1 text-xs muted">Tesseract {session.data.desktop.release??session.data.desktop.version} · Build {session.data.desktop.build.slice(0,8)}</p>}
   </div>;
 }
 

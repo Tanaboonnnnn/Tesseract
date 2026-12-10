@@ -3,8 +3,10 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
+// Native protocol handshake is deliberately distinct from the release printed in the app and installers.
 export const DESKTOP_VERSION = "0.6.8-rc.3";
-type Identity = { version: string; build: string; workspace: string };
+export const DESKTOP_RELEASE = "1.0.0";
+type Identity = { version: string; release?:string; build: string; workspace: string };
 
 export function desktopIdentity(entry: string, web: string, data: string): Identity {
   // Windows identity must follow the filesystem's final spelling (including
@@ -20,7 +22,7 @@ export function desktopIdentity(entry: string, web: string, data: string): Ident
     hash.update(String(bytes.length)+":").update(bytes);
   }
   return {
-    version: DESKTOP_VERSION,
+    version: DESKTOP_VERSION, release:DESKTOP_RELEASE,
     build: hash.digest("hex"),
     workspace: createHash("sha256").update(process.platform==="win32"?workspace.toLowerCase():workspace).digest("hex"),
   };

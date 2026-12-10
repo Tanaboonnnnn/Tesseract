@@ -186,10 +186,10 @@ def file_hash(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def verify_package(deb):
+def verify_package(deb, version):
     assert command("dpkg-deb", "-f", deb, "Package") == PKG
     assert command("dpkg-deb", "-f", deb, "Architecture") == "amd64"
-    assert command("dpkg-deb", "-f", deb, "Version") == "0.6.8-desktop-candidate.1"
+    assert command("dpkg-deb", "-f", deb, "Version") == version
     dependencies = command("dpkg-deb", "-f", deb, "Depends")
     for dep in ("libwebkit2gtk-4.1-0", "libgtk-3-0", "libc6", "libstdc++6", "libgcc-s1"):
         assert re.search(rf"(?<![\w.-]){re.escape(dep)}(?:t64)?(?![\w.-])", dependencies), dependencies
@@ -230,7 +230,17 @@ def installed():
 def run_lifecycle(deb, want):
     assert os.geteuid() != 0, "Native launch must be non-root"
     assert not any(p.exists() for p in (BIN, DESKTOP, PAYLOAD)) and not installed(), "Not a clean runtime runner"
-    verify_package(deb)
+    verify_package(deb, "1.0.0")
+    assert os.environ.get("GITHUB_REF_NAME") == "release/tesseract-1.0.0-studio"
+    baseline_dir=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)/"qa-release-reference"
+    old=(baseline_dir/"Tesseract-Desktop-Candidate-ubuntu-24.04-amd64.deb").resolve(strict=True)
+    old_digest="5fb0af1bfb8f805953c3cddf5113dd906bc6ca64d3655a82dde26d6977a2b6d0"
+    assert old.parent==baseline_dir and Path(os.environ["TESSERACT_UPGRADE_FROM"]).resolve(strict=True)==old
+    assert old.stat().st_size==52014104 and file_hash(old)==old_digest
+    verify_package(old, "0.6.8-desktop-candidate.1")
+    command("dpkg","--compare-versions","0.6.8-desktop-candidate.1","lt","1.0.0")
+    active_release = None
+    upgrade_receipt = None
     uid = os.geteuid()
     with tempfile.TemporaryDirectory(prefix="tc-ci-") as temporary, contextlib.ExitStack() as stack:
         base = Path(temporary)
@@ -332,12 +342,15 @@ def run_lifecycle(deb, want):
                 command("/usr/bin/gdbus", "call", "--session", "--dest", "org.a11y.Bus",
                         "--object-path", "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress", env=env)
 
-                def install():
-                    nonlocal install_attempted
-                    assert file_hash(deb) == want, "Package bytes changed before apt install"
+                def install(package=deb):
+                    nonlocal install_attempted, active_release
+                    assert package in (old,deb)
+                    active_release = "1.0.0" if package == deb else "0.6.8-desktop-candidate.1"
+                    assert file_hash(package) == (want if package==deb else old_digest), "Package bytes changed before apt install"
                     install_attempted = True
                     command("sudo", "-n", "apt-get", "-y", "--no-install-recommends", "install",
-                            deb, timeout=150)
+                            package, timeout=150)
+                    assert command("dpkg-query","-W","-f=${Version}",PKG)==active_release
                     assert installed(), "apt did not install the Candidate"
                     verify_install()
 
@@ -395,6 +408,8 @@ def run_lifecycle(deb, want):
                     session = api("/api/session")
                     assert [session.get(k) for k in ("app", "ok", "local")] == ["tesseract", True, True]
                     details = session["desktop"]
+                    assert details["version"]=="0.6.8-rc.3"
+                    assert details.get("release") == ("1.0.0" if active_release == "1.0.0" else None)
                     assert details["workspace"] == hashlib.sha256(
                         str((candidate / "workspace").resolve(strict=True)).encode()).hexdigest()
                     assert details["build"] == build_fingerprint()
@@ -443,7 +458,7 @@ def run_lifecycle(deb, want):
                     for subdir in ("workspace", "sidecar-profile", "webview-profile"):
                         assert (candidate / subdir).is_dir() and not (candidate / subdir).is_symlink()
 
-                install()
+                install(old)
                 fx.mkdir(mode=0o700)
                 oracle_step("seed", NODE, reference)
                 # A normal GTK Places bookmark, only in the disposable test
@@ -499,6 +514,23 @@ def run_lifecycle(deb, want):
                 stop()
                 oracle_step("offline", workspace)
                 oracle_step("reopen", NODE, reference)
+                assert port_closed() and not windows(env) and not fixture_shells()
+                old_build=build_fingerprint()
+                cold=workspace/".classroom"/"classroom.sqlite"
+                disk_before=file_hash(cold)
+                marker=candidate/"sidecar-profile"/"test-only-retained-session-marker.txt"
+                marker.write_bytes(b"only a disposable test marker; not an account/session token")
+                remembered=marker.read_bytes()
+                install(deb)  # unchanged Debian identity: no purge, no uninstall, no copied profile
+                assert file_hash(cold)==disk_before and marker.read_bytes()==remembered
+                new_build=build_fingerprint();assert old_build!=new_build
+                assert workspace.is_dir(), "Retained data disappeared; skipping setup is required"
+                start();oracle_step("online",workspace,new_build)
+                command(NODE,Path(__file__).with_name("installed-studio-contract.mjs"), new_build, timeout=20)
+                command(NODE,Path(__file__).with_name("installed-stdio-studio.mjs"), SIDECAR, PAYLOAD, base, timeout=100)
+                stop();oracle_step("offline",workspace);oracle_step("source")
+                assert marker.read_bytes()==remembered
+                upgrade_receipt={"platform":"ubuntu","from":"0.6.8-desktop-candidate.1","to":"1.0.0","mode":"same-package apt upgrade no purge","installedNewModelPreview":True,"installedStdioReopen":True,"retainedWorkspace":True,"retainedProfile":True,"oldSha256":old_digest,"oldBuild":old_build,"newBuild":new_build,"sha256":want,"commit":os.environ["GITHUB_SHA"]}
                 # Retain the imported account in this private temporary tree while
                 # independently exercising first-run "Start fresh" and original lifecycle gates.
                 candidate.rename(profile / "qa-imported-candidate")
@@ -524,6 +556,9 @@ def run_lifecycle(deb, want):
                 stop()
                 uninstall()
                 assert file_hash(deb) == want, "Package changed after lifecycle check"
+                assert upgrade_receipt and Path(os.environ["TESSERACT_UPGRADE_RECEIPT"])==baseline_dir/"ubuntu-upgrade.json"
+                with (baseline_dir/"ubuntu-upgrade.json").open("x",encoding="utf-8") as wf:
+                    json.dump(upgrade_receipt,wf)
                 assert {f: f.read_bytes() for p in legacy for f in p.iterdir()} == legacy_before
                 for s in others:
                     try:
