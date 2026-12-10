@@ -15,3 +15,9 @@
 3. [ ] Add lazy Learning studio page, exact five source-authored steps for CPU cache hit/miss, keyboard/pointer inspection and deterministic telemetry. Exercise light/dark, direction, seek/stop/speed, stacked layouts, old generic shapes and both renderers; preserve actual GL triangle functionality.
 4. [ ] Run focused tests, workspace typecheck/tests/production build and offline interaction smoke on a **temporary** workspace. Report measurements with environment/method, not assumed hardware FPS.
 5. [ ] Stable packaging owned separately: explicitly run new-branch Windows/Ubuntu installed checks, compare current Candidate→1.0 upgrade and new install with original data/relaunch, confirm coexisting identities & old ports; no rename, new tag or claim of stable merely because online CI is green/skipped.
+
+## Design revision: different subjects must have different forms
+The owner rejected uniformly boxed equipment. Keep clock, teaching controls, inspection, projection and theme shared; silhouettes and layout belong to authored data. Prove this with two different real lesson assets, not extra named variants of a plinth.
+
+- [ ] RED: CPU/SRAM/DIMM have distinct dimensions and directly authored, bounded primitive lists. No external URLs/scriptable geometry. A conceptual pointer lesson uses table slots and one literal pointer relation, not an electrical signal. Legacy visuals remain opt-in and unchanged.
+- [ ] GREEN: author analogues for package / enlarged on-die cache / DIMM and a C stack pointer diagram; both use one SVG/GL draw path. Re-run unit and headless tests and compare legibility in dark/light/orbit. Retain an honest native release gate.

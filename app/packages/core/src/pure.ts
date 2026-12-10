@@ -6,3 +6,5 @@ export * from "./expr.ts";
 export * from "./sims.ts";
 
 export { projectExplainer, sampleScene } from "./scene-model.ts";
+
+export { triangles, type UV } from "./studio-geometry.ts";

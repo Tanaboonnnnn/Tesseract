@@ -34,9 +34,9 @@ try{
  const scene=page.locator(".tess-scene-layout"),timeline=scene.getByRole("slider"),theme=async(dark:boolean)=>{await page.evaluate(d=>document.documentElement.classList.toggle("dark",d),dark);};
  const value=async()=>Number(await timeline.inputValue());
  const seek=async(ms:number)=>{await timeline.fill(String(ms));await page.waitForFunction(m=>Number((document.querySelector(".tess-scene-transport input[type=range]") as HTMLInputElement)?.value)===m,ms);};
- await scene.locator('[data-hardware="cache-module"]').waitFor();assert.equal(await scene.locator('[data-hardware]').count(),3);
- await scene.getByRole("button",{name:"L1 cache",exact:true}).focus();await page.keyboard.press("Enter");
- assert.match(await scene.locator(".studio-reading").first().innerText(),/tag and valid-bit/);
+ await scene.locator('[data-model-form="on-die-sram"]').waitFor();assert.equal(await scene.locator('[data-hardware]').count(),3);
+ await scene.getByRole("button",{name:/^L1 · on-die inset$/}).focus();await page.keyboard.press("Enter");
+ assert.match(await scene.locator(".studio-reading").first().innerText(),/magnified on-die/);
  await seek(400);const bead=scene.locator('[data-studio-bead="cpu-bus"]'),frozen=await bead.getAttribute("transform");
  await page.waitForTimeout(180);assert.equal(await bead.getAttribute("transform"),frozen,"paused bead moved");
  const svg=scene.locator(".tess-iso-stage");const light=await svg.evaluate(el=>getComputedStyle(el).backgroundColor);
@@ -71,7 +71,21 @@ try{
  await scene.getByRole("button",{name:"Next step",exact:true}).click();assert.equal(await scene.locator(".tess-scene-step[aria-current=step]").innerText().then(s=>s.includes("Compare the tag")),true);
  await page.waitForTimeout(150);assert.equal(await scene.getByRole("button",{name:"Pause",exact:true}).count(),0);
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
- await scene.getByRole("button",{name:"L1 cache",exact:true}).tap({timeout:300}).catch(()=>scene.getByRole("button",{name:"L1 cache",exact:true}).click());
+ await scene.getByRole("button",{name:/^L1 · on-die inset$/}).tap({timeout:300}).catch(()=>scene.getByRole("button",{name:/^L1 · on-die inset$/}).click());
+ await page.getByRole("link",{name:"C pointers",exact:true}).click();await page.getByRole("button",{name:"p = &b",exact:true}).click();await seek(8100);
+ assert.equal(await scene.locator('[data-pointer-head="points-to-b"]').count(),1);
+ assert.equal(await scene.locator('[data-studio-bead]').count(),0);assert.match(await scene.getByLabel("Step telemetry").innerText(),/23/);
+ assert.equal(await scene.locator('[data-model-form="integer-slot"]').count(),2);
+ if(evidence){await page.setViewportSize({width:1280,height:1000});await theme(false);await scene.screenshot({path:join(evidence,"pointer-light.png")});await theme(true);await scene.screenshot({path:join(evidence,"pointer-dark.png")});}
+ await boardPointerOrbit();
+ async function boardPointerOrbit(){
+  await scene.getByRole("button",{name:"Orbit in 3D"}).click();const board=scene.locator("canvas");await board.waitFor();await scene.getByRole("group",{name:"Camera views"}).getByRole("button",{name:"Top",exact:true}).click();
+  await page.waitForFunction(()=>Math.abs(Number(document.querySelector("[data-studio-pitch]")?.getAttribute("data-studio-pitch"))-Math.PI/2)<.01);
+  if(evidence)await scene.screenshot({path:join(evidence,"pointer-orbit-top.png")});
+  await board.evaluate(c=>{const g=c.getContext("webgl")!;g.getExtension("WEBGL_lose_context")!.loseContext();});
+  await scene.getByRole("status").filter({hasText:"graphics are unavailable"}).waitFor();
+  assert.equal(await value(),8100);assert.equal(await scene.locator('[data-pointer-head="points-to-b"]').count(),1);assert.match(await scene.getByLabel("Step telemetry").innerText(),/23/);
+ }
  output.css={light,dark};output.softwareWebGL={renderer:handle,clampedPitch:pitch,forcedLossFallback:"passed"};output.mutableCourseWrites=0;output.errors=errors;output.externalRequests=external;
  assert.deepEqual(errors,[]);assert.deepEqual(external,[]);console.log(JSON.stringify(output,null,2));
 } finally {await browser?.close();if(server){await new Promise<void>(ok=>{server.close(()=>ok());server.closeAllConnections?.();});}rmSync(tmp,{recursive:true,force:true});}

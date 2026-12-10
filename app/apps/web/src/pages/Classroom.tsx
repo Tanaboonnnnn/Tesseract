@@ -20,6 +20,13 @@ const limit = 256 * 1024;
 type Bundle = CourseDetail["bundle"];
 type Selection = { format: "zip" | "json"; contents: string; request_id: string; bundle: Bundle; base?: string };
 
+/** A local download of this revision only. Never serialize the revision wrapper, workspace or attempts. */
+function downloadLessonManifest(bundle:Bundle){
+ const emit=(v:Record<string,unknown>)=>{const {author:_a,created:_c,updated:_u,...authored}=v;return authored;};
+ const content={...bundle,lessons:bundle.lessons.map(l=>({...l,blocks:l.blocks.map(b=>b.type==="visual"?{...b,visual:emit(b.visual)}:b),labs:l.labs.map(lab=>lab.visuals?{...lab,visuals:lab.visuals.map(v=>({...v,visual:emit(v.visual)}))}:lab)}))};
+ const url=URL.createObjectURL(new Blob([JSON.stringify(content)],{type:"application/json"}));const a=document.createElement("a");a.href=url;a.download="course.json";document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+
 export function CourseActions() {
   const session = useQuery({ queryKey: ["session"], queryFn: api.session });
   const qc = useQueryClient();
@@ -61,7 +68,7 @@ export function CourseActions() {
       </form><ErrorNote error={create.error}/>
     </Card>}
     {mode === "import" && <Card className="p-4 space-y-3">
-      <p>A version 1 <code>course.json</code> or ZIP containing that file only. Import creates a draft. No scripts, attachments, scores, or progress are imported.</p>
+      <p>A version 1 or 2 <code>course.json</code> or ZIP containing that file only. Import creates a draft. No scripts, attachments, scores, or progress are imported.</p>
       <label className="block">Course file <input className={inputClass} type="file" accept=".zip,.json" disabled={preview.isPending || stage.isPending} onChange={e=>{
         setSelection(null); stage.reset(); const file = e.target.files?.[0]; if(file) preview.mutate(file);
       }}/></label>
@@ -188,6 +195,7 @@ let resumeWrites: Promise<unknown> = Promise.resolve();
 export function ClassroomPage({draft=false}:{draft?:boolean}) {
   const [layout]=useLayout();
   const {id=""} = useParams();
+  const localReader=useQuery({queryKey:["session"],queryFn:api.session}).data?.local===true;
   const query = useQuery({queryKey:[draft?"classroom-draft":"classroom-course",id],queryFn:()=>draft?api.courseDraft(id):api.publishedCourse(id)});
   const { hash, search } = useLocation();
   const qc=useQueryClient();
@@ -248,6 +256,7 @@ export function ClassroomPage({draft=false}:{draft?:boolean}) {
         <span className="classroom-reading__wordmark">TESSERACT</span><span className="classroom-reading__back">{label.back}</span>
       </Link>
       <p className="classroom-reading__course">{d.title}</p>
+      {localReader&&<button type="button" className="studio-action" title={thai?"ส่งออกเฉพาะเนื้อหาและเฉลย ไม่รวมประวัติหรือคำตอบของผู้เรียน":"Course content and authored answer keys only. No learner progress or history."} onClick={()=>downloadLessonManifest(d.bundle)}>{thai?"ดาวน์โหลด course.json":"Download course.json"}</button>}
     </header>
     <div className="classroom-reading__page">
       {draft && <Card className="p-4 space-y-2 mb-5">

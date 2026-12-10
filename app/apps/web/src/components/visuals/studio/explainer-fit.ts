@@ -17,9 +17,14 @@ export function fitExplainer(scene:Scene,panel:string){
  const scale=76/Math.max(1,hi[0]!-lo[0]!,hi[1]!-lo[1]!,1.8*(hi[2]!-Math.min(0,lo[2]!)));
  return {scale,x:(x:number)=>50+(x-(lo[0]!+hi[0]!)/2)*scale,y:(y:number)=>50+(y-(lo[1]!+hi[1]!)/2)*scale,z:(z:number)=>48.3+(z-Math.min(0,lo[2]!))*scale};
 }
-export function toNative(entities:Entity[],f:ReturnType<typeof fitExplainer>):Entity[] {
+type Points=NonNullable<Entity["points"]>;type Fit=ReturnType<typeof fitExplainer>;
+const paths=new WeakMap<Fit,WeakMap<Points,Points>>();
+export function toNative(entities:Entity[],f:Fit):Entity[] {
+ let memo=paths.get(f);if(!memo){memo=new WeakMap();paths.set(f,memo);}const cache=memo;
  return entities.map(e=>{
-  if(e.kind==="path")return {...e,x:0,y:0,z:50,points:(e.points??[]).map(([x,y,z=0])=>[f.x(x+e.x),f.y(y+e.y),f.z(z+e.z)])};
+  if(e.kind==="path"&&e.points){let pts=cache.get(e.points);if(!pts){pts=e.points.map(([x,y,z=0])=>[f.x(x),f.y(y),f.z(z)]);cache.set(e.points,pts);}
+   // Translate the stable buffer, even when a path has an authored motion/opacity track.
+   return {...e,x:e.x*f.scale,y:e.y*f.scale,z:50+e.z*f.scale,points:pts};}
   const w=e.kind==="point"?.5:e.width??1,d=e.kind==="circle"?w:e.depth??1,h=e.kind==="point"?.5:e.height??1;
   return {...e,x:f.x(e.x+(e.kind==="box"?w/2:0)),y:f.y(e.y+(e.kind==="box"?d/2:0)),z:f.z(e.z+h/2),width:w*f.scale,height:h*f.scale,depth:d*f.scale};
  });

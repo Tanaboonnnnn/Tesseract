@@ -73,3 +73,65 @@ test('an authored route is never absent from the active step and returns the sam
  expect(frames).toEqual([370]);expect(bus.read()).toBe(512);
  expect(studioCopy('th-TH').original).toBe('ต้นฉบับ');expect(studioCopy('en').original).toBe('Original');
 });
+
+import { checkedForm, modelFor } from '../src/components/visuals/studio/form.ts';
+import { pointerLesson } from '../src/components/visuals/studio/pointer-lesson.ts';
+test('forms belong to the lesson: CPU package, on-die SRAM inset and DIMM are not three copies of one case',()=>{
+ const {scene,studio}=cacheLesson('hit');const e=scene.entities.filter(e=>e.kind==='box');
+ expect(new Set(e.map(x=>[x.width,x.depth,x.height].join())).size).toBe(3);
+ const forms=e.map(x=>modelFor(x,studio)!);expect(forms.map(f=>f.id)).toEqual(['processor-package','on-die-sram','memory-dimm']);
+ expect(forms.every(f=>checkedForm(f)===f)).toBe(true);expect(new Set(forms.map(f=>JSON.stringify(f.parts))).size).toBe(3);
+ expect(forms[2]!.parts.filter(p=>p.role==='contact').length).toBeGreaterThan(8);
+ expect(forms[1]!.parts.filter(p=>p.role==='cell').length).toBeGreaterThan(8);expect(studio.nodes.cache?.detail).toMatch(/on.die/i);
+});
+test('rejects empty, oversized and non-finite forms; tiny positive or a thin legal drawing is accepted',()=>{
+ const part={shape:'drum',role:'paper',at:[0,0,0],size:[.03,.97,.02]};
+ const f={id:'thin',parts:[part],anchor:[.5,.5,.1]};expect(checkedForm(f)).toBe(f);
+ for(const bad of [{...f,parts:[]},{...f,parts:Array(97).fill(part)},{...f,anchor:[2,0,0]},{...f,parts:[{...part,size:[.8,1,NaN]}]},{...f,url:'https://example.com'}])expect(checkedForm(bad)).toBeUndefined();
+});
+test.each(['a','b'] as const)('C pointer renders an authored memory table, never hardware; *p reads exactly one chosen target %s',target=>{
+ const {scene,studio}=pointerLesson(target);expect(SceneSchema.safeParse(scene).success).toBe(true);
+ expect(scene.entities.filter(e=>e.kind==='path').map(e=>e.id)).toEqual(['points-to-'+target]);
+ const address=target==='a'?'0x1000':'0x1004',word=target==='a'?'17':'23';
+ for(const n of Object.values(studio.nodes))expect(n.form?.parts.some(p=>p.role==='signal'||p.role==='socket')).toBe(false);
+ expect(studio.steps.read?.telemetry).toContain(word);expect(studio.steps.assign?.telemetry).toContain(address);
+ expect(Object.values(studio.steps).every(s=>!s.flows?.length)).toBe(true);
+});
+
+import { triangles, type UV } from '../src/components/visuals/studio/outline.ts';
+import { nativePrism } from '../src/components/visuals/studio/native-materials.ts';
+import { authorForm, verifyBudget } from '../src/components/visuals/studio/form.ts';
+test('concave key remains empty in both the authored SVG footprint and triangulated GPU top face',()=>{
+ const p:UV[]=[[0,0],[1,0],[1,1],[.6,1],[.6,.7],[.4,.7],[.4,1],[0,1]];
+ const cross=(a:UV,b:UV,c:UV)=>(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+ const ts=triangles(p)!;expect(ts).toHaveLength(p.length-2);
+ const sum=ts.reduce((s,[a,b,c])=>s+.5*cross(p[a]!,p[b]!,p[c]!),0);
+ expect(sum).toBeCloseTo(.94);const voidPoint:UV=[.5,.9];
+ expect(ts.some(([a,b,c])=>cross(p[a]!,p[b]!,voidPoint)>=0&&cross(p[b]!,p[c]!,voidPoint)>=0&&cross(p[c]!,p[a]!,voidPoint)>=0)).toBe(false);
+ const verts=nativePrism(false,p),cap:UV[][]=[];for(let i=0;i<verts.length;i+=18){
+  if(verts[i+4]!==1)continue;
+  cap.push([0,6,12].map(k=>[(verts[i+k]!+1)/2,(verts[i+k+2]!+1)/2] as UV));}
+ expect(cap).toHaveLength(p.length-2);expect(cap.reduce((v,[a,b,c])=>v+Math.abs(cross(a!,b!,c!))*.5,0)).toBeCloseTo(.94);
+ const outside=new Set(p.map(([x,y])=>x.toFixed(5)+','+y.toFixed(5)));
+ expect(cap.flat().every(([x,y])=>outside.has(x.toFixed(5)+','+y.toFixed(5)))).toBe(true);
+});
+test('outline contracts reject CW, crossing, duplicates, collinearity and too many vertices deterministically',()=>{
+ const valid:UV[]=[[0,0],[1,0],[1,1],[0,1]];
+ for(const p of [valid.toReversed(),[[0,0],[1,1],[1,0],[0,1]],[[0,0],[1,0],[1,0],[0,1]],
+ [[0,0],[.5,1e-11],[1,0],[1,1],[0,1]],Array.from({length:25},(_,i)=>[.5+.49*Math.cos(i/25*2*Math.PI),.5+.49*Math.sin(i/25*2*Math.PI)])] as UV[][]){
+  expect(triangles(p)).toBeUndefined();expect(triangles(p)).toBeUndefined();}
+ expect(triangles(valid)).toEqual(triangles(valid));
+});
+test('scene-wide geometry budget limits instances and all vertex allocations, not only individual parts',()=>{
+ const outline:UV[]=[[0,0],[1,0],[1,1],[0,1]];const p={shape:'profile',role:'paper',at:[0,0,0],size:[1,1,1],outline} as const;
+ const form=authorForm('tile',[.5,.5,.5],Array(96).fill(p));const entry={form,detail:'tile'};
+ expect(()=>verifyBudget({a:entry,b:entry})).not.toThrow();expect(()=>verifyBudget({a:entry,b:entry,c:entry})).toThrow(/budget/i);
+ expect(()=>verifyBudget(Object.fromEntries(Array.from({length:9},(_,i)=>['n'+i,entry])))).toThrow(/too many/i);
+ const many:UV[]=Array.from({length:20},(_,i)=>[.5+.48*Math.cos(i*Math.PI/10),.5+.48*Math.sin(i*Math.PI/10)]);
+ const f=authorForm('ring',[.5,.5,.5],Array(56).fill({...p,outline:many}));expect(()=>verifyBudget({ring:{form:f,detail:'ring'}})).toThrow(/budget/i);
+});
+
+test('once a course supplies a custom Studio, adjacent unmodeled legacy hardware stays original and outside no budget',()=>{
+ const {studio}=cacheLesson('hit');expect(modelFor({id:'spare',kind:'box',appearance:'equipment-rack'},studio)).toBeUndefined();
+ expect(modelFor({id:'spare',kind:'box',appearance:'equipment-rack'})).toBeDefined();
+});

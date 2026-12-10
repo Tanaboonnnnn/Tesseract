@@ -30,6 +30,10 @@ const visual = z.unknown().transform((input, ctx) => {
       }
     }
     const parsed = VisualSchema.safeParse({ ...required, author: "classroom", created: "2026-01-01", updated: "2026-01-01" });
+    if(!parsed.success && required.type==="scene"){
+      const reasons=parsed.error.issues.filter(i=>i.path.includes("studio")).slice(0,6);
+      if(reasons.length){for(const i of reasons)ctx.addIssue({code:"custom",path:i.path,message:i.message,params:{rule:"classroom-studio-model",fix:"Use classroom_format(include_scene_schema:true); fix the indicated model part/ID. No invalid model is staged."}});return z.NEVER;}
+    }
     if (!parsed.success || parsed.data.type === "html" ||
       (parsed.data.type === "lesson" && parsed.data.data.blocks.some((b) => b.kind === "html" || b.kind === "visual" || (b.kind === "text" && !noEmbeddedContent(b.md))))) {
       ctx.addIssue({ code: "custom", message: "Use a valid typed visual without HTML, embedded images, or cross-workspace components", params:repair });

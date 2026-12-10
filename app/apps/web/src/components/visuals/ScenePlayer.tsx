@@ -1,8 +1,8 @@
 import "./scene-layout.css";
 import { MeshStudio } from "./studio/MeshStudio.tsx";
+import { modelFor } from "./studio/form.ts";
 import { createSceneClock, hardwareFor } from "./studio/model.ts";
 import { studioCopy } from "./studio/copy.ts";
-import type { Studio } from "./studio/model.ts";
 import { ExplainerStage } from "./ExplainerStage.tsx";
 import { lessonLabels } from "../../lib/lesson-language.ts";
 import { FormulaBlock } from "./Lesson.tsx";
@@ -42,7 +42,8 @@ const TONE = {neutral:"var(--tess-scene-neutral)",primary:"var(--tess-scene-prim
 const sx = (x:number) => 25 + x*3.7;
 const sy = (y:number) => 18 + y*1.62;
 
-export function ScenePlayer({ scene, title, language, studio }: { scene:Scene; title:string; language?:string; studio?:Studio }) {
+export function ScenePlayer({ scene, title, language }: { scene:Scene; title:string; language?:string }) {
+  const studio=scene.studio; // validated finite data in the scene; no second out-of-band renderer path
   const labels=lessonLabels(language);
   const id = useId();
   const root = useRef<HTMLElement>(null);
@@ -51,7 +52,7 @@ export function ScenePlayer({ scene, title, language, studio }: { scene:Scene; t
   const [presentation,setPresentation]=useState<"tactile"|"original"|"orbit">(studio?"tactile":"original");
   const strings=studioCopy(language);
   const [pinnedNode,setPinnedNode]=useState<string|null>(null),[hoverNode,setHoverNode]=useState<string|null>(null);
-  const hardware=useMemo(()=>scene.entities.filter(e=>hardwareFor(e,studio)),[scene,studio]);
+  const hardware=useMemo(()=>scene.entities.filter(e=>modelFor(e,studio)),[scene,studio]);
   const tactile=presentation!=="original" && hardware.length>0;
   const inspect=(id:string,hover:boolean)=>{if(hover)setHoverNode(id);else {setHoverNode(null);setPinnedNode(old=>old===id?null:id);}};
   const inspected=pinnedNode??hoverNode;

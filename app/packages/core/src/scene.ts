@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { StudioSchema } from "./studio.ts";
 
 const id = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
 const label = z.string().trim().min(1).max(100);
@@ -25,6 +26,7 @@ const entity = z.strictObject({
 });
 export const SceneSchema = z.strictObject({
   schema_version: z.literal(1), style: z.literal("minimal-technical"),
+  studio: StudioSchema.optional(),
   legend: z.array(z.strictObject({label,tone:z.enum(["neutral","primary","secondary","caution"])})).max(6).optional(),
   duration_ms: time.min(1), loop: z.boolean().optional(),
   panels: z.array(panel).min(1).max(6),
@@ -78,6 +80,24 @@ export const SceneSchema = z.strictObject({
     if (b.focus?.some(target => !entities.has(target))) issue(["beats",i,"focus"], "Unknown focus target");
     if (b.fault && (!explainer || !["box","circle"].includes(entities.get(b.fault)?.kind??""))) issue(["beats",i,"fault"], "An explainer fault needs an existing solid object");
   });
+  if(s.studio){
+    const st=s.studio;
+    if(!explainer) issue(['studio'],'Studio needs exactly one mesh panel with stage=explainer.');
+    const own=(v:object,k:string)=>Object.hasOwn(v,k);
+    if([...s.entities,...s.beats].some(n=>["constructor","prototype","__proto__"].includes(n.id)))issue(["studio"],"Reserved IDs cannot be used by a studio scene.");
+    for(const node of Object.keys(st.nodes)) if(entities.get(node)?.kind!=='box')issue(['studio','nodes',node],'Model node must reference an existing box; its dimensions locate the authored form.');
+    for(const edge of Object.keys(st.links??{})) if(entities.get(edge)?.kind!=='path')issue(['studio','links',edge],'Relation must reference an existing path.');
+    for(const [key,step] of Object.entries(st.steps)){
+      const beat=s.beats.find(b=>b.id===key);if(!beat)issue(['studio','steps',key],'Unknown beat ID.');
+      for(const n of Object.keys(step.nodes))if(!own(st.nodes,n))issue(['studio','steps',key,'nodes',n],'Unknown modeled node.');
+      const seen=new Set<string>();
+      for(const [i,f] of (step.flows??[]).entries()){
+        const kind=st.links&&own(st.links,f.id)?st.links[f.id]?.kind:undefined;
+        if((kind!=='logical'&&kind!=='wire')||!beat?.focus?.includes(f.id)||seen.has(f.id))issue(['studio','steps',key,'flows',i],'A signal needs a distinct wire/logical path declared and focused in this beat; a pointer or callout is not traffic.');
+        seen.add(f.id);
+      }
+    }
+  }
   const destinations = new Set<string>();
   const checkTarget = (target:string, prop:string, path:(string|number)[]) => {
     const entity = entities.get(target);

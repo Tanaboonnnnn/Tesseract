@@ -1,0 +1,278 @@
+{
+  "schema_version": 2,
+  "course_id": "paper-queue-lab",
+  "title": "Queue mechanics",
+  "language": "en",
+  "sources": [
+    {
+      "id": "course-note",
+      "title": "Instructor-authored queue analogy",
+      "url": "https://example.org/queue-model",
+      "accessed_on": "2026-12-10",
+      "rights": "owned",
+      "summary": "A teaching model, not a physical processor."
+    }
+  ],
+  "lessons": [
+    {
+      "id": "queue",
+      "title": "Queue a task",
+      "objective": "Distinguish the moving task from the fixed queue.",
+      "source_ids": [
+        "course-note"
+      ],
+      "guidance": {
+        "question": "What moves when the dispatcher becomes free?",
+        "takeaways": [
+          "Tasks advance in queue order."
+        ]
+      },
+      "blocks": [
+        {
+          "type": "text",
+          "markdown": "A queue holds work until it can run. Trace the token from the tail to the head."
+        },
+        {
+          "type": "visual",
+          "visual": {
+            "id": "paper-queue",
+            "title": "A token and a rail",
+            "type": "scene",
+            "data": {
+              "schema_version": 1,
+              "style": "minimal-technical",
+              "duration_ms": 6000,
+              "panels": [
+                {
+                  "id": "board",
+                  "kind": "mesh",
+                  "stage": "explainer",
+                  "label": "Task queue on a paper rail"
+                }
+              ],
+              "entities": [
+                {
+                  "id": "tray",
+                  "panel": "board",
+                  "kind": "box",
+                  "label": "Queue tray",
+                  "x": 0.55,
+                  "y": 0.45,
+                  "z": 0,
+                  "width": 3.1,
+                  "depth": 1.15,
+                  "height": 0.19,
+                  "label_offset": [
+                    -48,
+                    -36
+                  ]
+                },
+                {
+                  "id": "token",
+                  "panel": "board",
+                  "kind": "box",
+                  "label": "Job A",
+                  "x": 0.73,
+                  "y": 1,
+                  "z": 0.33,
+                  "width": 0.65,
+                  "depth": 0.65,
+                  "height": 0.23,
+                  "label_offset": [
+                    42,
+                    24
+                  ]
+                }
+              ],
+              "beats": [
+                {
+                  "id": "queue",
+                  "at_ms": 0,
+                  "label": "Enqueue",
+                  "text": "A task waits at the tail while the dispatcher is busy.",
+                  "focus": [
+                    "tray",
+                    "token"
+                  ]
+                },
+                {
+                  "id": "dispatch",
+                  "at_ms": 3000,
+                  "label": "Dispatch",
+                  "text": "When the dispatcher becomes available, the first task moves towards the head.",
+                  "focus": [
+                    "token"
+                  ]
+                }
+              ],
+              "tracks": [
+                {
+                  "entity": "token",
+                  "property": "x",
+                  "easing": "ease-in-out",
+                  "frames": [
+                    {
+                      "at_ms": 0,
+                      "value": 0.73
+                    },
+                    {
+                      "at_ms": 3000,
+                      "value": 0.73
+                    },
+                    {
+                      "at_ms": 5600,
+                      "value": 2.75
+                    }
+                  ]
+                }
+              ],
+              "studio": {
+                "version": 1,
+                "nodes": {
+                  "tray": {
+                    "detail": "The queue is a shallow U-shaped paper channel; the open end is not a slot for a cable.",
+                    "form": {
+                      "id": "queue-tray",
+                      "anchor": [
+                        0.48,
+                        0.25,
+                        0.8
+                      ],
+                      "parts": [
+                        {
+                          "shape": "profile",
+                          "role": "wood",
+                          "at": [
+                            0.01,
+                            0.01,
+                            0.04
+                          ],
+                          "size": [
+                            0.98,
+                            0.98,
+                            0.48
+                          ],
+                          "outline": [
+                            [
+                              0,
+                              0
+                            ],
+                            [
+                              1,
+                              0
+                            ],
+                            [
+                              1,
+                              1
+                            ],
+                            [
+                              0.88,
+                              1
+                            ],
+                            [
+                              0.88,
+                              0.26
+                            ],
+                            [
+                              0.12,
+                              0.26
+                            ],
+                            [
+                              0.12,
+                              1
+                            ],
+                            [
+                              0,
+                              1
+                            ]
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "token": {
+                    "detail": "Round waiting task. The task advances while the queue does not move.",
+                    "form": {
+                      "id": "job-disc",
+                      "anchor": [
+                        0.48,
+                        0.25,
+                        0.8
+                      ],
+                      "parts": [
+                        {
+                          "shape": "drum",
+                          "role": "chalk",
+                          "at": [
+                            0.05,
+                            0.05,
+                            0.03
+                          ],
+                          "size": [
+                            0.9,
+                            0.9,
+                            0.7
+                          ]
+                        },
+                        {
+                          "shape": "drum",
+                          "role": "paper",
+                          "at": [
+                            0.24,
+                            0.24,
+                            0.74
+                          ],
+                          "size": [
+                            0.52,
+                            0.52,
+                            0.11
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                "steps": {
+                  "queue": {
+                    "nodes": {
+                      "token": {
+                        "state": "data",
+                        "reading": "Waiting"
+                      }
+                    },
+                    "telemetry": "Queue depth: 1"
+                  },
+                  "dispatch": {
+                    "nodes": {
+                      "token": {
+                        "state": "active",
+                        "reading": "Dispatched"
+                      }
+                    },
+                    "telemetry": "Task reaches the head"
+                  }
+                }
+              }
+            }
+          },
+          "fallback": "A round paper token advances along one U-shaped queue; the queue itself stays fixed."
+        }
+      ],
+      "questions": [
+        {
+          "id": "fifo",
+          "type": "single",
+          "prompt": "In FIFO, which waiting task runs first?",
+          "choices": [
+            "The oldest",
+            "The last to arrive"
+          ],
+          "correct": [
+            0
+          ],
+          "explanation": "FIFO takes the first task that entered."
+        }
+      ]
+    }
+  ]
+}

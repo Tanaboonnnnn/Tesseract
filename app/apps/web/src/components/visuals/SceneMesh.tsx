@@ -1,4 +1,6 @@
-import { hardwareFor, hardwareParts, pointOnRoute, phaseAt } from "./studio/model.ts";
+import { modelFor } from "./studio/form.ts";
+import type { UV } from "./studio/outline.ts";
+import { pointOnRoute, phaseAt } from "./studio/model.ts";
 import type { SceneClock, Studio, Vec as RouteVec } from "./studio/model.ts";
 import { nativeColor, nativePrism, surfaces } from "./studio/native-materials.ts";
 import { lessonLabels } from "../../lib/lesson-language.ts";
@@ -7,7 +9,8 @@ import type { Scene } from "@tesseract/core";
 
 type Entity=Scene["entities"][number] & {opacity:number;z:number};
 type Vec=[number,number,number];
-type Camera={yaw:number;pitch:number;zoom:number};
+export type Camera={yaw:number;pitch:number;zoom:number};
+export type CameraMemory={current:Camera|null};
 type Stage="upright"|"tabletop";
 const worldPoint=(x:number,y:number,z:number,stage:Stage):Vec=>stage==="tabletop"
   ? [(x-50)/50,(z-50)/50,(y-50)/50] : [(x-50)/50,(50-y)/50,(z-50)/50];
@@ -54,14 +57,14 @@ function geometry(kind:Entity["kind"]) {
   }
   return new Float32Array(out);
 }
-function tube(points:NonNullable<Entity["points"]>,stage:Stage) {
+function tube(points:NonNullable<Entity["points"]>,stage:Stage,pointer=false,guide=false) {
   const world=points.map(([x,y,z=50])=>worldPoint(x,y,z,stage));
   const radial=(u:Vec,v:Vec,j:number):Vec=>{
     const a=j*Math.PI/3,c=Math.cos(a),s=Math.sin(a);
     return [u[0]*c+v[0]*s,u[1]*c+v[1]*s,u[2]*c+v[2]*s];
   };
   const out:number[]=[];
-  const emit=(pt:Vec,n:Vec)=>out.push(pt[0]+n[0]*.014,pt[1]+n[1]*.014,pt[2]+n[2]*.014,...n);
+  const radius=guide?.0035:.014;const emit=(pt:Vec,n:Vec)=>out.push(pt[0]+n[0]*radius,pt[1]+n[1]*radius,pt[2]+n[2]*radius,...n);
   for(let i=1;i<world.length;i++){
     const a=world[i-1]!,b=world[i]!,d=minus(b,a);
     if(Math.hypot(...d)<.00001)continue;
@@ -69,6 +72,12 @@ function tube(points:NonNullable<Entity["points"]>,stage:Stage) {
     for(let j=0;j<6;j++){
       const n=radial(u,v,j),m=radial(u,v,j+1);
       emit(a,n);emit(b,n);emit(b,m);emit(a,n);emit(b,m);emit(a,m);
+    }
+  }
+  if(pointer&&world.length>=2){const tip=world.at(-1)!,prev=world.at(-2)!,w=norm(minus(tip,prev)),u=norm(cross(w,Math.abs(w[1])<.9?[0,1,0]:[1,0,0])),v=cross(w,u);
+    const base:Vec=[tip[0]-w[0]*.11,tip[1]-w[1]*.11,tip[2]-w[2]*.11];
+    for(let j=0;j<6;j++){const a=radial(u,v,j),b=radial(u,v,j+1);
+      out.push(...tip,...a,base[0]+a[0]*.052,base[1]+a[1]*.052,base[2]+a[2]*.052,...a,base[0]+b[0]*.052,base[1]+b[1]*.052,base[2]+b[2]*.052,...b);
     }
   }
   return new Float32Array(out);
@@ -102,12 +111,17 @@ function createRenderer(canvas:HTMLCanvasElement,stage:Stage) {
   });
   // The same point list is reused by every sampled frame; upload each path once.
   const paths=new Map<NonNullable<Entity["points"]>,{handle:WebGLBuffer,count:number}>();
-  const pathFor=(points:NonNullable<Entity["points"]>)=>{
+  const pathFor=(points:NonNullable<Entity["points"]>,pointer:boolean,guide:boolean)=>{
     const existing=paths.get(points);if(existing)return existing;
     const handle=gl.createBuffer();if(!handle)throw Error("Path unavailable");
-    const vertices=tube(points,stage);
+    const vertices=tube(points,stage,pointer,guide);
     gl.bindBuffer(gl.ARRAY_BUFFER,handle);gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
     const path={handle,count:vertices.length/6};paths.set(points,path);return path;
+  };
+  const outlines=new Map<readonly UV[],number>();
+  const profileFor=(outline:readonly UV[])=>{const existing=outlines.get(outline);if(existing!==undefined)return existing;
+    const data=nativePrism(false,outline),handle=gl.createBuffer();if(!handle)throw Error("Profile buffer unavailable");
+    gl.bindBuffer(gl.ARRAY_BUFFER,handle);gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);const i=buffers.push({handle,count:data.length/6})-1;outlines.set(outline,i);return i;
   };
   const scaffold=gl.createBuffer();
   const grid:number[]=[];
@@ -125,7 +139,7 @@ function createRenderer(canvas:HTMLCanvasElement,stage:Stage) {
     draw(targets:Target[], entities:Entity[], camera:Camera,highlighted:ReadonlySet<string>,tactile:boolean,dark:boolean,studio?:Studio,step?:Scene["beats"][number],ms=0,reduced=false) {
       if(gl.isContextLost()) throw Error("WebGL context lost");
       const css=canvas.getBoundingClientRect();
-      const ratio=Math.min(1.5,window.devicePixelRatio||1);
+      const ratio=Math.min(1.5,window.devicePixelRatio||1,900/Math.max(1,css.width),600/Math.max(1,css.height));
       const w=Math.max(1,Math.min(900,Math.round(css.width*ratio))),h=Math.max(1,Math.min(600,Math.round(css.height*ratio)));
       if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
       const [right,up,view]=basis(camera);
@@ -150,8 +164,9 @@ function createRenderer(canvas:HTMLCanvasElement,stage:Stage) {
       }
       for(const e of entities) {
         if(e.kind!=="path" || e.opacity<=0 || !e.points) continue;
-        const color=highlighted.has(e.id)?colors.primary:[.29,.40,.48];
-        const path=pathFor(e.points);
+        const pointer=studio?.links?.[e.id]?.kind==="pointer";
+        const color=studio?.links?.[e.id]?.kind==="callout"?palette.steel:pointer?palette.ink:highlighted.has(e.id)?colors.primary:[.29,.40,.48];
+        const path=pathFor(e.points,pointer,studio?.links?.[e.id]?.kind==="callout");
         gl.uniform3fv(uniforms.center!,stage==="tabletop"?[e.x/50,(e.z-50)/50,e.y/50]:[e.x/50,-e.y/50,(e.z-50)/50]);gl.uniform3fv(uniforms.scale!,[1,1,1]);gl.uniform3fv(uniforms.tint!,color);
         gl.bindBuffer(gl.ARRAY_BUFFER,path.handle);
         gl.enableVertexAttribArray(p);gl.vertexAttribPointer(p,3,gl.FLOAT,false,24,0);
@@ -160,16 +175,16 @@ function createRenderer(canvas:HTMLCanvasElement,stage:Stage) {
       }
       for(const t of targets){
         const e=t.entity;
-        const variant=tactile&&hardwareFor(e,studio);
-        if(variant) {
+        const form=tactile&&modelFor(e,studio);
+        if(form) {
           const [x,y,z]=t.position,w=t.radius,h=(e.height??e.width??16)/100,d=(e.depth??e.width??16)/100;
           const status=live?.nodes[e.id]?.state??(step?.fault===e.id?"error":highlighted.has(e.id)?"data":"idle");
           if(studio)shape(3,[x,-.0355,z],[w*1.02,.001,d*1.025],palette.shade,3);
-          for(const part of hardwareParts(variant)){
+          for(const part of form.parts){
             const [a,b,c]=part.at,[aw,bw,ch]=part.size;
-            shape(part.shape==="chamfer"?2:part.shape==="drum"?3:0,
+            shape(part.outline?profileFor(part.outline):part.shape==="chamfer"?2:part.shape==="drum"?3:0,
               [x+(2*a+aw-1)*w,y+(2*c+ch-1)*h,z+(2*b+bw-1)*d],[aw*w,ch*h,bw*d],
-              nativeColor(part.role,status,dark),part.role==="signal"?3:part.role==="steel"?2:1);
+              nativeColor(part.role,status,dark),part.role==="signal"?3:(part.role==="steel"||part.role==="contact")?2:1);
           }continue;
         }
         gl.uniform1f(uniforms.finish!,0);
@@ -204,24 +219,25 @@ function createRenderer(canvas:HTMLCanvasElement,stage:Stage) {
       }
       for(const flow of live?.flows??[]){const e=entities.find(e=>e.id===flow.id && e.opacity>0);if(!e?.points || !step)continue;
         const v=pointOnRoute(e.points as RouteVec[],phaseAt(reduced?step.at_ms+flow.period:ms,step.at_ms,flow.period,flow.direction));
-        shape(1,worldPoint(...v,stage),[.028,.028,.028],nativeColor("signal",flow.status,dark),3);
+        shape(1,worldPoint(v[0]+e.x,v[1]+e.y,v[2]+e.z-50,stage),[.028,.028,.028],nativeColor("signal",flow.status,dark),3);
       }
     },
-    dispose(){for(const b of buffers)gl.deleteBuffer(b.handle);for(const path of paths.values())gl.deleteBuffer(path.handle);paths.clear();gl.deleteBuffer(scaffold);gl.deleteProgram(program);},
+    dispose(){for(const b of buffers)gl.deleteBuffer(b.handle);for(const path of paths.values())gl.deleteBuffer(path.handle);paths.clear();outlines.clear();gl.deleteBuffer(scaffold);gl.deleteProgram(program);},
   };
 }
 
-export default function SceneMesh({entities,highlighted,onSelect,onUnavailable,label,language,stage="upright",tactile=false,studio,step,clock,reduced=false,onHover}:{onHover?:(id:string|null)=>void;tactile?:boolean;studio?:Studio;step?:Scene["beats"][number];clock?:SceneClock;reduced?:boolean;entities:Entity[];highlighted:ReadonlySet<string>;onSelect:(id:string)=>void;onUnavailable:()=>void;label:string;language?:string;stage?:Stage}) {
+export default function SceneMesh({entities,highlighted,onSelect,onUnavailable,label,language,stage="upright",tactile=false,studio,step,clock,reduced=false,onHover,cameraMemory,inspected}:{cameraMemory?:CameraMemory;inspected?:string|null;onHover?:(id:string|null)=>void;tactile?:boolean;studio?:Studio;step?:Scene["beats"][number];clock?:SceneClock;reduced?:boolean;entities:Entity[];highlighted:ReadonlySet<string>;onSelect:(id:string)=>void;onUnavailable:()=>void;label:string;language?:string;stage?:Stage}) {
   const labels=lessonLabels(language);
   const mat=tactile||!!studio;
   const initial=stage==="tabletop"?tabletop:upright;
   const canvas=useRef<HTMLCanvasElement>(null);
   const renderer=useRef<ReturnType<typeof createRenderer>|null>(null);
-  const [camera,setCamera]=useState(initial);
-  const desired=useRef(initial), rendered=useRef(initial), animation=useRef(0), last=useRef<number|null>(null);
+  const [camera,setCamera]=useState(()=>cameraMemory?.current??initial);
+  const [preset,setPreset]=useState<string>("");
+  const desired=useRef(camera), rendered=useRef(camera), animation=useRef(0), last=useRef<number|null>(null);
   const applyCamera=(value:Camera)=>{rendered.current=value;setCamera(value);};
-  const update=(to:Camera)=>{
-    desired.current=to;
+  const update=(to:Camera,name="")=>{
+    setPreset(name);if(cameraMemory)cameraMemory.current=to;desired.current=to;
     if(window.matchMedia("(prefers-reduced-motion: reduce)").matches || document.hidden){
       if(animation.current)cancelAnimationFrame(animation.current);
       animation.current=0;last.current=null;applyCamera(to);return;
@@ -242,7 +258,7 @@ export default function SceneMesh({entities,highlighted,onSelect,onUnavailable,l
     animation.current=requestAnimationFrame(tick);
   };
   useEffect(()=>()=>{if(animation.current)cancelAnimationFrame(animation.current);},[]);
-  const [geometrySize,setGeometrySize]=useState(0);
+  const [geometrySize,setGeometrySize]=useState({width:0,height:0});
   const drag=useRef<{x:number;y:number;yaw:number;pitch:number;pointer:number;moved:boolean}|null>(null);
   // Camera-only updates reuse target projections. Draw directly from the matching entity.
   const targets=useMemo(()=>entities.filter(e=>e.kind!=="path" && e.opacity>0).map(e=>({
@@ -255,7 +271,7 @@ export default function SceneMesh({entities,highlighted,onSelect,onUnavailable,l
     const el=canvas.current!;
     try{renderer.current=createRenderer(el,stage);}catch{onUnavailable();return;}
     const lost=(event:Event)=>{event.preventDefault();onUnavailable();};
-    const resize=new ResizeObserver(()=>setGeometrySize(i=>i+1)); resize.observe(el);
+    const resize=new ResizeObserver(entries=>{const r=entries[0]?.contentRect;if(r)setGeometrySize({width:r.width,height:r.height});}); resize.observe(el);
     el.addEventListener("webglcontextlost",lost);
     return ()=>{resize.disconnect();el.removeEventListener("webglcontextlost",lost);renderer.current?.dispose();renderer.current=null;};
   },[onUnavailable,stage]);
@@ -277,11 +293,28 @@ export default function SceneMesh({entities,highlighted,onSelect,onUnavailable,l
       .sort((a,b)=>dot(b.position,v)-dot(a.position,v))[0];
   };
   const [right,up]=basis(camera);
+  // Project label anchors using the same orthographic basis and pixel scale as drawing and hit testing.
+  // Prioritize the pinned node, then the beat focus; hidden overlaps retain full keyboard inspector labels.
+  const openLabels:{x:number;y:number;half:number}[]=[];
+  const ordered=targets.filter(t=>t.entity.kind==="box").sort((a,b)=>
+    (Number(b.id===inspected)*2+Number(highlighted.has(b.id)))-(Number(a.id===inspected)*2+Number(highlighted.has(a.id))));
+  const width=geometrySize.width||600,height=geometrySize.height||360,span=Math.min(width,height)*camera.zoom/2;
+  const nativeLabels=ordered.flatMap(t=>{
+    const e=t.entity,f=modelFor(e,studio),a=f?.anchor??[.5,.5,1];
+    const pos=stage==="tabletop"?worldPoint(e.x+((a[0]??.5)-.5)*(e.width??1),e.y+((a[1]??.5)-.5)*(e.depth??1),e.z+((a[2]??1)-.5)*(e.height??1),stage):t.position;
+    const ax=width/2+dot(pos,right)*span,ay=height/2-dot(pos,up)*span;
+    if(ax<0||ax>width||ay<0||ay>height)return [];
+    const half=Math.min(width*.46,Math.max(34,Array.from(e.label).length*4.4+10));
+    const x=Math.max(half+2,Math.min(width-half-2,ax));const y=Math.max(14,Math.min(height-14,ay-17));
+    if(openLabels.some(l=>Math.abs(l.x-x)<l.half+half+4&&Math.abs(l.y-y)<25))return [];
+    openLabels.push({x,y,half});return [{id:e.id,label:e.label,x:x/width*100,y:y/height*100}];});
+  const thai=language?.startsWith("th");
+  const positions=[["front",thai?"ด้านหน้า":"Front",0,0],["side",thai?"ด้านข้าง":"Side",Math.PI/2,0],["top",thai?"ด้านบน":"Top",0,Math.PI/2],["three-quarter",thai?"มุมเฉียง":"Three-quarter",Math.PI/4,.68],["home",thai?"มุมเริ่มต้น":"Home",initial.yaw,initial.pitch]] as const;
   const unit=(n:number)=>Math.max(10,Math.min(90,n));
   const button="tess-camera-button";
   return <>
-    <div className={"tess-scene-canvas tess-scene-mesh-stage relative mt-2"+(mat?" tess-studio":"")} data-projection="isometric" data-stage={stage} data-studio-pitch={mat?camera.pitch:undefined}>
-    <canvas className="block aspect-[5/3] w-full touch-none" ref={canvas} aria-label={label+" · "+labels.scene3d}
+    <div className={"tess-scene-canvas tess-scene-mesh-stage relative mt-2"+(mat?" tess-studio":"")} data-projection="isometric" data-stage={stage} data-studio-pitch={mat?camera.pitch:undefined} data-camera-yaw={camera.yaw} data-camera-zoom={camera.zoom} data-camera-preset={preset||undefined}>
+    <canvas className="block aspect-[5/3] w-full touch-none" ref={canvas} aria-label={label+" · "+labels.scene3d} tabIndex={0} onKeyDown={e=>{const k=e.key;if(!["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","+","=","-","Home"].includes(k))return;e.preventDefault();if(k==="Home")update(initial,"home");else if(k==="+"||k==="=")zoom(.12);else if(k==="-")zoom(-.12);else if(k==="ArrowLeft")orbit(-.22);else if(k==="ArrowRight")orbit(.22);else orbit(0,k==="ArrowUp"?.22:-.22);}}
       onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);drag.current={x:e.clientX,y:e.clientY,pointer:e.pointerId,yaw:rendered.current.yaw,pitch:rendered.current.pitch,moved:false};}}
       onPointerMove={e=>{const d=drag.current;if(!d){if(onHover&&e.pointerType!=="touch")reportHover(pick(e.currentTarget,e.clientX,e.clientY)?.id??null);return;}if(d.pointer!==e.pointerId)return; const dx=e.clientX-d.x,dy=e.clientY-d.y;if(!d.moved && Math.hypot(dx,dy)<5)return;d.moved=true;update({...desired.current,yaw:d.yaw-dx*.01,pitch:clampPitch(d.pitch+dy*.01)});}}
       onPointerLeave={()=>reportHover(null)} onPointerCancel={()=>{drag.current=null;reportHover(null);}}
@@ -291,7 +324,7 @@ export default function SceneMesh({entities,highlighted,onSelect,onUnavailable,l
         if(hit) onSelect(hit.id);
       }} />
     <div className="pointer-events-none absolute inset-0">
-      {entities.filter(e=>e.kind==="box" && e.opacity>0).map(e=>{
+      {studio?nativeLabels.map(l=><span key={l.id} className="tess-scene-mesh-label" data-emphasis={highlighted.has(l.id)||undefined} style={{left:l.x+"%",top:l.y+"%"}}>{l.label}</span>):entities.filter(e=>e.kind==="box" && e.opacity>0).map(e=>{
         const target=targets.find(t=>t.id===e.id)!;
         const pos:Vec=[target.position[0],target.position[1]+.09,target.position[2]];
         const left=unit(50+50*dot(pos,right)*.6*camera.zoom);
@@ -307,7 +340,8 @@ export default function SceneMesh({entities,highlighted,onSelect,onUnavailable,l
       <button className={button} type="button" onClick={()=>orbit(0,-.22)} aria-label={labels.down} title={labels.down}><span aria-hidden="true">↓</span></button>
       <button className={button} type="button" onClick={()=>zoom(.15)} aria-label={labels.closer} title={labels.closer}><span aria-hidden="true">+</span></button>
       <button className={button} type="button" onClick={()=>zoom(-.15)} aria-label={labels.farther} title={labels.farther}><span aria-hidden="true">−</span></button>
-      <button className={button} type="button" onClick={()=>update(initial)} aria-label={labels.reset} title={labels.reset}><span aria-hidden="true">↺</span></button>
+      <button className={button} type="button" onClick={()=>update(initial,"home")} aria-label={labels.reset} title={labels.reset}><span aria-hidden="true">↺</span></button>
     </div>
+    <div className="tess-studio-menu" role="group" aria-label={thai?"มุมกล้อง":"Camera views"}>{positions.map(([id,label,yaw,pitch])=><button className={button} type="button" key={id} aria-pressed={preset===id} onClick={()=>update({yaw,pitch,zoom:id==="home"?initial.zoom:desired.current.zoom},id)}>{label}</button>)}</div>
   </>;
 }

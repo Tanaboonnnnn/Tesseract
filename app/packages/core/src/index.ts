@@ -17,3 +17,5 @@ export * from "./classroom-read.ts";
 export * from "./scene.ts";
 
 export { isoFormat } from "./iso.ts";
+
+export { StudioSchema, STUDIO_AUTHORING_EXAMPLE, type AuthoredStudio } from "./studio.ts";

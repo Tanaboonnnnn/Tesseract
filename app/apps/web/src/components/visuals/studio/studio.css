@@ -38,3 +38,13 @@
 /* An older scene still uses its own focus and fault hues. */
 .tess-iso-stage.tess-studio:not([data-declared-studio]) [data-hardware][data-status="data"]{--studio-led:var(--iso-accent)}
 .tess-iso-stage.tess-studio:not([data-declared-studio]) [data-hardware][data-status="error"]{--studio-led:var(--iso-bad)}
+
+.tess-studio{--studio-substrate:#436c61;--studio-die:#343e47;--studio-contact:#c1a261;--studio-cell:#7b8d9e;--studio-card:#fffcf4;--studio-card-shadow:#d9ccba;--studio-chalk:#a66336;--studio-wood:#baac91}
+.dark .tess-studio{--studio-substrate:#355e55;--studio-die:#293540;--studio-contact:#d7ba7d;--studio-cell:#889eb2;--studio-card:#394856;--studio-card-shadow:#1c2935;--studio-chalk:#e2ad79;--studio-wood:#665b4e}
+.tess-hardware [data-surface="substrate"]{--face:var(--studio-substrate)}.tess-hardware [data-surface="die"]{--face:var(--studio-die)}.tess-hardware [data-surface="contact"]{--face:var(--studio-contact)}
+.tess-hardware [data-surface="cell"]{--face:var(--studio-cell)}.tess-hardware [data-surface="paper"]{--face:var(--studio-card)}.tess-hardware [data-surface="paper-shadow"]{--face:var(--studio-card-shadow)}
+.tess-hardware [data-surface="wood"]{--face:var(--studio-wood)}.tess-hardware [data-surface="ink"]{--face:var(--studio-ink)}.tess-hardware [data-surface="chalk"]{--face:var(--studio-chalk)}
+.tess-iso-stage.tess-studio [data-link-kind="pointer"] .iso-wire{stroke:var(--studio-ink);opacity:1;stroke-width:2.8}
+.tess-iso-stage.tess-studio [data-link-kind="logical"] .iso-wire{stroke-dasharray:4 5}
+
+.tess-studio [data-link-kind="callout"]{display:none}.studio-zoom-guide{pointer-events:none;fill:none;stroke:var(--studio-ink);stroke-opacity:.62;stroke-width:.7;stroke-dasharray:2 2}.studio-zoom-guide circle{fill:var(--studio-paper);stroke-dasharray:none}

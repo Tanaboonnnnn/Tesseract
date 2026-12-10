@@ -1,13 +1,14 @@
 import { memo, useLayoutEffect, useMemo, useRef } from "react";
 import { projectExplainer } from "@tesseract/core/pure";
-import { hardwareParts, phaseAt, pointOnRoute } from "./model.ts";
-import type { Entity, Flow, Part, SceneClock, Status, Variant, Vec } from "./model.ts";
+import { phaseAt, pointOnRoute } from "./model.ts";
+import type { Entity, Flow, Part, SceneClock, Status, Vec } from "./model.ts";
+import type { Form } from "./form.ts";
 const xy=(x:number,y:number,z:number)=>{const [u,v]=projectExplainer([x,y,z]);return [u*40,v*40] as const;};
 const facet=(pts:readonly (readonly number[])[])=>pts.map(p=>p.join(",")).join(" ");
 function shape(p:Part,w:number,d:number,h:number){
  const [x,y,z]=p.at;const [a,b,c]=p.size;const q=p.shape==="chamfer"?.09:0;
- const outline=p.shape==="drum"?Array.from({length:16},(_,i)=>[.5+Math.cos(i*Math.PI/8)*.5,.5+Math.sin(i*Math.PI/8)*.5]):
- q?[[q,0],[1-q,0],[1,q],[1,1-q],[1-q,1],[q,1],[0,1-q],[0,q]]:[[0,0],[1,0],[1,1],[0,1]];
+ const outline=p.outline??(p.shape==="drum"?Array.from({length:16},(_,i)=>[.5+Math.cos(i*Math.PI/8)*.5,.5+Math.sin(i*Math.PI/8)*.5]):
+ q?[[q,0],[1-q,0],[1,q],[1,1-q],[1-q,1],[q,1],[0,1-q],[0,q]]:[[0,0],[1,0],[1,1],[0,1]]);
  const up=(u:number,v:number,high:boolean)=>xy((x+a*u)*w,(y+b*v)*d,(z+(high?c:0))*h);
  return <g data-surface={p.role}>
   {outline.map(([u,v],i)=>{const [u2,v2]=outline[(i+1)%outline.length]!;const nx=v2!-v!,ny=u!-u2!;
@@ -16,14 +17,14 @@ function shape(p:Part,w:number,d:number,h:number){
   <polygon className="studio-face" points={facet(outline.map(([u,v])=>up(u!,v!,true)))}/>
  </g>;
 }
-const HardwareBody=memo(function HardwareBody({variant,w,d,h}:{variant:Variant;w:number;d:number;h:number}){
- const parts=hardwareParts(variant);
+const HardwareBody=memo(function HardwareBody({form,w,d,h}:{form:Form;w:number;d:number;h:number}){
+ const parts=form.parts;
  return <>{parts.map((p,i)=><g key={i}>{shape(p,w,d,h)}</g>)}</>;
 });
-export function Hardware({entity:e,variant,status}:{entity:Entity;variant:Variant;status:Status}){
+export function Hardware({entity:e,form,status}:{entity:Entity;form:Form;status:Status}){
  const [x,y]=xy(e.x,e.y,e.z);
- return <g transform={`translate(${x} ${y})`} className="tess-hardware" data-hardware={variant} data-status={status}>
-  <HardwareBody variant={variant} w={e.width??1} d={e.depth??1} h={e.height??1}/>
+ return <g transform={`translate(${x} ${y})`} className="tess-hardware" data-model-form={form.id} data-hardware={form.id} data-status={status}>
+  <HardwareBody form={form} w={e.width??1} d={e.depth??1} h={e.height??1}/>
  </g>;
 }
 /** A single subscription to the player's sampled clock; a paused or hidden lesson queues no frame of its own. */

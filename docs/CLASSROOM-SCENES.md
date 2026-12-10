@@ -4,6 +4,8 @@ A scene is an English UI with author-supplied labels and lesson copy in any lang
 
 New and revised MCP drafts use the orthographic 3D `explainer` stage for instructional illustrations. The 2D exception is a typed `chart` or `plot` with labeled axes and a quantitative series or function. Existing scenes and local imports keep their compatibility.
 
+For model-designed scene shapes, see [Studio model authoring](TACTILE-STUDIO.md#add-your-own-illustration-เจ้าของคอร์สหรือ-ai-ผู้เขียนทำได้). No app rebuild is needed; old scenes are unchanged.
+
 1. Ask MCP `classroom_format` with `include_scene_schema: true` for the input contract and an example.
 2. Use stable IDs, a single explainer stage, and positive solid dimensions. Animate a visible object in world X, Y, or Z for at least 300 ms between meaningful positions. A control cannot conflict with its animated track. Turn on `loop` only for a genuinely repeating process.
 3. Use labeled `chart` or `plot` for quantitative data or functions, not a scene with a flat diagram. Formulas and brief definitions can accompany the graphic in the lesson text.

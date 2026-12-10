@@ -1,4 +1,5 @@
-import type { Scene } from "@tesseract/core";
+import type { UV } from "./outline.ts";
+import type { Scene, AuthoredStudio } from "@tesseract/core";
 
 export type Vec = readonly [number,number,number];
 export type Entity = Scene["entities"][number] & {opacity:number;z:number};
@@ -6,13 +7,13 @@ export type Variant = "client-edge"|"server-blade"|"network-node"|"storage-stack
 export type Status = "idle"|"active"|"warning"|"error"|"data";
 export type Flow = {id:string; direction:"forward"|"reverse"; period:number; status:Status};
 export type StepInfo = {nodes:Readonly<Record<string,{state:Status;reading:string}>>; telemetry:string; flows?:readonly Flow[]};
-export type Studio = {nodes:Readonly<Record<string,{variant:Variant;detail:string}>>; steps:Readonly<Record<string,StepInfo>>};
+export type Studio = AuthoredStudio;
 /** An author can use a box named "Server" in a math exercise. Never inspect free text or infer traffic. */
 export function hardwareFor(e:Pick<Scene["entities"][number],"id"|"kind"|"appearance">,studio?:Studio):Variant|undefined {
  if(e.kind!=="box")return;
- return studio?.nodes[e.id]?.variant??({display:"client-edge","equipment-rack":"server-blade",splitter:"network-node",slab:undefined} as const)[e.appearance??"slab"];
+ return ({display:"client-edge","equipment-rack":"server-blade",splitter:"network-node",slab:undefined} as const)[e.appearance??"slab"];
 }
-export type Part = {shape:"chamfer"|"box"|"drum"; role:"base"|"body"|"plate"|"steel"|"socket"|"signal"; at:Vec;size:Vec};
+export type Part = {shape:"chamfer"|"box"|"drum"|"profile"; outline?:readonly UV[]; role:"base"|"body"|"plate"|"steel"|"socket"|"signal"|"substrate"|"die"|"contact"|"cell"|"paper"|"paper-shadow"|"ink"|"chalk"|"wood"; at:Vec;size:Vec};
 const part=(role:Part["role"],at:Vec,size:Vec,shape:Part["shape"]="box"):Part=>({role,at,size,shape});
 /** Local lower corners and extents, X/Y on table, Z up. Face sockets end at the authored footprint. */
 function make(v:Variant):readonly Part[] {

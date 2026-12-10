@@ -58,6 +58,7 @@ createRoot(document.getElementById("root")!).render(
               <Route path="learning/classroom/:id" element={<ClassroomPage />} />
               <Route path="learning/drafts/:id" element={<ClassroomPage draft />} />
               <Route path="learning/studio/cache" element={<StudioLab />} />
+              <Route path="learning/studio/pointer" element={<StudioLab example="pointer" />} />
               <Route path="learning/:id" element={<LearningDetail />} />
               <Route path="learning/:id/visuals/:vid" element={<VisualPage />} />
               <Route path="skills" element={<Skills />} />

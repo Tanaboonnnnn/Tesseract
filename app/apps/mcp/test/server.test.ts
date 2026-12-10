@@ -879,3 +879,20 @@ it.each(["local", "remote", "classroom"] as const)(
     expect(db.listPublished()).toEqual([]);
   },
 );
+
+it("model authors can discover, validate and stage a fresh external form through the existing Classroom tools",async()=>{
+ const {call,store}=await connect("external-model-author",{profile:"classroom"});
+ const guide=await call("classroom_format",{include_scene_schema:true});
+ expect(guide.studio_authoring).toMatch(/no app rebuild/i);expect(guide.studio_example.version).toBe(1);
+ expect(guide.scene_schema.properties.studio).toBeDefined();
+ const {readFileSync}=await import("node:fs");
+ const course=JSON.parse(readFileSync(new URL("../../../fixtures/studio-queue-course.json",import.meta.url),"utf8"));
+ const raw=course.lessons[0].blocks[1].visual;raw.data.studio.nodes.tray.form.id="fresh-queue-shape";
+ const valid=await call("validate_course_visual",{scene:raw.data});expect(valid.ok).toBe(true);
+ const bad=structuredClone(course);bad.lessons[0].blocks[1].visual.data.studio.nodes.tray.form.parts[0].outline=[[0,0],[1,1],[1,0],[0,1]];
+ const refused=await call("submit_course_draft",{request_id:"invalid-new-form",bundle:bad});expect(refused.ok).toBe(false);
+ expect(refused.issues.some((i:{path:string})=>i.path.includes("studio.nodes.tray.form.parts.0.outline"))).toBe(true);
+ expect(new ClassroomStore(store.dataDir).listDrafts()).toHaveLength(0);
+ const staged=await call("submit_course_draft",{request_id:"valid-new-form",bundle:course});expect(staged.ok).toBe(true);
+ expect(new ClassroomStore(store.dataDir).getRevision(staged.revision_id)?.bundle.lessons[0]?.blocks[1]).toMatchObject({visual:{data:{studio:raw.data.studio}}});
+});
