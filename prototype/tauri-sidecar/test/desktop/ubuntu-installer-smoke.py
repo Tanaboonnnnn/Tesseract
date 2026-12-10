@@ -92,6 +92,34 @@ def port_closed(port=24320):
         return sock.connect_ex(("127.0.0.1", port)) == errno.ECONNREFUSED
 
 
+def loopback_time_wait_only(port):
+    # Hosted x86_64 Linux /proc encodes IPv4 127.0.0.1 as 0100007F.
+    # Only the old, owned RC3 comparator used the fixed 4320 before this
+    # test's canaries. Refuse any other kernel state or endpoint on that port.
+    suffix = f":{port:04X}"
+    count = 0
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table, encoding="ascii") as sockets:
+                peer_col = "rem_address" if table == "/proc/net/tcp" else "remote_address"
+                if next(sockets, "").split()[:4] != ["sl", "local_address", peer_col, "st"]:
+                    return False
+                for line in sockets:
+                    fields = line.split()
+                    if len(fields) < 4:
+                        return False
+                    local, remote, state = fields[1:4]
+                    if local.endswith(suffix):
+                        if (table != "/proc/net/tcp" or local != "0100007F" + suffix
+                                or not re.fullmatch(r"0100007F:[0-9A-F]{4}", remote)
+                                or remote.endswith(":0000") or state != "06"):
+                            return False
+                        count += 1
+        except (OSError, UnicodeError):
+            return False
+    return count > 0
+
+
 def windows(env, title=PRODUCT):
     result = command("/usr/bin/wmctrl", "-lp", env=env)
     rows = [line.split(maxsplit=4) for line in result.splitlines()]
@@ -238,12 +266,32 @@ def run_lifecycle(deb, want):
         # Hold synthetic legacy/preview listeners; no real competitors touched.
         others = []
         def hold_unrelated_listeners():
+            # Ask before binding either canary; never enqueue our own
+            # probes on a listener whose pending accepts are test evidence.
+            assert port_closed(4320) and port_closed(14320), "Refusing a live legacy listener before canaries"
             for port in (4320, 14320):
+                rebound = False
                 s = stack.enter_context(socket.socket())
-                s.bind(("127.0.0.1", port))
+                try:
+                    s.bind(("127.0.0.1", port))
+                except OSError as exc:
+                    s.close()
+                    if port != 4320 or exc.errno != errno.EADDRINUSE:
+                        raise AssertionError(f"Cannot bind synthetic legacy listener on {port}") from exc
+                    if not port_closed(port) or not loopback_time_wait_only(port):
+                        raise AssertionError("Refusing to reuse port 4320 without sole loopback TIME_WAIT") from exc
+                    s = stack.enter_context(socket.socket())
+                    # Linux SO_REUSEADDR permits rebinding the closed TCP
+                    # endpoint, not sharing a live listener. A new successful
+                    # bind AND listen are both still mandatory (no REUSEPORT).
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    s.bind(("127.0.0.1", port))
+                    rebound = True
                 s.listen()
                 s.setblocking(False)
                 others.append(s)
+                if rebound:
+                    print("Synthetic RC3 listener reserved after verified loopback TIME_WAIT (4320).", flush=True)
         assert port_closed(4320) and port_closed(14320), "Refusing existing listeners on the hosted runner"
 
         # Save app diagnostics on the disposable fixture only.
