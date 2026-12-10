@@ -50,7 +50,8 @@ try{
       asyncNative:digest(real),syncNative:digest(realpathSync.native(data)),legacySync:digest(realpathSync(data))
     }));
   }
-  const expected={version:'0.6.8-rc.3',build:hash.digest('hex'),workspace:createHash('sha256').update(win?real.toLowerCase():real).digest('hex')};
+  // The product version is additive; retain the pinned launcher protocol and independently calculated identity.
+  const expected={version:'0.6.8-rc.3',release:'1.0.0',build:hash.digest('hex'),workspace:createHash('sha256').update(win?real.toLowerCase():real).digest('hex')};
   const boot=async()=>{const start=performance.now(),s=launch([srv,'--desktop','--data',data,'--port',String(port)]);s.stdout.resume();
     let response;for(let t=0;t<200;t++){if(s.exitCode!==null)throw Error('server exited '+s.exitCode+' '+s.diag);try{response=await req(base+'/api/session');break;}catch{}await sleep(40);}
     assert(response?.ok);assert.deepEqual(await response.json(),{app:'tesseract',ok:true,local:true,desktop:expected});return [s,Math.round(performance.now()-start)];};
