@@ -181,8 +181,17 @@ def drive(pid, mode, source=None, wal=None):
             def entered():
                 try:
                     if not focused_edit(loc): return False
-                    evidence['location']=classify(Atspi.Text.get_text(loc,0,-1))
-                    return evidence['location']=='expected'
+                    value=Atspi.Text.get_text(loc,0,-1) or ''
+                    evidence['location']=classify(value)
+                    evidence.pop('location-shape',None)
+                    # GTK SELECT_FOLDER inline completion can add a single
+                    # directory separator. Both literals denote the same Gio
+                    # local file; the returned wizard field must still equal s.
+                    if value==s+'/':
+                        evidence['location']='expected-with-directory-separator'
+                    elif evidence['location']=='other':
+                        evidence['location-shape']=(min(4096,len(value)),value.startswith(s),value.endswith('/'))
+                    return evidence['location'] in ('expected','expected-with-directory-separator')
                 except GLib.Error: return False
             run('xdotool','key','--clearmodifiers','ctrl+a')
             paste(s,entered)
@@ -215,7 +224,8 @@ def drive(pid, mode, source=None, wal=None):
             evidence['status']=report_status()
             # Only fixed stage names and categories are reported, never path text or raw UI.
             raise AssertionError(f'{e}; GTK chooser evidence = {evidence}') from None
-        print('Ubuntu native GTK chooser returned the exact fixture and reached a gated preview.',flush=True)
+        print(f"Ubuntu native GTK chooser returned the exact fixture and reached a gated preview "
+              f"(Location: {evidence['location']}).",flush=True)
 
     def arm():
         R,S=Atspi.Role,Atspi.StateType
