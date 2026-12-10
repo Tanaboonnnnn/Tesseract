@@ -196,13 +196,14 @@ def drive(pid, mode, source=None, wal=None):
             run('xdotool','key','--clearmodifiers','ctrl+a')
             paste(s,entered)
 
-            def accept(obj):
-                return (obj.get_role()==R.PUSH_BUTTON and (obj.get_name() or '').lower()=='choose folder'
-                        and usable(states(obj)))
-            button=stage('enabled affirmative button in the owned GTK chooser',lambda:controls(dlg,accept))
-            assert window(CHOOSE,pid)==chooser and int(run('xdotool','getactivewindow'))==int(chooser,16)
+            # GTK Location is an activates-default entry, and the native
+            # chooser's default response is ACCEPT. Use that real keyboard
+            # action once; a particular header-bar button need not be exposed.
             assert entered(),'GTK Location changed before accepting'
-            assert Atspi.Action.do_action(button,0),'GTK chooser affirmative action failed'
+            assert window(CHOOSE,pid)==chooser and int(run('xdotool','getactivewindow'))==int(chooser,16), (
+                'Owned GTK chooser lost the foreground before Location Return')
+            run('xdotool','key','--clearmodifiers','Return')
+            evidence['activation']='native-location-return'
             stage('native chooser closes after its one affirmative response',lambda:window(CHOOSE,pid) is None,12)
             evidence['modal']='closed'
 
