@@ -2,6 +2,10 @@ import { useMemo } from "react";
 import type { Scene } from "@tesseract/core";
 import { projectExplainer, sampleScene } from "@tesseract/core/pure";
 import "./explainer-stage.css";
+import "./studio/studio.css";
+import { Hardware, SignalBead } from "./studio/StudioArt.tsx";
+import { hardwareFor } from "./studio/model.ts";
+import type { SceneClock, Studio } from "./studio/model.ts";
 
 type Vec = readonly [number, number, number];
 type Entity = ReturnType<typeof sampleScene>["entities"][number];
@@ -91,7 +95,7 @@ function Grid({maxX,maxY}:{maxX:number;maxY:number}){
   </g>;
 }
 
-export function ExplainerStage({scene,entities,beat,time,reduced,panel}:{scene:Scene;entities:Entity[];beat:Beat;time:number;reduced:boolean;panel:string}) {
+export function ExplainerStage({scene,entities,beat,time,reduced,panel,tactile=false,studio,clock,inspected,onInspect}:{scene:Scene;entities:Entity[];beat:Beat;time:number;reduced:boolean;panel:string;tactile?:boolean;studio?:Studio;clock?:SceneClock;inspected?:string|null;onInspect?:(id:string,hover:boolean)=>void}) {
   const {viewBox,maxX,maxY}=useMemo(()=>{
     // Include all authored positions in a fixed viewBox; camera must not jump as objects move.
     const xs:number[]=[], ys:number[]=[];
@@ -126,7 +130,8 @@ export function ExplainerStage({scene,entities,beat,time,reduced,panel}:{scene:S
     (a.x+a.y+((a.width??1)+(a.depth??1))/2)-(b.x+b.y+((b.width??1)+(b.depth??1))/2)||a.z-b.z);
   const dt=Math.max(0,time-beat.at_ms);
   const shake=!reduced && dt<200 && scene.beats[scene.beats.indexOf(beat)-1]?.fault!==beat.fault ? Math.sin(dt/200*4*Math.PI)*(1-dt/200)*4 : 0;
-  return <svg className="tess-iso-stage" viewBox={viewBox} role="img" aria-label={scene.panels.find(p=>p.id===panel)?.label} data-iso-stage>
+  const info=studio?.steps[beat.id];
+  return <svg className={"tess-iso-stage"+(tactile?" tess-studio":"")} viewBox={viewBox} role="img" aria-label={scene.panels.find(p=>p.id===panel)?.label} data-iso-stage>
     <Grid maxX={maxX} maxY={maxY}/>
     {bodies.map(e=><Shadow key={e.id} e={e}/>)}
     {visible.filter(e=>e.kind==="path").map(e=><g key={e.id} data-iso-route={e.id} data-active={beat.focus?.includes(e.id)||undefined} opacity={e.opacity/100}>
@@ -134,12 +139,17 @@ export function ExplainerStage({scene,entities,beat,time,reduced,panel}:{scene:S
       {beat.focus?.includes(e.id)&&<polyline className="iso-wire iso-wire-active" points={points(projectWire(e))} strokeDasharray="6 8" strokeDashoffset={reduced?0:-Math.min(dt,950)*.22}/>}
     </g>)}
     {bodies.map(e=><g key={e.id} data-iso-entity={e.id} data-fault={beat.fault===e.id||undefined}
+      data-inspectable={tactile&&!!hardwareFor(e,studio)||undefined} data-inspected={inspected===e.id||undefined}
+      onPointerEnter={tactile&&hardwareFor(e,studio)?ev=>{if(ev.pointerType!=="touch")onInspect?.(e.id,true);}:undefined}
+      onClick={tactile&&hardwareFor(e,studio)?()=>onInspect?.(e.id,false):undefined}
       opacity={e.opacity/100} transform={beat.fault===e.id&&shake?`translate(${shake},0)`:undefined}>
-      <Solid e={e} fault={beat.fault===e.id} active={beat.focus?.includes(e.id)??false}/>
+      {tactile&&hardwareFor(e,studio)?<Hardware entity={e} variant={hardwareFor(e,studio)!}
+        status={info?.nodes[e.id]?.state??(beat.fault===e.id?"error":beat.focus?.includes(e.id)?"data":"idle")}/>:<Solid e={e} fault={beat.fault===e.id} active={beat.focus?.includes(e.id)??false}/>}
     </g>)}
     {visible.filter(e=>e.kind==="point").map(e=><g key={e.id} data-iso-packet={e.id} data-position={iso([e.x,e.y,e.z]).join(",")} opacity={e.opacity/100}>
       <Solid e={e} fault={false} active={true}/>
     </g>)}
+    {tactile&&clock&&info?.flows?.map(flow=>{const e=visible.find(e=>e.id===flow.id&&e.kind==="path");return e&&<SignalBead key={flow.id} e={e} flow={flow} at={beat.at_ms} clock={clock} reduced={reduced}/>;})}
     {bodies.map(e=><Anchor key={e.id} e={e}/>)}
   </svg>;
 }

@@ -18,6 +18,7 @@ import "./fieldbook.css";
 import "./study-instrument.css";
 const Activity = lazy(() => import("./pages/Activity.tsx").then((m) => ({ default: m.Activity })));
 const Guide = lazy(() => import("./pages/Guide.tsx").then((m) => ({ default: m.Guide })));
+const StudioLab = lazy(() => import("./pages/StudioLab.tsx").then(m=>({default:m.StudioLab})));
 const VisualPage = lazy(() => import("./pages/VisualPage.tsx").then((m) => ({ default: m.VisualPage })));
 const Settings = lazy(() => import("./pages/Settings.tsx").then((m) => ({ default: m.Settings })));
 import { Home } from "./pages/Home.tsx";
@@ -56,6 +57,7 @@ createRoot(document.getElementById("root")!).render(
               <Route path="learning" element={<Learning />} />
               <Route path="learning/classroom/:id" element={<ClassroomPage />} />
               <Route path="learning/drafts/:id" element={<ClassroomPage draft />} />
+              <Route path="learning/studio/cache" element={<StudioLab />} />
               <Route path="learning/:id" element={<LearningDetail />} />
               <Route path="learning/:id/visuals/:vid" element={<VisualPage />} />
               <Route path="skills" element={<Skills />} />

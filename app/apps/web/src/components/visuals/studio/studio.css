@@ -1,0 +1,36 @@
+/* Material changes are scoped to the visual; no app-wide palette or foreign assets. */
+.tess-studio,.tess-studio-menu{
+ --studio-paper:#f4f3ef;--studio-grid:#e5e3dc;--studio-base:#c2bfb6;--studio-body:#eae8e2;--studio-plate:#faf9f6;
+ --studio-steel:#9b9d9d;--studio-socket:#48525c;--studio-outline:#777a76;--studio-ink:#233038;--studio-dim:#657079;
+ --studio-led:#60717c;--studio-active:#10b981;--studio-warning:#f59e0b;--studio-error:#ef4444;--studio-data:#38bdf8;
+}
+.dark .tess-studio,.dark .tess-studio-menu{
+ --studio-paper:#0b0e14;--studio-grid:#18202f;--studio-base:#111622;--studio-body:#243049;--studio-plate:#34435b;
+ --studio-steel:#7c889b;--studio-socket:#101722;--studio-outline:#526074;--studio-ink:#ecf0f4;--studio-dim:#aebacb;--studio-led:#60718a;
+}
+.tess-iso-stage.tess-studio{--iso-bg:var(--studio-paper);--iso-ink:var(--studio-ink);--iso-ink-soft:var(--studio-dim);background:var(--studio-paper)}
+.tess-studio [data-status="active"]{--studio-led:var(--studio-active)}
+.tess-studio [data-status="warning"]{--studio-led:var(--studio-warning)}
+.tess-studio [data-status="error"]{--studio-led:var(--studio-error)}
+.tess-studio [data-status="data"]{--studio-led:var(--studio-data)}
+.tess-hardware [data-surface]{--face:var(--studio-body)}
+.tess-hardware [data-surface="base"]{--face:var(--studio-base)}
+.tess-hardware [data-surface="plate"]{--face:var(--studio-plate)}
+.tess-hardware [data-surface="steel"]{--face:var(--studio-steel)}
+.tess-hardware [data-surface="socket"]{--face:var(--studio-socket)}
+.tess-hardware [data-surface="signal"]{--face:var(--studio-led)}
+.tess-hardware polygon{stroke:var(--studio-outline);stroke-width:.48;stroke-linejoin:round}
+.studio-face{fill:var(--face)}.studio-side-a{fill:color-mix(in srgb,var(--face),#8794a0 21%)}.studio-side-b{fill:color-mix(in srgb,var(--face),#24303d 32%)}
+.studio-bead-halo{fill:var(--studio-led);opacity:.23}.studio-bead-core{fill:var(--studio-led);stroke:var(--studio-ink);stroke-width:.8}
+.tess-studio .iso-wire{stroke:var(--studio-dim)}.tess-studio .iso-wire-active{stroke:var(--studio-data)}
+.tess-studio [data-inspectable]{cursor:pointer}.tess-studio [data-inspected="true"] .studio-face{stroke:var(--studio-ink);stroke-width:1.4}
+.tess-studio-menu{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;color:var(--ink,inherit);margin:.65rem 0}
+.tess-studio-menu button,.studio-action{font:inherit;border:1px solid var(--line);border-radius:.45rem;min-height:44px;padding:.38rem .7rem;background:transparent;color:inherit}
+.tess-studio-menu button[aria-pressed="true"]{background:var(--lane);box-shadow:inset 0 -2px currentColor}
+.studio-reading{font-size:.9rem;line-height:1.5;border-inline-start:3px solid var(--studio-dim,currentColor);padding:.35rem .75rem;margin:.45rem 0}
+.studio-stage-choice{font-size:.875rem}.studio-stage-choice legend{font-weight:600}
+.tess-studio-menu button:focus-visible,.studio-action:focus-visible{outline:2px solid currentColor;outline-offset:3px}
+@media(prefers-reduced-motion:reduce){.tess-studio *{transition-duration:0s!important}}
+
+
+.tess-scene-mesh-stage.tess-studio{background:var(--studio-paper)}

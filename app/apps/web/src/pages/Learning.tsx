@@ -27,6 +27,7 @@ export function Learning() {
     <>
       <PageHeader title="Learning" subtitle={usesReadingLayout(layout)?"Return to a course or choose what to learn next.":undefined}/>
       {usesReadingLayout(layout)&&courses.length>0&&<div className="mb-5"><FieldbookCourseHero courses={courses}/></div>}
+      <div className="mb-4"><Link to="/learning/studio/cache" className="text-sm underline">Open the 3D cache lab</Link></div>
       <CourseActions />
       <div className="seg mb-5">
         {FILTERS.map((f) => (
