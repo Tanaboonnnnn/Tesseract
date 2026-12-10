@@ -29,7 +29,6 @@ function make(v:Variant):readonly Part[] {
 }
 const cache=new Map<Variant,readonly Part[]>();
 export function hardwareParts(v:Variant){let p=cache.get(v);if(!p){p=make(v);cache.set(v,p);}return p;}
-export const statusLabel:Record<Status,string>={idle:"Standby",active:"Active",warning:"Warning",error:"Fault",data:"Signal"};
 export function phaseAt(time:number,start:number,period:number,direction:Flow["direction"]){
  const phase=Math.min(1,Math.max(0,(time-start)/Math.max(1,period)));
  return direction==="reverse"?1-phase:phase;
@@ -49,4 +48,3 @@ export function createSceneClock():SceneClock & {publish:(ms:number)=>void} {
  const listeners=new Set<(ms:number)=>void>();let ms=0;
  return {read:()=>ms,subscribe:fn=>{listeners.add(fn);return ()=>{listeners.delete(fn);};},publish:next=>{ms=next;for(const fn of listeners)fn(next);}};
 }
-

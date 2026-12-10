@@ -1,6 +1,7 @@
 import "./scene-layout.css";
 import { MeshStudio } from "./studio/MeshStudio.tsx";
-import { createSceneClock, hardwareFor, statusLabel } from "./studio/model.ts";
+import { createSceneClock, hardwareFor } from "./studio/model.ts";
+import { studioCopy } from "./studio/copy.ts";
 import type { Studio } from "./studio/model.ts";
 import { ExplainerStage } from "./ExplainerStage.tsx";
 import { lessonLabels } from "../../lib/lesson-language.ts";
@@ -15,7 +16,7 @@ import { PlaybackRateControl } from "./PlaybackRateControl.tsx";
 const SceneMesh = lazy(()=>import("./SceneMesh.tsx"));
 type MeshProps = React.ComponentProps<typeof SceneMesh>;
 function OptionalMesh({fallback, ...props}: Omit<MeshProps,"onUnavailable"> & {fallback:ReactNode}) {
-  const [surfaces,setSurfaces]=useState(true);
+  const [surfaces,setSurfaces]=useState(false);
   const decorated=props.entities.some(e=>hardwareFor(e));
   const [view,setView]=useState<"flat"|"mesh"|"unavailable">("flat");
   const labels=lessonLabels(props.language);
@@ -23,7 +24,7 @@ function OptionalMesh({fallback, ...props}: Omit<MeshProps,"onUnavailable"> & {f
   return <>
     {view==="mesh" ? <Suspense fallback={fallback}><SceneMesh {...props} tactile={surfaces&&decorated} onUnavailable={unavailable}/></Suspense> : fallback}
     <div className="mb-2 flex flex-wrap items-center gap-2">
-      {view==="mesh"&&decorated&&<button type="button" className="studio-action" aria-pressed={surfaces} onClick={()=>setSurfaces(x=>!x)}>Studio surfaces</button>}
+      {view==="mesh"&&decorated&&<button type="button" className="studio-action" aria-pressed={surfaces} onClick={()=>setSurfaces(x=>!x)}>{studioCopy(props.language).surfaces}</button>}
       {view==="unavailable" ? <p className="text-xs">{labels.unavailable}</p> :
       <button type="button" className="rounded-md border border-[var(--line)] px-2 py-1 text-sm" onClick={()=>setView(view==="mesh"?"flat":"mesh")}>{view==="mesh"?labels.flat:labels.open3d}</button>}
     </div>
@@ -47,7 +48,8 @@ export function ScenePlayer({ scene, title, language, studio }: { scene:Scene; t
   const root = useRef<HTMLElement>(null);
   const clock = useRef(0);
   const [signalClock]=useState(createSceneClock);
-  const [presentation,setPresentation]=useState<"tactile"|"original"|"orbit">("tactile");
+  const [presentation,setPresentation]=useState<"tactile"|"original"|"orbit">(studio?"tactile":"original");
+  const strings=studioCopy(language);
   const [pinnedNode,setPinnedNode]=useState<string|null>(null),[hoverNode,setHoverNode]=useState<string|null>(null);
   const hardware=useMemo(()=>scene.entities.filter(e=>hardwareFor(e,studio)),[scene,studio]);
   const tactile=presentation!=="original" && hardware.length>0;
@@ -152,8 +154,8 @@ export function ScenePlayer({ scene, title, language, studio }: { scene:Scene; t
   const toggle = (key:string)=>setPinned(old=>old===key ? null : key);
 
   return <section ref={root} aria-label={title} data-explainer={explainer||undefined} className="tess-scene-layout tess-scene-editorial my-4 min-w-0 rounded-xl border border-[var(--line)] p-4 sm:p-6" onKeyDown={e=>{if(e.key==="Escape"){setPinned(null);setHover(null);setFocus(null);setPinnedNode(null);setHoverNode(null);}}}>
-    {explainer&&hardware.length>0&&<fieldset className="tess-studio-menu studio-stage-choice"><legend>Model view</legend>
-      {(["tactile",...(studio?["orbit" as const]:[]),...(!studio?["original" as const]:[])] as const).map(v=><button type="button" key={v} aria-pressed={presentation===v} onClick={()=>setPresentation(v)}>{v==="tactile"?"Studio":v==="orbit"?"Orbit in 3D":"Original"}</button>)}
+    {explainer&&hardware.length>0&&<fieldset className="tess-studio-menu studio-stage-choice"><legend>{strings.view}</legend>
+      {(["tactile",...(studio?["orbit" as const]:[]),...(!studio?["original" as const]:[])] as const).map(v=><button type="button" key={v} aria-pressed={presentation===v} onClick={()=>setPresentation(v)}>{v==="tactile"?strings.studio:v==="orbit"?strings.orbit:strings.original}</button>)}
     </fieldset>}
     <div className="tess-scene-panels min-w-0 gap-3" data-layout={layout}>
       {scene.panels.map(panel=><section key={panel.id} data-panel-kind={panel.kind} className="tess-scene-panel min-w-0">
@@ -164,8 +166,8 @@ export function ScenePlayer({ scene, title, language, studio }: { scene:Scene; t
         </div> : panel.kind==="inspect" ? <div className="mt-2 flex flex-wrap gap-2">{scene.bindings?.filter(b=>b.panel===panel.id).map(b=><button key={b.id} type="button" className={button+" break-words "+linkClass(b.id)} aria-pressed={pinned===b.id} disabled={!b.target_ids.some(t=>shown.has(t))} onPointerEnter={e=>{if(e.pointerType!=="touch")setHover(b.id);}} onPointerLeave={()=>setHover(null)} onFocus={()=>setFocus(b.id)} onBlur={()=>setFocus(null)} onClick={()=>toggle(b.id)}>{b.term}</button>)}</div> :
           <>
           {panel.kind==="mesh" && panel.stage==="explainer" ? (() => {
-            const drawing=<ExplainerStage scene={scene} entities={entities} beat={beat} time={time} reduced={reduced} panel={panel.id} tactile={tactile} studio={studio} clock={signalClock} inspected={inspected} onInspect={inspect}/>;
-            return studio?<MeshStudio show={presentation==="orbit"} scene={scene} entities={entities} panel={panel.id} beat={beat} studio={studio} clock={signalClock} reduced={reduced} onSelect={id=>inspect(id,false)} inspected={inspected} fallback={drawing}/>:drawing;
+            const drawing=<ExplainerStage scene={scene} entities={entities} beat={beat} time={time} reduced={reduced} panel={panel.id} tactile={tactile} studio={studio} clock={signalClock} inspected={inspected} onInspect={inspect} clearHover={()=>setHoverNode(null)}/>;
+            return studio?<MeshStudio onHover={setHoverNode} language={language} show={presentation==="orbit"} scene={scene} entities={entities} panel={panel.id} beat={beat} studio={studio} clock={signalClock} reduced={reduced} onSelect={id=>inspect(id,false)} inspected={inspected} fallback={drawing}/>:drawing;
           })() : (() => {
             const drawing = <svg className="tess-scene-canvas mt-2 h-auto w-full" data-projection={panel.kind==="diagram"?panel.projection:panel.kind==="mesh"?"isometric":undefined} viewBox="0 0 420 214" aria-label={panel.label}>
             {panel.kind==="plot" && <g fill="none" stroke="currentColor" opacity=".45"><path d="M25 18 V180 H395" /><path d="M25 140 H395 M25 100 H395 M25 60 H395" opacity=".3" /></g>}
@@ -208,21 +210,21 @@ export function ScenePlayer({ scene, title, language, studio }: { scene:Scene; t
         }
       </section>)}
     </div>
-    {explainer&&tactile&&<div className="tess-studio-menu" aria-label="Inspect hardware" onPointerLeave={()=>setHoverNode(null)}>
-      <span className="text-sm font-semibold">Inspect</span>
+    {explainer&&tactile&&<div className="tess-studio-menu" aria-label={strings.inspect} onPointerLeave={()=>setHoverNode(null)}>
+      <span className="text-sm font-semibold">{strings.inspect}</span>
       {hardware.filter(e=>shown.has(e.id)).map(e=><button key={e.id} type="button" aria-pressed={pinnedNode===e.id} onMouseEnter={()=>setHoverNode(e.id)} onFocus={()=>setHoverNode(e.id)} onBlur={()=>setHoverNode(null)} onClick={()=>inspect(e.id,false)}>{e.label}</button>)}
     </div>}
     {explainer&&tactile&&inspected&&shown.has(inspected)&&<p className="studio-reading"><strong>{scene.entities.find(e=>e.id===inspected)?.label}:</strong>{" "}
-      {studio?.nodes[inspected]?.detail??"Authored model"} · {live?.nodes[inspected]?statusLabel[live.nodes[inspected]!.state]+": "+live.nodes[inspected]!.reading:beat.fault===inspected?"Fault":beat.focus?.includes(inspected)?"In focus":"Not in focus"}
+      {studio?.nodes[inspected]?.detail??strings.model} · {live?.nodes[inspected]?strings.statuses[live.nodes[inspected]!.state]+": "+live.nodes[inspected]!.reading:beat.fault===inspected?strings.fault:beat.focus?.includes(inspected)?strings.inFocus:strings.outside}
     </p>}
-    {live&&<p className="studio-reading" aria-label="Step telemetry">{live.telemetry}</p>}
+    {live&&<p className="studio-reading" aria-label={strings.telemetry}>{live.telemetry}</p>}
     {!!scene.legend?.length && <ul className="flex flex-wrap gap-x-4 gap-y-1 text-sm" aria-label={labels.legend}>
       {scene.legend.map((item,i)=><li key={i} className="inline-flex items-center gap-1.5"><span aria-hidden="true" className="size-2 rounded-full" style={{background:TONE[item.tone]}}/>{item.label}</li>)}
     </ul>}
     {link && !formulaShowsExplanation && <p className="break-words text-sm"><strong>{link.term}:</strong> {link.explanation}</p>}
     <div className="tess-scene-transport">
       <div className="flex flex-wrap items-center gap-2">
-        {!(explainer&&reduced)&&<><button type="button" className={button+" min-h-11 bg-accent-600 font-semibold text-white hover:bg-accent-700"} onClick={playing?()=>setMode("pause"):play}>{playing?labels.pause:labels.play}</button>
+        {!(explainer&&reduced)&&<><button type="button" className={button+" min-h-11 bg-accent-600 font-semibold text-white hover:bg-accent-700"} onClick={playing?()=>{displayTime(clock.current);setMode("pause");}:play}>{playing?labels.pause:labels.play}</button>
         <button type="button" className={button+" min-h-11"} onClick={()=>{displayTime(0);play();}}>{labels.replay}</button>
         <PlaybackRateControl rate={speed} onChange={setSpeed} label={labels.speed}/></>}
         {explainer&&<><button type="button" aria-label={language?.startsWith("th")?"ขั้นก่อนหน้า":"Previous step"} className={button+" min-h-11 min-w-11"} disabled={step===0} onClick={()=>selectBeat(step-1)}>←</button>

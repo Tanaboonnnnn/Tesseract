@@ -26,4 +26,3 @@ export function cacheLesson(mode:CacheMode):{scene:Scene;studio:Studio} {
   beats:steps.map((s,i)=>({id:s.id,at_ms:i*INTERVAL,label:s.title,text:s.caption,focus:[...Object.keys(s.info.nodes),...(s.info.flows??[]).map(f=>f.id)]}))},
   studio:{nodes,steps:Object.fromEntries(steps.map(s=>[s.id,s.info]))}};
 }
-

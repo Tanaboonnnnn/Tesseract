@@ -22,7 +22,7 @@
 .tess-hardware polygon{stroke:var(--studio-outline);stroke-width:.48;stroke-linejoin:round}
 .studio-face{fill:var(--face)}.studio-side-a{fill:color-mix(in srgb,var(--face),#8794a0 21%)}.studio-side-b{fill:color-mix(in srgb,var(--face),#24303d 32%)}
 .studio-bead-halo{fill:var(--studio-led);opacity:.23}.studio-bead-core{fill:var(--studio-led);stroke:var(--studio-ink);stroke-width:.8}
-.tess-studio .iso-wire{stroke:var(--studio-dim)}.tess-studio .iso-wire-active{stroke:var(--studio-data)}
+.tess-studio[data-declared-studio] .iso-wire{stroke:var(--studio-dim)}.tess-studio[data-declared-studio] .iso-wire-active{stroke:var(--studio-data)}
 .tess-studio [data-inspectable]{cursor:pointer}.tess-studio [data-inspected="true"] .studio-face{stroke:var(--studio-ink);stroke-width:1.4}
 .tess-studio-menu{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;color:var(--ink,inherit);margin:.65rem 0}
 .tess-studio-menu button,.studio-action{font:inherit;border:1px solid var(--line);border-radius:.45rem;min-height:44px;padding:.38rem .7rem;background:transparent;color:inherit}
@@ -34,3 +34,7 @@
 
 
 .tess-scene-mesh-stage.tess-studio{background:var(--studio-paper)}
+
+/* An older scene still uses its own focus and fault hues. */
+.tess-iso-stage.tess-studio:not([data-declared-studio]) [data-hardware][data-status="data"]{--studio-led:var(--iso-accent)}
+.tess-iso-stage.tess-studio:not([data-declared-studio]) [data-hardware][data-status="error"]{--studio-led:var(--iso-bad)}

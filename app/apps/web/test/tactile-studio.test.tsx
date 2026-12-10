@@ -35,3 +35,41 @@ test.each(['hit','miss'] as const)('five authored cache steps validate and route
  expect(cpu.width).toBeCloseTo(origin.width!*fit.scale);expect(cpu.height).toBeCloseTo(origin.height!*fit.scale);
  expect(es.find(e=>e.id==='cpu-bus')?.points?.[0]).toEqual(expect.arrayContaining([expect.any(Number)]));expect(JSON.stringify(scene)).toBe(saved);
 });
+
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { readFileSync } from 'node:fs';
+import { ExplainerStage } from '../src/components/visuals/ExplainerStage.tsx';
+import { studioCopy } from '../src/components/visuals/studio/copy.ts';
+import { createSceneClock } from '../src/components/visuals/studio/model.ts';
+
+test('reference educational geometry, fault IDs, paths and packet coordinates survive the opt-in overlay',()=>{
+ const source=readFileSync(new URL('../../../fixtures/motion/load-balancer-iso.json',import.meta.url),'utf8');
+ const scene=SceneSchema.parse(JSON.parse(source));const before=JSON.stringify(scene);
+ for(const ms of [0,1500,4700,8499]){
+  const {entities,beat}=sampleScene(scene,ms);
+  const draw=(tactile:boolean)=>renderToStaticMarkup(createElement(ExplainerStage,{scene,entities,beat,time:ms,reduced:true,panel:'stage',tactile}));
+  const a=draw(false),b=draw(true);
+  expect(b).toContain('data-authored-symbol="fork"');expect(a).not.toContain('data-hardware');expect(b).not.toContain('data-studio-bead');
+  for(const pattern of [/viewBox="([^"]+)"/g,/data-iso-route="([^"]+)"/g,/data-position="([^"]+)"/g,/data-iso-entity="([^"]+)"/g,/data-fault="([^"]+)"/g]){
+   expect([...a.matchAll(pattern)].map(x=>x[1])).toEqual([...b.matchAll(pattern)].map(x=>x[1]));
+  }
+ }
+ expect(JSON.stringify(scene)).toBe(before);
+});
+test('the old generic lifting rig retains every untagged outline without a hardware interpretation',()=>{
+ const scene=SceneSchema.parse(JSON.parse(readFileSync(new URL('../../../fixtures/motion/lift-iso.json',import.meta.url),'utf8')));
+ const untagged=scene.entities.filter(e=>!e.appearance);expect(untagged.every(e=>hardwareFor(e)===undefined)).toBe(true);
+ expect(scene.entities.filter(e=>hardwareFor(e)).map(e=>e.id)).toEqual(['frame']);
+ expect(hardwareFor(scene.entities.find(e=>e.id==='deck')!)).toBeUndefined();
+ expect(hardwareFor(scene.entities.find(e=>e.id==='load')!)).toBeUndefined();
+});
+test('an authored route is never absent from the active step and returns the same phase after re-sampling',()=>{
+ for(const mode of ['hit','miss'] as const){const {scene,studio}=cacheLesson(mode);
+  for(const b of scene.beats)for(const f of studio.steps[b.id]?.flows??[]){
+   expect(b.focus).toContain(f.id);expect(phaseAt(b.at_ms+f.period,b.at_ms,f.period,f.direction)).toBe(f.direction==='forward'?1:0);
+  }}
+ const bus=createSceneClock(),frames:number[]=[];const unsub=bus.subscribe(t=>frames.push(t));bus.publish(370);unsub();bus.publish(512);
+ expect(frames).toEqual([370]);expect(bus.read()).toBe(512);
+ expect(studioCopy('th-TH').original).toBe('ต้นฉบับ');expect(studioCopy('en').original).toBe('Original');
+});

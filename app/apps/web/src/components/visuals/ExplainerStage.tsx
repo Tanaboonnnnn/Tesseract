@@ -95,7 +95,7 @@ function Grid({maxX,maxY}:{maxX:number;maxY:number}){
   </g>;
 }
 
-export function ExplainerStage({scene,entities,beat,time,reduced,panel,tactile=false,studio,clock,inspected,onInspect}:{scene:Scene;entities:Entity[];beat:Beat;time:number;reduced:boolean;panel:string;tactile?:boolean;studio?:Studio;clock?:SceneClock;inspected?:string|null;onInspect?:(id:string,hover:boolean)=>void}) {
+export function ExplainerStage({scene,entities,beat,time,reduced,panel,tactile=false,studio,clock,inspected,onInspect,clearHover}:{scene:Scene;entities:Entity[];beat:Beat;time:number;reduced:boolean;panel:string;tactile?:boolean;studio?:Studio;clock?:SceneClock;inspected?:string|null;onInspect?:(id:string,hover:boolean)=>void;clearHover?:()=>void}) {
   const {viewBox,maxX,maxY}=useMemo(()=>{
     // Include all authored positions in a fixed viewBox; camera must not jump as objects move.
     const xs:number[]=[], ys:number[]=[];
@@ -131,7 +131,7 @@ export function ExplainerStage({scene,entities,beat,time,reduced,panel,tactile=f
   const dt=Math.max(0,time-beat.at_ms);
   const shake=!reduced && dt<200 && scene.beats[scene.beats.indexOf(beat)-1]?.fault!==beat.fault ? Math.sin(dt/200*4*Math.PI)*(1-dt/200)*4 : 0;
   const info=studio?.steps[beat.id];
-  return <svg className={"tess-iso-stage"+(tactile?" tess-studio":"")} viewBox={viewBox} role="img" aria-label={scene.panels.find(p=>p.id===panel)?.label} data-iso-stage>
+  return <svg data-declared-studio={!!studio||undefined} className={"tess-iso-stage"+(tactile?" tess-studio":"")} viewBox={viewBox} role="img" aria-label={scene.panels.find(p=>p.id===panel)?.label} data-iso-stage>
     <Grid maxX={maxX} maxY={maxY}/>
     {bodies.map(e=><Shadow key={e.id} e={e}/>)}
     {visible.filter(e=>e.kind==="path").map(e=><g key={e.id} data-iso-route={e.id} data-active={beat.focus?.includes(e.id)||undefined} opacity={e.opacity/100}>
@@ -141,10 +141,16 @@ export function ExplainerStage({scene,entities,beat,time,reduced,panel,tactile=f
     {bodies.map(e=><g key={e.id} data-iso-entity={e.id} data-fault={beat.fault===e.id||undefined}
       data-inspectable={tactile&&!!hardwareFor(e,studio)||undefined} data-inspected={inspected===e.id||undefined}
       onPointerEnter={tactile&&hardwareFor(e,studio)?ev=>{if(ev.pointerType!=="touch")onInspect?.(e.id,true);}:undefined}
+      onPointerLeave={tactile&&hardwareFor(e,studio)?clearHover:undefined}
       onClick={tactile&&hardwareFor(e,studio)?()=>onInspect?.(e.id,false):undefined}
       opacity={e.opacity/100} transform={beat.fault===e.id&&shake?`translate(${shake},0)`:undefined}>
       {tactile&&hardwareFor(e,studio)?<Hardware entity={e} variant={hardwareFor(e,studio)!}
         status={info?.nodes[e.id]?.state??(beat.fault===e.id?"error":beat.focus?.includes(e.id)?"data":"idle")}/>:<Solid e={e} fault={beat.fault===e.id} active={beat.focus?.includes(e.id)??false}/>}
+      {tactile&&e.appearance==="splitter"&&<g aria-hidden="true" data-authored-symbol="fork">
+        {[.26,.74].map(v=>{const x=e.x,y=e.y,z=e.z+(e.height??1)+.04,w=e.width??1,d=e.depth??1;
+          return <g key={v}>{detail([[x+w*.21,y+d*.5,z],[x+w*.5,y+d*.5,z],[x+w*.80,y+d*v,z]])}
+            <polygon points={points([[x+w*.855,y+d*v,z],[x+w*.74,y+d*(v-.05),z],[x+w*.74,y+d*(v+.05),z]])} fill={fill("ink")}/></g>;})}
+      </g>}
     </g>)}
     {visible.filter(e=>e.kind==="point").map(e=><g key={e.id} data-iso-packet={e.id} data-position={iso([e.x,e.y,e.z]).join(",")} opacity={e.opacity/100}>
       <Solid e={e} fault={false} active={true}/>

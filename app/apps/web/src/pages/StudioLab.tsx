@@ -18,4 +18,3 @@ export function StudioLab(){
   <ScenePlayer key={mode} scene={scene} studio={studio} title={mode==="hit"?"Cache hit model":"Cache miss model"}/>
  </main>;
 }
-

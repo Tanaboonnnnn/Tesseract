@@ -24,4 +24,3 @@ export function toNative(entities:Entity[],f:ReturnType<typeof fitExplainer>):En
   return {...e,x:f.x(e.x+(e.kind==="box"?w/2:0)),y:f.y(e.y+(e.kind==="box"?d/2:0)),z:f.z(e.z+h/2),width:w*f.scale,height:h*f.scale,depth:d*f.scale};
  });
 }
-

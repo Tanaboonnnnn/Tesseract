@@ -18,4 +18,3 @@ export function nativePrism(circular=false):Float32Array {
   for(const v of [[0,-1,0],a0,b0])data.push(...v,0,-1,0);
  }return new Float32Array(data);
 }
-

@@ -38,4 +38,3 @@ export function SignalBead({e,flow,at,clock,reduced}:{e:Entity;flow:Flow;at:numb
   <circle r="6.6" className="studio-bead-halo"/><circle r="3.5" className="studio-bead-core"/>
  </g>;
 }
-

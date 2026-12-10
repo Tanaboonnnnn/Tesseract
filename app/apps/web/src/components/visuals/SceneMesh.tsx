@@ -211,7 +211,7 @@ function createRenderer(canvas:HTMLCanvasElement,stage:Stage) {
   };
 }
 
-export default function SceneMesh({entities,highlighted,onSelect,onUnavailable,label,language,stage="upright",tactile=false,studio,step,clock,reduced=false}:{tactile?:boolean;studio?:Studio;step?:Scene["beats"][number];clock?:SceneClock;reduced?:boolean;entities:Entity[];highlighted:ReadonlySet<string>;onSelect:(id:string)=>void;onUnavailable:()=>void;label:string;language?:string;stage?:Stage}) {
+export default function SceneMesh({entities,highlighted,onSelect,onUnavailable,label,language,stage="upright",tactile=false,studio,step,clock,reduced=false,onHover}:{onHover?:(id:string|null)=>void;tactile?:boolean;studio?:Studio;step?:Scene["beats"][number];clock?:SceneClock;reduced?:boolean;entities:Entity[];highlighted:ReadonlySet<string>;onSelect:(id:string)=>void;onUnavailable:()=>void;label:string;language?:string;stage?:Stage}) {
   const labels=lessonLabels(language);
   const mat=tactile||!!studio;
   const initial=stage==="tabletop"?tabletop:upright;
@@ -269,6 +269,13 @@ export default function SceneMesh({entities,highlighted,onSelect,onUnavailable,l
   const clampPitch=(p:number)=>mat?Math.min(Math.PI/3,Math.max(Math.PI/2-Math.PI/2.25,p)):Math.min(1.3,Math.max(-1.3,p));
   const orbit=(yaw:number,pitch=0)=>{const c=desired.current;update({...c,yaw:c.yaw+yaw,pitch:clampPitch(c.pitch+pitch)});};
   const zoom=(direction:number)=>{const c=desired.current;update({...c,zoom:Math.min(1.65,Math.max(.6,c.zoom+direction))});};
+  const hovered=useRef<string|null>(null);
+  const reportHover=(next:string|null)=>{if(next!==hovered.current){hovered.current=next;onHover?.(next);}};
+  const pick=(el:HTMLCanvasElement,clientX:number,clientY:number)=>{
+    const b=el.getBoundingClientRect(),[r,u,v]=basis(rendered.current),span=Math.min(b.width,b.height)*rendered.current.zoom/2;
+    return targets.filter(t=>Math.hypot(clientX-(b.x+b.width/2+dot(t.position,r)*span),clientY-(b.y+b.height/2-dot(t.position,u)*span))<=Math.max(10,t.radius*span))
+      .sort((a,b)=>dot(b.position,v)-dot(a.position,v))[0];
+  };
   const [right,up]=basis(camera);
   const unit=(n:number)=>Math.max(10,Math.min(90,n));
   const button="tess-camera-button";
@@ -276,13 +283,11 @@ export default function SceneMesh({entities,highlighted,onSelect,onUnavailable,l
     <div className={"tess-scene-canvas tess-scene-mesh-stage relative mt-2"+(mat?" tess-studio":"")} data-projection="isometric" data-stage={stage} data-studio-pitch={mat?camera.pitch:undefined}>
     <canvas className="block aspect-[5/3] w-full touch-none" ref={canvas} aria-label={label+" · "+labels.scene3d}
       onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);drag.current={x:e.clientX,y:e.clientY,pointer:e.pointerId,yaw:rendered.current.yaw,pitch:rendered.current.pitch,moved:false};}}
-      onPointerMove={e=>{const d=drag.current;if(!d||d.pointer!==e.pointerId)return; const dx=e.clientX-d.x,dy=e.clientY-d.y;if(!d.moved && Math.hypot(dx,dy)<5)return;d.moved=true;update({...desired.current,yaw:d.yaw-dx*.01,pitch:clampPitch(d.pitch+dy*.01)});}}
-      onPointerCancel={()=>{drag.current=null;}}
+      onPointerMove={e=>{const d=drag.current;if(!d){if(onHover&&e.pointerType!=="touch")reportHover(pick(e.currentTarget,e.clientX,e.clientY)?.id??null);return;}if(d.pointer!==e.pointerId)return; const dx=e.clientX-d.x,dy=e.clientY-d.y;if(!d.moved && Math.hypot(dx,dy)<5)return;d.moved=true;update({...desired.current,yaw:d.yaw-dx*.01,pitch:clampPitch(d.pitch+dy*.01)});}}
+      onPointerLeave={()=>reportHover(null)} onPointerCancel={()=>{drag.current=null;reportHover(null);}}
       onPointerUp={e=>{
         const d=drag.current;drag.current=null;if(!d||d.moved)return;
-        const b=e.currentTarget.getBoundingClientRect(),[r,u,v]=basis(camera),span=Math.min(b.width,b.height)*camera.zoom/2;
-        const hit=[...targets].filter(t=>Math.hypot(e.clientX-(b.x+b.width/2+dot(t.position,r)*span),e.clientY-(b.y+b.height/2-dot(t.position,u)*span))<=Math.max(10,t.radius*span))
-          .sort((a,b)=>dot(b.position,v)-dot(a.position,v))[0];
+        const hit=pick(e.currentTarget,e.clientX,e.clientY);
         if(hit) onSelect(hit.id);
       }} />
     <div className="pointer-events-none absolute inset-0">
