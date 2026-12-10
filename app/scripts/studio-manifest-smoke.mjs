@@ -2,6 +2,7 @@
  * external JSON, import, persist through a server restart, export, and import into a different empty profile.
  * No access to any existing user state or integration accounts. Requires Playwright and Chromium paths. */
 import assert from "node:assert/strict";
+import { verifyStudioPlayback } from "./studio-playback-check.mjs";
 import { cpSync,existsSync,mkdtempSync,mkdirSync,readFileSync,readdirSync,rmSync,writeFileSync } from "node:fs";
 import {tmpdir} from "node:os";import {join,resolve,relative} from "node:path";import {pathToFileURL} from "node:url";
 import {createHash,randomUUID} from "node:crypto";import {createServer} from "node:net";import {spawn} from "node:child_process";import {once} from "node:events";
@@ -37,7 +38,7 @@ try{
  await ctx.addInitScript(()=>{if(location.protocol==="http:"&&location.hostname==="127.0.0.1")localStorage.setItem("tesseract:scene-autoplay","off");});
  const unexpected=[],errors=[];port=await freshPort();base="http://127.0.0.1:"+port;
  await ctx.route("**/*",r=>{if(new URL(r.request().url()).origin!==base){unexpected.push(r.request().url());return r.abort();}return r.continue();});
- page=await ctx.newPage();page.setDefaultTimeout(8000);page.on("pageerror",e=>errors.push(e.message));
+ page=await ctx.newPage();await page.clock.install();page.setDefaultTimeout(8000);page.on("pageerror",e=>errors.push(e.message));
  await start("first");const list=()=>fetch(base+"/api/classroom/drafts").then(x=>x.json());
  const old=await list();await preview(join(sandbox,"invalid.json"));await page.getByText(/counterclockwise|contour|outline/i).first().waitFor();
  assert.deepEqual(await list(),old,"Invalid preview must not stage a draft");
@@ -52,8 +53,7 @@ try{
  for(const t of [100,3000,3750,5000,5900]){await time.fill(String(t));await assertLabelLayout();}
  await time.fill("3500");const before=await board.locator('[data-model-form="job-disc"]').evaluate(e=>e.getAttribute("transform"));
  await time.fill("5400");const after=await board.locator('[data-model-form="job-disc"]').evaluate(e=>e.getAttribute("transform"));assert.notEqual(before,after);
- const rates={};for(const rate of [.5,1,1.5,2]){await time.fill("150");await board.getByRole("combobox").selectOption(String(rate));await board.getByRole("button",{name:"Play",exact:true}).click();const stamp=await page.evaluate(()=>performance.now()),last=Number(await time.inputValue());await wait(600);await board.getByRole("button",{name:"Pause",exact:true}).click();const dt=await page.evaluate(()=>performance.now())-stamp;
-   const v=(Number(await time.inputValue())-last)/dt;assert.ok(v>rate*.52&&v<rate*1.45,"Expected sampled speed "+rate+" got "+v);rates[rate]=+v.toFixed(2);}
+ const playback=await verifyStudioPlayback(page,board,board.locator('[data-model-form="job-disc"]'));
  await time.fill("3750");await board.getByRole("button",{name:"Queue tray",exact:true}).click();await board.getByRole("button",{name:"Orbit in 3D"}).click();
  const canvas=board.locator("canvas");await canvas.waitFor();const views=board.getByRole("group",{name:"Camera views"});const stage=board.locator("[data-camera-yaw]");
  for(const [name,id,pitch] of [["Top","top",Math.PI/2],["Front","front",0],["Side","side",0],["Three-quarter","three-quarter",.68],["Home","home",.84]]){
@@ -68,5 +68,5 @@ try{
  const out=JSON.parse(readFileSync(exported,"utf8"));assert.deepEqual(out.lessons[0].blocks[1].visual.data,scene);assert.ok(!("attempts" in out)&&!("revision_id" in out));assert.equal(out.course_id,c.course_id);
  await page.goto("about:blank");await stop();await start("second");await importOK(exported);await modelTag.waitFor();
  assert.equal(sha(readFileSync(input)),sourceHash);assert.equal(tree(bins),immutable);assert.deepEqual(unexpected,[]);assert.deepEqual(errors,[]);
- console.log(JSON.stringify({buildTreeSHA256:immutable,distinctAfterBuildModel:model,persistedAfterBackendRestart:true,invalidPreviewWrote:false,exportedSceneEqual:true,newProfileReimport:true,measuredRates:rates,namedViews:5,keyboardZoom:z,errors,unexpected},null,2));
+ console.log(JSON.stringify({buildTreeSHA256:immutable,distinctAfterBuildModel:model,persistedAfterBackendRestart:true,invalidPreviewWrote:false,exportedSceneEqual:true,newProfileReimport:true,playback,namedViews:5,keyboardZoom:z,errors,unexpected},null,2));
 }finally{await browser?.close();await stop();rmSync(sandbox,{recursive:true,force:true});}

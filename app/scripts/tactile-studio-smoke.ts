@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { serve } from "@hono/node-server";
 import { ClassroomStore, Store } from "@tesseract/core";
 import { createApp } from "../apps/server/src/app.ts";
+import { verifyStudioPlayback } from "./studio-playback-check.mjs";
 const driver=process.env.TESSERACT_PLAYWRIGHT_ENTRY;
 if(!driver)throw Error("Set TESSERACT_PLAYWRIGHT_ENTRY to Playwright Core index.mjs; optionally TESSERACT_CHROMIUM and TESSERACT_STUDIO_EVIDENCE.");
 const {chromium}=await import(pathToFileURL(resolve(driver)).href);
@@ -27,7 +28,7 @@ try{
  const base=`http://127.0.0.1:${port}`;browser=await chromium.launch({headless:true,executablePath:process.env.TESSERACT_CHROMIUM,args:["--use-angle=swiftshader","--enable-unsafe-swiftshader"]});
  const context=await browser.newContext({viewport:{width:1280,height:1000},reducedMotion:"no-preference"});
  await context.addInitScript(()=>{localStorage.setItem("tesseract:scene-autoplay","off");});
- const page=await context.newPage();page.setDefaultTimeout(8500);
+ const page=await context.newPage();await page.clock.install();page.setDefaultTimeout(8500);
  const errors:string[]=[],external:string[]=[];page.on("pageerror",e=>errors.push(e.message));
  await context.route("**/*",r=>{const u=new URL(r.request().url());if(u.origin!==base){external.push(u.origin);return r.abort();}return r.continue();});
  await page.goto(base+"/learning");await page.getByRole("link",{name:"Open the 3D cache lab"}).click();
@@ -43,13 +44,7 @@ try{
  if(evidence)await scene.screenshot({path:join(evidence,"studio-light.png")});
  await theme(true);const dark=await svg.evaluate(el=>getComputedStyle(el).backgroundColor);assert.notEqual(light,dark);assert.equal(await value(),400);
  assert.equal(await bead.getAttribute("transform"),frozen);if(evidence)await scene.screenshot({path:join(evidence,"studio-dark.png")});
- const speeds:Record<string,number>={};
- for(const rate of [.5,1,1.5,2]){
-  await seek(120);await scene.getByRole("combobox").selectOption(String(rate));await scene.getByRole("button",{name:"Play",exact:true}).click();
-  const mark=await page.evaluate(()=>performance.now());const first=await value();await page.waitForTimeout(630);await scene.getByRole("button",{name:"Pause",exact:true}).click();
-  const elapsed=await page.evaluate(()=>performance.now())-mark,advance=await value()-first;assert.ok(advance/elapsed>rate*.54&&advance/elapsed<rate*1.38,`rate ${rate}: ${advance}/${elapsed}`);speeds[String(rate)]=+(advance/elapsed).toFixed(2);
- }
- output.rates=speeds;
+ output.playback=await verifyStudioPlayback(page,scene);
  await page.getByRole("button",{name:"Cache miss",exact:true}).click();await seek(8000);
  assert.equal(await scene.locator('[data-studio-bead="memory-bus"]').getAttribute("data-direction"),"reverse");
  await scene.getByRole("button",{name:"Orbit in 3D"}).click();

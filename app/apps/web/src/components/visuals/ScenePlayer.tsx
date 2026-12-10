@@ -44,6 +44,7 @@ const sy = (y:number) => 18 + y*1.62;
 
 export function ScenePlayer({ scene, title, language }: { scene:Scene; title:string; language?:string }) {
   const studio=scene.studio; // validated finite data in the scene; no second out-of-band renderer path
+  const staticStudio=!!studio && !scene.tracks?.length;
   const labels=lessonLabels(language);
   const id = useId();
   const root = useRef<HTMLElement>(null);
@@ -121,18 +122,18 @@ export function ScenePlayer({ scene, title, language }: { scene:Scene; title:str
       const loop=stopAt.current===null&&scene.loop;
       clock.current = loop ? next % scene.duration_ms : Math.min(next,max);
       signalClock.publish(clock.current);
-      // Existing arbitrary tracks retain per-frame sampling. The built-in studio board is static except
-      // for streamed signal markers; update React only for textual HUD/beat changes.
-      const beatId=studio?scene.beats.findLast(b=>b.at_ms<=clock.current)?.id:undefined;
-      if(!studio || lastBeat!==beatId || now-lastHud>=100 || next>=max){setTime(clock.current);lastHud=now;lastBeat=beatId;}
+      // Authored transforms use the same frame clock as legacy tracks, not the HUD cadence.
+      // On a static Studio board, stream signals and only update React for beat/time text.
+      const beatId=staticStudio?scene.beats.findLast(b=>b.at_ms<=clock.current)?.id:undefined;
+      if(!staticStudio || lastBeat!==beatId || now-lastHud>=100 || next>=max){setTime(clock.current);lastHud=now;lastBeat=beatId;}
       if (loop || next<max) frame=requestAnimationFrame(animate);
       else setMode("pause");
     };
     frame=requestAnimationFrame(animate);
     return ()=>cancelAnimationFrame(frame);
-  },[canAnimate,scene,studio,signalClock]);
+  },[canAnimate,scene,staticStudio,signalClock]);
 
-  const sampleTime=studio&&!scene.tracks?.length&&!scene.controls?.length?0:time;
+  const sampleTime=staticStudio&&!scene.controls?.length?0:time;
   const sample=useMemo(()=>sampleScene(scene,sampleTime,inputs),[scene,sampleTime,inputs]);
   const entities=sample.entities,beat=sampleTime===time?sample.beat:scene.beats.findLast(b=>b.at_ms<=time)??scene.beats[0]!;
   const live=studio?.steps[beat.id];
