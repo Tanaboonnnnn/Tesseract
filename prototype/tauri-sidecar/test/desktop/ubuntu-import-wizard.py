@@ -112,7 +112,9 @@ def drive(pid, mode, source=None, wal=None):
         run('xdotool','key','ctrl+a');paste(s);click('Preview folder')
     def native_choose(s, previous):
         R,S=Atspi.Role,Atspi.StateType
-        evidence={'modal':'not mapped','location':'unseen','returned':'unseen'}
+        evidence={'modal':'not mapped','navigation':'unseen','selection':'unseen','returned':'unseen'}
+        basename=Path(s).name
+        bookmark_label='Synthetic QA source parent'
         def states(obj):
             obj.clear_cache_single()
             return obj.get_state_set()
@@ -255,8 +257,29 @@ def drive(pid, mode, source=None, wal=None):
             }
             return next((code for prefix,code in known.items() if nodes(prefix=prefix)),'other-or-unreadable')
 
-        chooser=dlg=loc=None
-        before_return=None
+        def visible_enabled(obj):
+            st=states(obj)
+            return usable(st) and st.contains(S.SHOWING) and st.contains(S.SENSITIVE)
+
+        def labeled(obj, label):
+            # GTK sidebar rows and Name cells can wrap their text in a child.
+            # Examine only a small subtree of the verified row/cell, never log it.
+            todo=[obj]; seen=set()
+            while todo and len(seen)<16:
+                item=todo.pop()
+                if item is None or item in seen: continue
+                seen.add(item)
+                item.clear_cache_single()
+                if item.get_name()==label: return True
+                if 'Text' in item.get_interfaces():
+                    n=Atspi.Text.get_character_count(item)
+                    if n==len(label) and Atspi.Text.get_text(item,0,n)==label: return True
+                for i in range(min(8,item.get_child_count())):
+                    todo.append(item.get_child_at_index(i))
+            return False
+
+        chooser=dlg=None
+        before_accept=None
         try:
             click('Choose folder')
             chooser=stage('owned GTK folder chooser mapped',lambda:window(CHOOSE,pid))
@@ -266,43 +289,77 @@ def drive(pid, mode, source=None, wal=None):
                 (obj for role in (R.FILE_CHOOSER,R.DIALOG,R.FRAME,R.WINDOW)
                  if (obj:=nodes(CHOOSE,role=role)) is not None),None))
 
-            # A real GTK location entry (not the WebKit path) must hold the exact
-            # Unicode fixture path before requesting the single affirmative response.
-            run('xdotool','key','--clearmodifiers','ctrl+l')
-            def focused_edit(obj):
-                if obj.get_role() not in (R.ENTRY,R.TEXT) or 'Text' not in obj.get_interfaces(): return False
-                st=states(obj)
-                return usable(st) and st.contains(S.EDITABLE) and st.contains(S.FOCUSED)
-            loc=stage('focused editable Location in the owned GTK chooser',lambda:controls(dlg,focused_edit))
-            evidence['location']='focused'
-            def entered():
-                try:
-                    if not focused_edit(loc): return False
-                    value=Atspi.Text.get_text(loc,0,-1) or ''
-                    evidence['location']=classify(value)
-                    evidence.pop('location-shape',None)
-                    # GTK SELECT_FOLDER inline completion can add a single
-                    # directory separator. Both literals denote the same Gio
-                    # local file; the returned wizard field must still equal s.
-                    if value==s+'/':
-                        evidence['location']='expected-with-directory-separator'
-                    elif evidence['location']=='other':
-                        evidence['location-shape']=(min(4096,len(value)),value.startswith(s),value.endswith('/'))
-                    return evidence['location'] in ('expected','expected-with-directory-separator')
-                except GLib.Error: return False
-            run('xdotool','key','--clearmodifiers','ctrl+a')
-            paste(s,entered)
+            def foreground():
+                return window(CHOOSE,pid)==chooser and int(run('xdotool','getactivewindow'))==int(chooser,16)
+            def default_choose(obj):
+                return (obj.get_role()==R.PUSH_BUTTON and (obj.get_name() or '').lower()=='choose folder'
+                        and states(obj).contains(S.IS_DEFAULT))
+            def proven_table():
+                table=controls(dlg,lambda obj:obj.get_role() in (R.TABLE,R.TREE_TABLE)
+                               and 'Table' in obj.get_interfaces() and visible_enabled(obj))
+                if table is None: return None
+                nrows=Atspi.Table.get_n_rows(table)
+                ncols=Atspi.Table.get_n_columns(table)
+                evidence['table-shape']=(min(64,max(-1,nrows)),min(12,max(-1,ncols)))
+                if nrows!=2 or not 0<ncols<=12: return None
+                columns=[j for j in range(ncols) if Atspi.Table.get_column_description(table,j)=='Name'
+                         or labeled(Atspi.Table.get_column_header(table,j),'Name')]
+                if len(columns)!=1: return None
+                names={}
+                for i in range(nrows):
+                    cell=Atspi.Table.get_accessible_at(table,i,columns[0])
+                    hits=[key for key in (basename,'sidecar-profile') if labeled(cell,key)]
+                    if len(hits)!=1 or hits[0] in names: return None
+                    names[hits[0]]=i
+                return table,names[basename]
 
-            before_return=safe_snapshot(chooser,dlg,loc)
+            if proven_table() is None:
+                def mark(obj):
+                    return obj.get_role()==R.LIST_ITEM and visible_enabled(obj) and labeled(obj,bookmark_label)
+                bookmark=stage('exact synthetic GTK Places bookmark',lambda:controls(dlg,mark))
+                sidebar=bookmark.get_parent()
+                index=bookmark.get_index_in_parent()
+                assert (sidebar is not None and sidebar.get_role()==R.LIST_BOX
+                        and 'Selection' in sidebar.get_interfaces() and 0<=index<sidebar.get_child_count()
+                        and sidebar.get_child_at_index(index)==bookmark),'Bookmark is not in the native GTK sidebar'
+                assert foreground(),'Owned GTK chooser lost foreground before sidebar selection'
+                assert Atspi.Component.grab_focus(bookmark),'Cannot focus the native GTK Places bookmark'
+                def chosen_bookmark():
+                    return (Atspi.Selection.get_n_selected_children(sidebar)==1
+                            and Atspi.Selection.get_selected_child(sidebar,0)==bookmark)
+                def focused_bookmark():
+                    return chosen_bookmark() and states(bookmark).contains(S.FOCUSED)
+                if not chosen_bookmark():
+                    assert Atspi.Selection.select_child(sidebar,index),'Cannot select the native GTK Places bookmark'
+                stage('exact GTK bookmark selected and focused',focused_bookmark)
+                if proven_table() is None:
+                    assert foreground() and focused_bookmark(), (
+                        'GTK bookmark selection or focus changed before navigation')
+                    # GTK Space activates the focused list-box row, not the
+                    # dialog default. This only navigates to the bookmarked parent.
+                    run('xdotool','key','--clearmodifiers','space')
+                    evidence['navigation']='bookmark-activated'
+                else: evidence['navigation']='bookmark-selected'
+            else: evidence['navigation']='fixture-parent-already-visible'
 
-            # GTK Location is an activates-default entry, and the native
-            # chooser's default response is ACCEPT. Use that real keyboard
-            # action once; a particular header-bar button need not be exposed.
-            assert entered(),'GTK Location changed before accepting'
-            assert window(CHOOSE,pid)==chooser and int(run('xdotool','getactivewindow'))==int(chooser,16), (
-                'Owned GTK chooser lost the foreground before Location Return')
-            run('xdotool','key','--clearmodifiers','Return')
-            evidence['activation']='native-location-return'
+            table,row=stage('native GTK Name table in the exact fixture parent',
+                            lambda:proven_table() if foreground() else None,12)
+            evidence['table']='exact-fixture-name-rows'
+            assert Atspi.Component.grab_focus(table),'Cannot focus the native GTK file list'
+            def selected():
+                return (list(Atspi.Table.get_selected_rows(table) or ())==[row]
+                        and Atspi.Table.is_row_selected(table,row))
+            if not selected():
+                assert Atspi.Table.add_row_selection(table,row),'Cannot select the exact native GTK Name row'
+            stage('only the exact native fixture row is selected',selected)
+            evidence['selection']='exact-gtk-row'
+            button=stage('enabled, sensitive native GTK Choose after actual row selection',lambda:
+                         controls(dlg,lambda obj:default_choose(obj) and visible_enabled(obj)))
+            before_accept=safe_snapshot(chooser,dlg,None)
+            assert foreground() and proven_table()==(table,row) and selected() and visible_enabled(button), (
+                'GTK chooser, exact selected row or affirmative state changed before accepting')
+            assert Atspi.Action.do_action(button,0),'Single native GTK default Choose action failed'
+            evidence['activation']='native-default-choose'
             stage('native chooser closes after its one affirmative response',lambda:window(CHOOSE,pid) is None,12)
             evidence['modal']='closed'
 
@@ -324,13 +381,13 @@ def drive(pid, mode, source=None, wal=None):
             if chooser is not None:
                 import json
                 print('GTK modal diagnostic: '+json.dumps({
-                    'before-return':before_return,'after-failure':safe_snapshot(chooser,dlg,loc)
+                    'before-accept':before_accept,'after-failure':safe_snapshot(chooser,dlg,None)
                 },separators=(',',':')),file=sys.stderr,flush=True)
             evidence['status']=report_status()
             # Only fixed stage names and categories are reported, never path text or raw UI.
             raise AssertionError(f'{e}; GTK chooser evidence = {evidence}') from None
         print(f"Ubuntu native GTK chooser returned the exact fixture and reached a gated preview "
-              f"(Location: {evidence['location']}).",flush=True)
+              f"(native row: {evidence['selection']}).",flush=True)
 
     def arm():
         R,S=Atspi.Role,Atspi.StateType

@@ -398,6 +398,12 @@ def run_lifecycle(deb, want):
                 install()
                 fx.mkdir(mode=0o700)
                 oracle_step("seed", NODE, reference)
+                # A normal GTK Places bookmark, only in the disposable test
+                # profile. The actual chooser must still select the file-list row.
+                gtk_config = config / "gtk-3.0"
+                gtk_config.mkdir(mode=0o700)
+                with (gtk_config / "bookmarks").open("x", encoding="utf-8") as bookmarks:
+                    bookmarks.write(f"{fixture[0].parent.as_uri()} Synthetic QA source parent\n")
                 pid, stamp, _ = launch()
                 # Genuine independent RC3 desktop (not a busy file or a fabricated session)
                 # on the old loopback port; its workspace has NO SQLite helper.
