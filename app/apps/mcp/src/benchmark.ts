@@ -38,17 +38,19 @@ async function run(profile: ServerOptions["profile"], f: (call: Client["callTool
   } finally { await client.close(); await server?.close(); }
 }
 try {
-  const bundle = {
-    schema_version: 2, course_id: "synthetic-test-only", title: "Synthetic", language: "en",
-    sources: [{ id: "ref", title: "Test", url: "https://example.com/test", accessed_on: "2026-01-01", rights: "reference-only", summary: "Test only." }],
-    lessons: [{ id: "one", title: "Test", objective: "Test round trip", source_ids: ["ref"], blocks: [{ type: "text", markdown: "The input arrives before the example processes it." }], guidance: { question: "What arrives first?", takeaways: ["Identify the input."] } }],
-  };
   const remote = await run("remote", async (call) => {
     if ((await call({ name: "list_learning" })).isError) throw new Error("Legacy benchmarking call failed");
   });
   let previous: string | undefined;
+  let bundle: unknown;
   let i = 0;
   const classroom = await run("classroom", async (call) => {
+    // Fetch the server's valid example once during warmup, outside the measured calls.
+    if (i === 0) {
+      const format = await call({ name: "classroom_format" });
+      if (format.isError) throw new Error("Could not load the Classroom benchmark example");
+      bundle = JSON.parse((format.content as { text: string }[])[0]!.text).example;
+    }
     const r = await call({ name: "submit_course_draft", arguments: { request_id: "bench_" + (++i), base_revision: previous, bundle } });
     const v = JSON.parse((r.content as { text: string }[])[0]!.text);
     if (r.isError || !v.ok) throw new Error("Draft benchmarking call failed");
