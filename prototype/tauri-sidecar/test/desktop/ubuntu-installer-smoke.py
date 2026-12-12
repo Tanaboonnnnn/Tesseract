@@ -230,15 +230,15 @@ def installed():
 def run_lifecycle(deb, want):
     assert os.geteuid() != 0, "Native launch must be non-root"
     assert not any(p.exists() for p in (BIN, DESKTOP, PAYLOAD)) and not installed(), "Not a clean runtime runner"
-    verify_package(deb, "1.0.0")
-    assert os.environ.get("GITHUB_REF_NAME") == "release/tesseract-1.0.0-studio"
+    verify_package(deb, "1.0.1")
+    assert os.environ.get("GITHUB_REF_NAME") == "release/tesseract-1.0.1-studio"
     baseline_dir=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)/"qa-release-reference"
     old=(baseline_dir/"Tesseract-Desktop-Candidate-ubuntu-24.04-amd64.deb").resolve(strict=True)
     old_digest="5fb0af1bfb8f805953c3cddf5113dd906bc6ca64d3655a82dde26d6977a2b6d0"
     assert old.parent==baseline_dir and Path(os.environ["TESSERACT_UPGRADE_FROM"]).resolve(strict=True)==old
     assert old.stat().st_size==52014104 and file_hash(old)==old_digest
     verify_package(old, "0.6.8-desktop-candidate.1")
-    command("dpkg","--compare-versions","0.6.8-desktop-candidate.1","lt","1.0.0")
+    command("dpkg","--compare-versions","0.6.8-desktop-candidate.1","lt","1.0.1")
     active_release = None
     upgrade_receipt = None
     uid = os.geteuid()
@@ -345,7 +345,7 @@ def run_lifecycle(deb, want):
                 def install(package=deb):
                     nonlocal install_attempted, active_release
                     assert package in (old,deb)
-                    active_release = "1.0.0" if package == deb else "0.6.8-desktop-candidate.1"
+                    active_release = "1.0.1" if package == deb else "0.6.8-desktop-candidate.1"
                     assert file_hash(package) == (want if package==deb else old_digest), "Package bytes changed before apt install"
                     install_attempted = True
                     command("sudo", "-n", "apt-get", "-y", "--no-install-recommends", "install",
@@ -409,7 +409,7 @@ def run_lifecycle(deb, want):
                     assert [session.get(k) for k in ("app", "ok", "local")] == ["tesseract", True, True]
                     details = session["desktop"]
                     assert details["version"]=="0.6.8-rc.3"
-                    assert details.get("release") == ("1.0.0" if active_release == "1.0.0" else None)
+                    assert details.get("release") == ("1.0.1" if active_release == "1.0.1" else None)
                     assert details["workspace"] == hashlib.sha256(
                         str((candidate / "workspace").resolve(strict=True)).encode()).hexdigest()
                     assert details["build"] == build_fingerprint()
@@ -530,7 +530,7 @@ def run_lifecycle(deb, want):
                 command(NODE,Path(__file__).with_name("installed-stdio-studio.mjs"), SIDECAR, PAYLOAD, base, timeout=100)
                 stop();oracle_step("offline",workspace);oracle_step("source")
                 assert marker.read_bytes()==remembered
-                upgrade_receipt={"platform":"ubuntu","from":"0.6.8-desktop-candidate.1","to":"1.0.0","mode":"same-package apt upgrade no purge","installedNewModelPreview":True,"installedStdioReopen":True,"retainedWorkspace":True,"retainedProfile":True,"oldSha256":old_digest,"oldBuild":old_build,"newBuild":new_build,"sha256":want,"commit":os.environ["GITHUB_SHA"]}
+                upgrade_receipt={"platform":"ubuntu","from":"0.6.8-desktop-candidate.1","to":"1.0.1","mode":"same-package apt upgrade no purge","installedNewModelPreview":True,"installedStdioReopen":True,"retainedWorkspace":True,"retainedProfile":True,"oldSha256":old_digest,"oldBuild":old_build,"newBuild":new_build,"sha256":want,"commit":os.environ["GITHUB_SHA"]}
                 # Retain the imported account in this private temporary tree while
                 # independently exercising first-run "Start fresh" and original lifecycle gates.
                 candidate.rename(profile / "qa-imported-candidate")

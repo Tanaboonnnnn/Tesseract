@@ -5,7 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 // Native protocol handshake is deliberately distinct from the release printed in the app and installers.
 export const DESKTOP_VERSION = "0.6.8-rc.3";
-export const DESKTOP_RELEASE = "1.0.0";
+export const DESKTOP_RELEASE = "1.0.1";
 type Identity = { version: string; release?:string; build: string; workspace: string };
 
 export function desktopIdentity(entry: string, web: string, data: string): Identity {

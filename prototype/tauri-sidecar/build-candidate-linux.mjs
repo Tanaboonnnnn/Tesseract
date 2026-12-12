@@ -24,7 +24,7 @@ const releaseTarget = path.join(app, 'target', 'candidate-linux');
 const bundle = path.join(releaseTarget, triple, 'release', 'bundle', 'deb');
 assert.equal(config.identifier, 'dev.tesseract.desktop-candidate');
 assert.equal(config.mainBinaryName, debName);
-assert.equal(config.version, "1.0.0", "Stable package version does not match this release");
+assert.equal(config.version, "1.0.1", "Stable package version does not match this release");
 assert.deepEqual(config.bundle.targets, ['deb']);
 assert.equal(config.bundle.createUpdaterArtifacts, false);
 assert.deepEqual(config.bundle.externalBin, [], 'Do not install a generic global sidecar');

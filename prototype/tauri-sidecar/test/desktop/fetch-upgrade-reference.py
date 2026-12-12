@@ -9,7 +9,7 @@ REFERENCE = {
 if __name__ == "__main__":
     assert len(sys.argv) == 2 and sys.argv[1] in REFERENCE
     assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-    assert os.environ.get("GITHUB_REF_NAME") == "release/tesseract-1.0.0-studio"
+    assert os.environ.get("GITHUB_REF_NAME") == "release/tesseract-1.0.1-studio"
     platform=sys.argv[1]
     assert (platform == "windows" and os.name == "nt") or (platform == "ubuntu" and sys.platform == "linux")
     filename, size, digest=REFERENCE[platform]
