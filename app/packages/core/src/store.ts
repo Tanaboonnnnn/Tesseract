@@ -1,12 +1,13 @@
 import { ClassroomStore } from "./classroom.ts";
 /**
  * Store — the ONLY code that writes to the data folder (AGENTS.md rule 1).
- * Every write: validate → check references/rules → write atomically → append activity log.
+ * Every mutation holds the workspace lock from the initial read through the activity log update.
  * Reads always go to disk, so several processes (MCP, web server) see fresh data.
  */
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { toUSVString } from "node:util";
 import { z } from "zod";
 import {
   average,
@@ -21,8 +22,9 @@ import {
   type SkillLevel,
   type TopicReview,
 } from "./calc.ts";
-import { resolveDataDir } from "./config.ts";
+import { ACTIVITY_LOG, resolveDataDir } from "./config.ts";
 import { BrainError } from "./errors.ts";
+import { WorkspaceWriter } from "./workspace-write.ts";
 import { type Visual, type VisualInput, VisualSchema, type VisualSummary } from "./visuals.ts";
 import { ISO_BYTES, validateIso } from "./iso.ts";
 import {
@@ -36,7 +38,6 @@ import {
   readText,
   toMarkdown,
   toYaml,
-  writeAtomic,
 } from "./files.ts";
 import {
   AdjustmentListSchema,
@@ -111,6 +112,8 @@ export interface StoreOptions {
   activityLimit?: number;
   /** Also `git commit` each change inside the data folder. Default false. */
   gitCommit?: boolean;
+  /** Reject mutations, including recovery of an interrupted write, in read-only previews. */
+  readOnly?: boolean;
 }
 
 export type GoalView = WithBody<Goal> & { progress: number };
@@ -226,7 +229,6 @@ export interface Problem {
 
 /* ---------- helpers ---------- */
 
-const ACTIVITY_LOG = ".activity/log.jsonl";
 const TAXONOMY = "skills/taxonomy.yaml";
 const ADJUSTMENTS = "skills/adjustments.yaml";
 const EVENTS = "schedule/events.yaml";
@@ -337,6 +339,7 @@ export class Store {
   readonly #now: () => Date;
   readonly #activityLimit: number;
   readonly #gitCommit: boolean;
+  readonly #writer: WorkspaceWriter;
 
   constructor(options: StoreOptions) {
     if (!options.agent?.trim()) throw new BrainError("VALIDATION", "agent name is required");
@@ -345,6 +348,7 @@ export class Store {
     this.#now = options.now ?? (() => new Date());
     this.#activityLimit = options.activityLimit ?? 20;
     this.#gitCommit = options.gitCommit ?? false;
+    this.#writer = new WorkspaceWriter(this.dataDir, options.readOnly);
   }
 
   today(): string {
@@ -365,17 +369,19 @@ export class Store {
 
   /** Create or update a goal. */
   upsertGoal(input: GoalInput): GoalView {
-    const id = checkId(input.id, "goal");
-    const rel = `goals/${id}.md`;
-    const existing = this.#loadMd(rel, GoalSchema, "goal");
-    const { body, ...fields } = { ...existing, ...defined(input) };
-    const today = this.today();
-    const goal = validate(GoalSchema, { ...fields, created: existing?.created ?? today, updated: today }, "goal");
-    if (existing && same(existing, { ...goal, body: body ?? "" })) return this.getGoal(id);
-    this.#commit(existing ? "update" : "create", `goals/${id}`, `${existing ? "update" : "create"} goal ${id}`, {
-      [rel]: toMarkdown(goal, body ?? ""),
+    return this.#writer.run(() => {
+      const id = checkId(input.id, "goal");
+      const rel = `goals/${id}.md`;
+      const existing = this.#loadMd(rel, GoalSchema, "goal");
+      const { body, ...fields } = { ...existing, ...defined(input) };
+      const today = this.today();
+      const goal = validate(GoalSchema, { ...fields, created: existing?.created ?? today, updated: today }, "goal");
+      if (existing && same(existing, { ...goal, body: body ?? "" })) return this.getGoal(id);
+      this.#commit(existing ? "update" : "create", `goals/${id}`, `${existing ? "update" : "create"} goal ${id}`, {
+        [rel]: toMarkdown(goal, body ?? ""),
+      });
+      return this.getGoal(id);
     });
-    return this.getGoal(id);
   }
 
   #goalProgressIndex(): (goalId: string) => number {
@@ -386,7 +392,7 @@ export class Store {
   /* ======================= Projects & tasks ======================= */
 
   listProjects(): ProjectView[] {
-    return listSubdirsWith(this.#abs("projects"), "project.md").flatMap((id) => this.#tryRead(() => this.getProject(id)));
+    return this.#subdirs("projects", "project.md").flatMap((id) => this.#tryRead(() => this.getProject(id)));
   }
 
   getProject(id: string): ProjectView {
@@ -397,71 +403,81 @@ export class Store {
   }
 
   createProject(input: ProjectInput): ProjectView {
-    const id = checkId(input.id, "project");
-    if (this.#exists(`projects/${id}/project.md`)) throw new BrainError("CONFLICT", `Project "${id}" already exists`);
-    const { body = "", tasks: taskInputs = [], ...rest } = defined(input);
-    const phases = rest.phases ?? [...DEFAULT_PHASES];
-    const today = this.today();
-    const project = validate(
-      ProjectSchema,
-      { ...rest, phases, phase: rest.phase ?? phases[0], created: today, updated: today },
-      "project",
-    );
-    this.#checkRef("goals", project.goal);
+    return this.#writer.run(() => {
+      const id = checkId(input.id, "project");
+      if (this.#exists(`projects/${id}/project.md`)) throw new BrainError("CONFLICT", `Project "${id}" already exists`);
+      const { body = "", tasks: taskInputs = [], ...rest } = defined(input);
+      const phases = rest.phases ?? [...DEFAULT_PHASES];
+      const today = this.today();
+      const project = validate(
+        ProjectSchema,
+        { ...rest, phases, phase: rest.phase ?? phases[0], created: today, updated: today },
+        "project",
+      );
+      this.#checkRef("goals", project.goal);
 
-    const tasks: Task[] = [];
-    for (const t of taskInputs) {
-      tasks.push(this.#finishTask(validate(TaskSchema, { ...defined(t), id: t.id ?? nextTaskId(tasks) }, "task")));
-    }
-    this.#checkTasks(project, tasks);
+      const tasks: Task[] = [];
+      for (const t of taskInputs) {
+        tasks.push(this.#finishTask(validate(TaskSchema, { ...defined(t), id: t.id ?? nextTaskId(tasks) }, "task")));
+      }
+      this.#checkTasks(project, tasks);
 
-    this.#commit("create", `projects/${id}`, `create project ${id}`, {
-      [`projects/${id}/project.md`]: toMarkdown(project, body),
-      [`projects/${id}/tasks.yaml`]: toYaml(tasks),
+      this.#commit("create", `projects/${id}`, `create project ${id}`, {
+        [`projects/${id}/project.md`]: toMarkdown(project, body),
+        [`projects/${id}/tasks.yaml`]: toYaml(tasks),
+      });
+      return this.getProject(id);
     });
-    return this.getProject(id);
   }
 
   updateProject(id: string, patch: ProjectPatch): ProjectView {
-    const { tasks, progress: _p, body, ...current } = this.getProject(id);
-    const { body: newBody, ...changes } = defined(patch);
-    const project = validate(ProjectSchema, { ...current, ...changes, id: current.id, updated: this.today() }, "project");
-    this.#checkRef("goals", project.goal);
-    this.#checkTasks(project, tasks);
-    if (same(current, project) && (newBody ?? body) === body) return this.getProject(current.id);
-    this.#commit("update", `projects/${current.id}`, `update project ${current.id}`, {
-      [`projects/${current.id}/project.md`]: toMarkdown(project, newBody ?? body),
+    return this.#writer.run(() => {
+      const { tasks, progress: _p, body, ...current } = this.getProject(id);
+      const { body: newBody, ...changes } = defined(patch);
+      const project = validate(ProjectSchema, { ...current, ...changes, id: current.id, updated: this.today() }, "project");
+      this.#checkRef("goals", project.goal);
+      this.#checkTasks(project, tasks);
+      if (same(current, project) && (newBody ?? body) === body) return this.getProject(current.id);
+      this.#commit("update", `projects/${current.id}`, `update project ${current.id}`, {
+        [`projects/${current.id}/project.md`]: toMarkdown(project, newBody ?? body),
+      });
+      return this.getProject(current.id);
     });
-    return this.getProject(current.id);
   }
 
   addTask(projectId: string, input: TaskInput): Task {
-    const { tasks, progress: _p, body: _b, ...project } = this.getProject(projectId);
-    const task = this.#finishTask(
-      validate(TaskSchema, { ...defined(input), id: input.id ?? nextTaskId(tasks) }, "task"),
-    );
-    this.#checkTaskTopics(task.topic_refs);
-    this.#saveTasks(project, [...tasks, task], "create", `add task ${task.id}: ${task.title}`);
-    return task;
+    return this.#writer.run(() => {
+      const { tasks, progress: _p, body: _b, ...project } = this.getProject(projectId);
+      const task = this.#finishTask(
+        validate(TaskSchema, { ...defined(input), id: input.id ?? nextTaskId(tasks) }, "task"),
+      );
+      this.#checkTaskTopics(task.topic_refs);
+      this.#saveTasks(project, [...tasks, task], "create", `add task ${task.id}: ${task.title}`);
+      return task;
+    });
   }
 
   updateTask(projectId: string, taskId: string, patch: TaskPatch): Task {
-    const { tasks, progress: _p, body: _b, ...project } = this.getProject(projectId);
-    const current = tasks.find((t) => t.id === taskId);
-    if (!current) throw new BrainError("NOT_FOUND", `Task "${taskId}" not found in project "${projectId}"`);
-    const task = this.#finishTask(validate(TaskSchema, { ...current, ...defined(patch), id: taskId }, "task"));
-    this.#checkTaskTopics(task.topic_refs.filter(ref => !current.topic_refs.includes(ref)));
-    if (same(current, task)) return current;
-    this.#saveTasks(project, tasks.map((t) => (t.id === taskId ? task : t)), "update", `update task ${taskId}`);
-    return task;
+    return this.#writer.run(() => {
+      const { tasks, progress: _p, body: _b, ...project } = this.getProject(projectId);
+      const current = tasks.find((t) => t.id === taskId);
+      if (!current) throw new BrainError("NOT_FOUND", `Task "${taskId}" not found in project "${projectId}"`);
+      const task = this.#finishTask(validate(TaskSchema, { ...current, ...defined(patch), id: taskId }, "task"));
+      this.#checkTaskTopics(task.topic_refs.filter(ref => !current.topic_refs.includes(ref)));
+      if (same(current, task)) return current;
+      this.#saveTasks(project, tasks.map((t) => (t.id === taskId ? task : t)), "update", `update task ${taskId}`);
+      return task;
+    });
   }
 
   deleteTask(projectId: string, taskId: string): void {
-    const { tasks, progress: _p, body: _b, ...project } = this.getProject(projectId);
-    if (!tasks.some((t) => t.id === taskId)) {
-      throw new BrainError("NOT_FOUND", `Task "${taskId}" not found in project "${projectId}"`);
-    }
-    this.#saveTasks(project, tasks.filter((t) => t.id !== taskId), "delete", `delete task ${taskId}`);
+    return this.#writer.run(() => {
+      const { tasks, progress: _p, body: _b, ...project } = this.getProject(projectId);
+      if (!tasks.some((t) => t.id === taskId)) {
+        throw new BrainError("NOT_FOUND", `Task "${taskId}" not found in project "${projectId}"`);
+      }
+      this.#saveTasks(project, tasks.filter((t) => t.id !== taskId), "delete", `delete task ${taskId}`);
+    });
   }
 
   #checkTaskTopics(refs: string[]): void {
@@ -514,37 +530,43 @@ export class Store {
 
   /** Draw or redraw the whole map (one change, one undo). */
   setProjectMap(projectId: string, input: ProjectMapInput): ProjectMapView {
-    const { tasks, id } = this.getProject(projectId);
-    const map = validate(ProjectMapSchema, input, "map");
-    this.#checkMap(map, tasks);
-    this.#commit(this.#exists(`projects/${id}/map.yaml`) ? "update" : "create", `projects/${id}`, `draw map of ${id} (${map.nodes.length} parts)`, {
-      [`projects/${id}/map.yaml`]: toYaml(map),
+    return this.#writer.run(() => {
+      const { tasks, id } = this.getProject(projectId);
+      const map = validate(ProjectMapSchema, input, "map");
+      this.#checkMap(map, tasks);
+      this.#commit(this.#exists(`projects/${id}/map.yaml`) ? "update" : "create", `projects/${id}`, `draw map of ${id} (${map.nodes.length} parts)`, {
+        [`projects/${id}/map.yaml`]: toYaml(map),
+      });
+      return mapView(id, map, tasks);
     });
-    return mapView(id, map, tasks);
   }
 
   /** Update one part, or add it when the id is new (then label and lane are required). */
   updateMapNode(projectId: string, nodeId: string, patch: MapNodePatch): ProjectMapView {
-    const { tasks, id } = this.getProject(projectId);
-    const current = this.#requireMap(id);
-    const existing = current.nodes.find((n) => n.id === nodeId);
-    const node = { ...(existing ?? { id: nodeId }), ...defined(patch) };
-    const nodes = existing ? current.nodes.map((n) => (n.id === nodeId ? node : n)) : [...current.nodes, node];
-    const map = validate(ProjectMapSchema, { ...current, nodes }, "map");
-    this.#checkMap(map, tasks);
-    if (JSON.stringify(map) === JSON.stringify(current)) return mapView(id, current, tasks);
-    this.#commit("update", `projects/${id}`, `${existing ? "update" : "add"} map part ${nodeId}`, { [`projects/${id}/map.yaml`]: toYaml(map) });
-    return mapView(id, map, tasks);
+    return this.#writer.run(() => {
+      const { tasks, id } = this.getProject(projectId);
+      const current = this.#requireMap(id);
+      const existing = current.nodes.find((n) => n.id === nodeId);
+      const node = { ...(existing ?? { id: nodeId }), ...defined(patch) };
+      const nodes = existing ? current.nodes.map((n) => (n.id === nodeId ? node : n)) : [...current.nodes, node];
+      const map = validate(ProjectMapSchema, { ...current, nodes }, "map");
+      this.#checkMap(map, tasks);
+      if (JSON.stringify(map) === JSON.stringify(current)) return mapView(id, current, tasks);
+      this.#commit("update", `projects/${id}`, `${existing ? "update" : "add"} map part ${nodeId}`, { [`projects/${id}/map.yaml`]: toYaml(map) });
+      return mapView(id, map, tasks);
+    });
   }
 
   /** Move "you are here" (null clears it). */
   setMapFocus(projectId: string, nodeId: string | null): ProjectMapView {
-    const { tasks, id } = this.getProject(projectId);
-    const current = this.#requireMap(id);
-    const map = validate(ProjectMapSchema, { ...current, focus: nodeId }, "map");
-    if (map.focus === current.focus) return mapView(id, current, tasks);
-    this.#commit("update", `projects/${id}`, `map focus → ${nodeId ?? "none"}`, { [`projects/${id}/map.yaml`]: toYaml(map) });
-    return mapView(id, map, tasks);
+    return this.#writer.run(() => {
+      const { tasks, id } = this.getProject(projectId);
+      const current = this.#requireMap(id);
+      const map = validate(ProjectMapSchema, { ...current, focus: nodeId }, "map");
+      if (map.focus === current.focus) return mapView(id, current, tasks);
+      this.#commit("update", `projects/${id}`, `map focus → ${nodeId ?? "none"}`, { [`projects/${id}/map.yaml`]: toYaml(map) });
+      return mapView(id, map, tasks);
+    });
   }
 
   #requireMap(projectId: string): ProjectMap {
@@ -569,7 +591,7 @@ export class Store {
   /* ======================= Learning & topics ======================= */
 
   listLearning(): LearningView[] {
-    return listSubdirsWith(this.#abs("learning"), "learning.md").flatMap((id) => this.#tryRead(() => this.getLearning(id)));
+    return this.#subdirs("learning", "learning.md").flatMap((id) => this.#tryRead(() => this.getLearning(id)));
   }
 
   getLearning(id: string): LearningView {
@@ -589,67 +611,75 @@ export class Store {
 
   /** Create a roadmap or course, optionally with its topics in one change. */
   createLearning(input: LearningInput): LearningView {
-    if (new ClassroomStore(this.dataDir).getPublished(input.id))
-      throw new BrainError("CONFLICT", "A published classroom already uses that course ID");
-    const id = checkId(input.id, "learning");
-    if (this.#exists(`learning/${id}/learning.md`)) throw new BrainError("CONFLICT", `Learning "${id}" already exists`);
-    const { body = "", topics: topicInputs = [], ...rest } = defined(input);
-    const today = this.today();
-    const learning = validate(LearningSchema, { ...rest, created: today, updated: today }, "learning");
-    this.#checkRef("goals", learning.goal);
-    const topics = this.#checkTopics(
-      learning,
-      topicInputs.map((t) => this.#newTopic(learning, t)),
-    );
-    this.#commit("create", `learning/${id}`, `create ${learning.type} ${id}`, {
-      [`learning/${id}/learning.md`]: toMarkdown(learning, body),
-      [`learning/${id}/topics.yaml`]: toYaml(topics),
+    return this.#writer.run(() => {
+      if (new ClassroomStore(this.dataDir).getPublished(input.id))
+        throw new BrainError("CONFLICT", "A published classroom already uses that course ID");
+      const id = checkId(input.id, "learning");
+      if (this.#exists(`learning/${id}/learning.md`)) throw new BrainError("CONFLICT", `Learning "${id}" already exists`);
+      const { body = "", topics: topicInputs = [], ...rest } = defined(input);
+      const today = this.today();
+      const learning = validate(LearningSchema, { ...rest, created: today, updated: today }, "learning");
+      this.#checkRef("goals", learning.goal);
+      const topics = this.#checkTopics(
+        learning,
+        topicInputs.map((t) => this.#newTopic(learning, t)),
+      );
+      this.#commit("create", `learning/${id}`, `create ${learning.type} ${id}`, {
+        [`learning/${id}/learning.md`]: toMarkdown(learning, body),
+        [`learning/${id}/topics.yaml`]: toYaml(topics),
+      });
+      return this.getLearning(id);
     });
-    return this.getLearning(id);
   }
 
   updateLearning(id: string, patch: LearningPatch): LearningView {
-    const { topics, progress: _p, body, ...current } = this.getLearning(id);
-    const { body: newBody, ...changes } = defined(patch);
-    const learning = validate(
-      LearningSchema,
-      { ...current, ...changes, id: current.id, type: current.type, updated: this.today() },
-      "learning",
-    );
-    this.#checkRef("goals", learning.goal);
-    this.#checkTopics(learning, topics.map(stripTopicView));
-    if (same(current, learning) && (newBody ?? body) === body) return this.getLearning(current.id);
-    this.#commit("update", `learning/${current.id}`, `update ${learning.type} ${current.id}`, {
-      [`learning/${current.id}/learning.md`]: toMarkdown(learning, newBody ?? body),
+    return this.#writer.run(() => {
+      const { topics, progress: _p, body, ...current } = this.getLearning(id);
+      const { body: newBody, ...changes } = defined(patch);
+      const learning = validate(
+        LearningSchema,
+        { ...current, ...changes, id: current.id, type: current.type, updated: this.today() },
+        "learning",
+      );
+      this.#checkRef("goals", learning.goal);
+      this.#checkTopics(learning, topics.map(stripTopicView));
+      if (same(current, learning) && (newBody ?? body) === body) return this.getLearning(current.id);
+      this.#commit("update", `learning/${current.id}`, `update ${learning.type} ${current.id}`, {
+        [`learning/${current.id}/learning.md`]: toMarkdown(learning, newBody ?? body),
+      });
+      return this.getLearning(current.id);
     });
-    return this.getLearning(current.id);
   }
 
   addTopic(learningId: string, input: TopicInput): TopicView {
-    const { topics, progress: _p, body: _b, ...learning } = this.getLearning(learningId);
-    const topic = this.#newTopic(learning, input);
-    this.#saveTopics(learning, [...topics.map(stripTopicView), topic], "create", `add topic ${topic.id}`);
-    return this.#topicView(learningId, topic.id);
+    return this.#writer.run(() => {
+      const { topics, progress: _p, body: _b, ...learning } = this.getLearning(learningId);
+      const topic = this.#newTopic(learning, input);
+      this.#saveTopics(learning, [...topics.map(stripTopicView), topic], "create", `add topic ${topic.id}`);
+      return this.#topicView(learningId, topic.id);
+    });
   }
 
   /** Setting status to learning/understood also marks the topic reviewed today (unless given). */
   updateTopic(learningId: string, topicId: string, patch: TopicPatch): TopicView {
-    const { topics, progress: _p, body: _b, ...learning } = this.getLearning(learningId);
-    const current = topics.find((t) => t.id === topicId);
-    if (!current) throw new BrainError("NOT_FOUND", `Topic "${topicId}" not found in "${learningId}"`);
-    const changes = defined(patch);
-    if ((changes.status === "learning" || changes.status === "understood") && changes.last_reviewed === undefined) {
-      changes.last_reviewed = this.today();
-    }
-    const topic = validate(TopicSchema, { ...stripTopicView(current), ...changes, id: topicId }, "topic");
-    if (same(stripTopicView(current), topic)) return current;
-    this.#saveTopics(
-      learning,
-      topics.map((t) => (t.id === topicId ? topic : stripTopicView(t))),
-      "update",
-      `update topic ${learningId}#${topicId}`,
-    );
-    return this.#topicView(learningId, topicId);
+    return this.#writer.run(() => {
+      const { topics, progress: _p, body: _b, ...learning } = this.getLearning(learningId);
+      const current = topics.find((t) => t.id === topicId);
+      if (!current) throw new BrainError("NOT_FOUND", `Topic "${topicId}" not found in "${learningId}"`);
+      const changes = defined(patch);
+      if ((changes.status === "learning" || changes.status === "understood") && changes.last_reviewed === undefined) {
+        changes.last_reviewed = this.today();
+      }
+      const topic = validate(TopicSchema, { ...stripTopicView(current), ...changes, id: topicId }, "topic");
+      if (same(stripTopicView(current), topic)) return current;
+      this.#saveTopics(
+        learning,
+        topics.map((t) => (t.id === topicId ? topic : stripTopicView(t))),
+        "update",
+        `update topic ${learningId}#${topicId}`,
+      );
+      return this.#topicView(learningId, topicId);
+    });
   }
 
   /** Topics that need review, most urgent first (SPEC §4.6). */
@@ -735,32 +765,34 @@ export class Store {
    * total stays within ±15; increases need evidence that exists.
    */
   adjustSkill(input: AdjustmentInput): SkillView {
-    const skill = checkId(input.skill, "skill");
-    if (!this.#skillIds().has(skill)) throw new BrainError("NOT_FOUND", `Skill "${skill}" not found in taxonomy`);
-    const evidence = input.evidence ?? [];
-    if (input.delta > 0 && evidence.length === 0) {
-      throw new BrainError("RULE", "Increasing a skill level requires evidence (assessments, notes, projects…)");
-    }
-    const adjustment = validate(
-      AdjustmentSchema,
-      { id: randomUUID().slice(0, 8), skill, delta: input.delta, reason: input.reason, evidence, agent: this.agent, date: this.today() },
-      "skill adjustment",
-    );
-    for (const ref of adjustment.evidence) {
-      if (!this.#refExists(ref)) throw new BrainError("RULE", `Evidence "${ref}" does not exist`);
-    }
-    const all = this.listAdjustments();
-    const total = all.filter((a) => a.skill === skill).reduce((t, a) => t + a.delta, 0) + adjustment.delta;
-    if (Math.abs(total) > MAX_AI_ADJUSTMENT) {
-      throw new BrainError(
-        "RULE",
-        `AI adjustment for "${skill}" would total ${total}; allowed range is ±${MAX_AI_ADJUSTMENT}. Record an assessment instead.`,
+    return this.#writer.run(() => {
+      const skill = checkId(input.skill, "skill");
+      if (!this.#skillIds().has(skill)) throw new BrainError("NOT_FOUND", `Skill "${skill}" not found in taxonomy`);
+      const evidence = input.evidence ?? [];
+      if (input.delta > 0 && evidence.length === 0) {
+        throw new BrainError("RULE", "Increasing a skill level requires evidence (assessments, notes, projects…)");
+      }
+      const adjustment = validate(
+        AdjustmentSchema,
+        { id: randomUUID().slice(0, 8), skill, delta: input.delta, reason: input.reason, evidence, agent: this.agent, date: this.today() },
+        "skill adjustment",
       );
-    }
-    this.#commit("create", `skills/${skill}`, `adjust ${skill} ${adjustment.delta > 0 ? "+" : ""}${adjustment.delta}`, {
-      [ADJUSTMENTS]: toYaml([...all, adjustment]),
+      for (const ref of adjustment.evidence) {
+        if (!this.#refExists(ref)) throw new BrainError("RULE", `Evidence "${ref}" does not exist`);
+      }
+      const all = this.listAdjustments();
+      const total = all.filter((a) => a.skill === skill).reduce((t, a) => t + a.delta, 0) + adjustment.delta;
+      if (Math.abs(total) > MAX_AI_ADJUSTMENT) {
+        throw new BrainError(
+          "RULE",
+          `AI adjustment for "${skill}" would total ${total}; allowed range is ±${MAX_AI_ADJUSTMENT}. Record an assessment instead.`,
+        );
+      }
+      this.#commit("create", `skills/${skill}`, `adjust ${skill} ${adjustment.delta > 0 ? "+" : ""}${adjustment.delta}`, {
+        [ADJUSTMENTS]: toYaml([...all, adjustment]),
+      });
+      return this.getSkill(skill);
     });
-    return this.getSkill(skill);
   }
 
   #skillIds(): Set<string> {
@@ -783,9 +815,11 @@ export class Store {
    * (and move from not-started to learning) in the same change.
    */
   recordAssessment(input: AssessmentInput): WithBody<Assessment> {
-    const { assessment, changes } = this.#prepareAssessment(input);
-    this.#commit("create", `assessments/${assessment.id}`, `record assessment ${assessment.id} (${assessment.score})`, changes);
-    return this.getAssessment(assessment.id);
+    return this.#writer.run(() => {
+      const { assessment, changes } = this.#prepareAssessment(input);
+      this.#commit("create", `assessments/${assessment.id}`, `record assessment ${assessment.id} (${assessment.score})`, changes);
+      return this.getAssessment(assessment.id);
+    });
   }
 
   /** Validate an assessment and compute every file it touches, without writing. */
@@ -846,7 +880,7 @@ export class Store {
   /* ======================= Quizzes (SPEC §4.12) ======================= */
 
   listQuizzes(filter: { status?: Quiz["status"] } = {}): Quiz[] {
-    const all = listFiles(this.#abs("quizzes"), ".yaml").flatMap((id) => this.#tryRead(() => this.getQuiz(id)));
+    const all = this.#files("quizzes", ".yaml").flatMap((id) => this.#tryRead(() => this.getQuiz(id)));
     return filter.status ? all.filter((q) => q.status === filter.status) : all;
   }
 
@@ -858,27 +892,31 @@ export class Store {
 
   /** An AI writes a quiz (single / multi / short questions); the user takes it in the web app. */
   createQuiz(input: QuizInput): Quiz {
-    const today = this.today();
-    const id = checkId(input.id ?? `${today}-${slugify(input.title)}`, "quiz");
-    const rel = `quizzes/${id}.yaml`;
-    if (this.#exists(rel)) throw new BrainError("CONFLICT", `Quiz "${id}" already exists`);
-    if (this.#exists(`assessments/${id}.md`)) throw new BrainError("CONFLICT", `Assessment "${id}" already exists; pick another quiz id`);
-    const quiz = validate(
-      QuizSchema,
-      { ...defined(input), id, status: "open", assessment: null, author: this.agent, created: today, updated: today },
-      "quiz",
-    );
-    this.#checkSkills(Object.keys(quiz.skills));
-    this.#groupTopicRefs(quiz.topic_refs);
-    this.#commit("create", `quizzes/${id}`, `create quiz ${id} (${quiz.questions.length} questions)`, { [rel]: toYaml(quiz) });
-    return quiz;
+    return this.#writer.run(() => {
+      const today = this.today();
+      const id = checkId(input.id ?? `${today}-${slugify(input.title)}`, "quiz");
+      const rel = `quizzes/${id}.yaml`;
+      if (this.#exists(rel)) throw new BrainError("CONFLICT", `Quiz "${id}" already exists`);
+      if (this.#exists(`assessments/${id}.md`)) throw new BrainError("CONFLICT", `Assessment "${id}" already exists; pick another quiz id`);
+      const quiz = validate(
+        QuizSchema,
+        { ...defined(input), id, status: "open", assessment: null, author: this.agent, created: today, updated: today },
+        "quiz",
+      );
+      this.#checkSkills(Object.keys(quiz.skills));
+      this.#groupTopicRefs(quiz.topic_refs);
+      this.#commit("create", `quizzes/${id}`, `create quiz ${id} (${quiz.questions.length} questions)`, { [rel]: toYaml(quiz) });
+      return quiz;
+    });
   }
 
   /** Remove the quiz itself, preserving a completed attempt's assessment and skill history. */
   deleteQuiz(id: string): void {
-    this.getQuiz(id);
-    const ref = `quizzes/${id}`;
-    this.#commit("delete", ref, `delete quiz ${id}`, { [`${ref}.yaml`]: null });
+    return this.#writer.run(() => {
+      this.getQuiz(id);
+      const ref = `quizzes/${id}`;
+      this.#commit("delete", ref, `delete quiz ${id}`, { [`${ref}.yaml`]: null });
+    });
   }
 
   /**
@@ -886,40 +924,42 @@ export class Store {
    * Assessment, topic updates and quiz status are written as one change.
    */
   submitQuiz(id: string, answers: unknown): QuizResult {
-    const quiz = this.getQuiz(id);
-    if (quiz.status === "done") throw new BrainError("CONFLICT", `Quiz "${id}" was already taken`);
-    if (!Array.isArray(answers) || answers.length !== quiz.questions.length) {
-      throw new BrainError("VALIDATION", `Expected ${quiz.questions.length} answers`);
-    }
-    const results = quiz.questions.map((q, i) => ({ ...q, ...gradeQuestion(q, answers[i], i + 1) }));
-    const correct = results.filter((r) => r.correct).length;
-    const score = roundScore((correct / results.length) * 100);
+    return this.#writer.run(() => {
+      const quiz = this.getQuiz(id);
+      if (quiz.status === "done") throw new BrainError("CONFLICT", `Quiz "${id}" was already taken`);
+      if (!Array.isArray(answers) || answers.length !== quiz.questions.length) {
+        throw new BrainError("VALIDATION", `Expected ${quiz.questions.length} answers`);
+      }
+      const results = quiz.questions.map((q, i) => ({ ...q, ...gradeQuestion(q, answers[i], i + 1) }));
+      const correct = results.filter((r) => r.correct).length;
+      const score = roundScore((correct / results.length) * 100);
 
-    const lines = [`Web quiz by ${quiz.author}: ${correct}/${results.length} correct.`];
-    results.forEach((r, i) => {
-      lines.push("", `### ${i + 1}. ${r.q}`, `- Your answer: ${shown(r, r.chosen)} ${r.correct ? "(correct)" : "(wrong)"}`);
-      if (!r.correct) lines.push(`- Correct: ${r.type === "single" ? r.choices[r.answer] : r.type === "multi" ? shown(r, r.answers) : r.accept.join(" / ")}`);
-      if (r.explain) lines.push(`- ${r.explain}`);
-    });
+      const lines = [`Web quiz by ${quiz.author}: ${correct}/${results.length} correct.`];
+      results.forEach((r, i) => {
+        lines.push("", `### ${i + 1}. ${r.q}`, `- Your answer: ${shown(r, r.chosen)} ${r.correct ? "(correct)" : "(wrong)"}`);
+        if (!r.correct) lines.push(`- Correct: ${r.type === "single" ? r.choices[r.answer] : r.type === "multi" ? shown(r, r.answers) : r.accept.join(" / ")}`);
+        if (r.explain) lines.push(`- ${r.explain}`);
+      });
 
-    const { assessment, changes } = this.#prepareAssessment({
-      id: quiz.id,
-      title: quiz.title,
-      source: "web-quiz",
-      skills: quiz.skills,
-      score,
-      difficulty: quiz.difficulty,
-      topic_refs: quiz.topic_refs,
-      raw: `quizzes/${quiz.id}.yaml`,
-      tags: quiz.tags,
-      body: lines.join("\n"),
+      const { assessment, changes } = this.#prepareAssessment({
+        id: quiz.id,
+        title: quiz.title,
+        source: "web-quiz",
+        skills: quiz.skills,
+        score,
+        difficulty: quiz.difficulty,
+        topic_refs: quiz.topic_refs,
+        raw: `quizzes/${quiz.id}.yaml`,
+        tags: quiz.tags,
+        body: lines.join("\n"),
+      });
+      const done: Quiz = { ...quiz, status: "done", assessment: assessment.id, updated: this.today() };
+      this.#commit("update", `quizzes/${id}`, `submit quiz ${id} (${score})`, {
+        ...changes,
+        [`quizzes/${id}.yaml`]: toYaml(done),
+      });
+      return { quiz: done, assessment: this.getAssessment(assessment.id), score, correct, total: results.length, results };
     });
-    const done: Quiz = { ...quiz, status: "done", assessment: assessment.id, updated: this.today() };
-    this.#commit("update", `quizzes/${id}`, `submit quiz ${id} (${score})`, {
-      ...changes,
-      [`quizzes/${id}.yaml`]: toYaml(done),
-    });
-    return { quiz: done, assessment: this.getAssessment(assessment.id), score, correct, total: results.length, results };
   }
 
   /* ======================= Notes ======================= */
@@ -934,40 +974,46 @@ export class Store {
   }
 
   createNote(input: NoteInput): WithBody<Note> {
-    const id = checkId(input.id, "note");
-    const rel = `notes/${id}.md`;
-    if (this.#exists(rel)) throw new BrainError("CONFLICT", `Note "${id}" already exists`);
-    const { body = "", ...rest } = defined(input);
-    const today = this.today();
-    const note = validate(NoteSchema, { ...rest, created: today, updated: today }, "note");
-    this.#commit("create", `notes/${id}`, `create ${note.type} ${id}`, { [rel]: toMarkdown(note, body) });
-    return this.getNote(id);
+    return this.#writer.run(() => {
+      const id = checkId(input.id, "note");
+      const rel = `notes/${id}.md`;
+      if (this.#exists(rel)) throw new BrainError("CONFLICT", `Note "${id}" already exists`);
+      const { body = "", ...rest } = defined(input);
+      const today = this.today();
+      const note = validate(NoteSchema, { ...rest, created: today, updated: today }, "note");
+      this.#commit("create", `notes/${id}`, `create ${note.type} ${id}`, { [rel]: toMarkdown(note, body) });
+      return this.getNote(id);
+    });
   }
 
   updateNote(id: string, patch: NotePatch): WithBody<Note> {
-    const { body, ...current } = this.getNote(id);
-    const { body: newBody, ...changes } = defined(patch);
-    const note = validate(NoteSchema, { ...current, ...changes, id: current.id, updated: this.today() }, "note");
-    if (same(current, note) && (newBody ?? body) === body) return this.getNote(current.id);
-    this.#commit("update", `notes/${current.id}`, `update note ${current.id}`, {
-      [`notes/${current.id}.md`]: toMarkdown(note, newBody ?? body),
+    return this.#writer.run(() => {
+      const { body, ...current } = this.getNote(id);
+      const { body: newBody, ...changes } = defined(patch);
+      const note = validate(NoteSchema, { ...current, ...changes, id: current.id, updated: this.today() }, "note");
+      if (same(current, note) && (newBody ?? body) === body) return this.getNote(current.id);
+      this.#commit("update", `notes/${current.id}`, `update note ${current.id}`, {
+        [`notes/${current.id}.md`]: toMarkdown(note, newBody ?? body),
+      });
+      return this.getNote(current.id);
     });
-    return this.getNote(current.id);
   }
 
   /** Remove the note and its structured references, but leave other notes' prose untouched. */
   deleteNote(id: string): void {
-    this.getNote(id);
-    const ref = `notes/${id}`;
-    const changes: Record<string, string | null> = { [`${ref}.md`]: null };
-    this.#unlink(ref, changes);
-    this.#commit("delete", ref, `delete note ${id}`, changes);
+    return this.#writer.run(() => {
+      this.getNote(id);
+      const ref = `notes/${id}`;
+      const changes: Record<string, string | null> = { [`${ref}.md`]: null };
+      this.#unlink(ref, changes);
+      this.#commit("delete", ref, `delete note ${id}`, changes);
+    });
   }
 
   /* ======================= Inbox ======================= */
 
   listInbox(): { name: string; size: number; modified: string }[] {
-    return listFiles(this.#abs("inbox"), "")
+    return this.#files("inbox", "")
       .filter((name) => !name.startsWith("."))
       .map((name) => {
         const { size, modified } = fileInfo(this.#abs(`inbox/${name}`));
@@ -998,35 +1044,41 @@ export class Store {
   }
 
   addEvent(input: EventInput): ScheduleEvent {
-    const events = this.#loadEvents();
-    const taken = new Set(events.map((e) => e.id));
-    const id = input.id ? checkId(input.id, "event") : uniqueId(`${input.date}-${slugify(input.title ?? "")}`, taken);
-    if (taken.has(id)) throw new BrainError("CONFLICT", `Event "${id}" already exists`);
-    const event = validate(
-      EventSchema,
-      { ...defined(input), id, google_id: null, updated: this.#now().toISOString() },
-      "event",
-    );
-    this.#checkLinks(event.links);
-    this.#saveEvents([...events, event], "create", `add event ${id}: ${event.title}`);
-    return event;
+    return this.#writer.run(() => {
+      const events = this.#loadEvents();
+      const taken = new Set(events.map((e) => e.id));
+      const id = input.id ? checkId(input.id, "event") : uniqueId(`${input.date}-${slugify(input.title ?? "")}`, taken);
+      if (taken.has(id)) throw new BrainError("CONFLICT", `Event "${id}" already exists`);
+      const event = validate(
+        EventSchema,
+        { ...defined(input), id, google_id: null, updated: this.#now().toISOString() },
+        "event",
+      );
+      this.#checkLinks(event.links);
+      this.#saveEvents([...events, event], "create", `add event ${id}: ${event.title}`);
+      return event;
+    });
   }
 
   updateEvent(id: string, patch: EventPatch): ScheduleEvent {
-    const events = this.#loadEvents();
-    const current = events.find((e) => e.id === id);
-    if (!current) throw new BrainError("NOT_FOUND", `Event "${id}" not found`);
-    const event = validate(EventSchema, { ...current, ...defined(patch), id, updated: this.#now().toISOString() }, "event");
-    this.#checkLinks(event.links);
-    if (same(current, event)) return current;
-    this.#saveEvents(events.map((e) => (e.id === id ? event : e)), "update", `update event ${id}`);
-    return event;
+    return this.#writer.run(() => {
+      const events = this.#loadEvents();
+      const current = events.find((e) => e.id === id);
+      if (!current) throw new BrainError("NOT_FOUND", `Event "${id}" not found`);
+      const event = validate(EventSchema, { ...current, ...defined(patch), id, updated: this.#now().toISOString() }, "event");
+      this.#checkLinks(event.links);
+      if (same(current, event)) return current;
+      this.#saveEvents(events.map((e) => (e.id === id ? event : e)), "update", `update event ${id}`);
+      return event;
+    });
   }
 
   deleteEvent(id: string): void {
-    const events = this.#loadEvents();
-    if (!events.some((e) => e.id === id)) throw new BrainError("NOT_FOUND", `Event "${id}" not found`);
-    this.#saveEvents(events.filter((e) => e.id !== id), "delete", `delete event ${id}`);
+    return this.#writer.run(() => {
+      const events = this.#loadEvents();
+      if (!events.some((e) => e.id === id)) throw new BrainError("NOT_FOUND", `Event "${id}" not found`);
+      this.#saveEvents(events.filter((e) => e.id !== id), "delete", `delete event ${id}`);
+    });
   }
 
   /**
@@ -1034,18 +1086,20 @@ export class Store {
    * `upsert` replaces events by id (new ids are added); `remove` deletes ids. Returns how many events changed.
    */
   applyEventSync(changes: { upsert: ScheduleEvent[]; remove: string[] }, summary: string): number {
-    const events = new Map(this.#loadEvents().map((e) => [e.id, e]));
-    let changed = 0;
-    for (const raw of changes.upsert) {
-      const e = validate(EventSchema, raw, "synced event");
-      const before = events.get(e.id);
-      if (before && JSON.stringify(before) === JSON.stringify(e)) continue;
-      events.set(e.id, e);
-      changed++;
-    }
-    for (const id of changes.remove) if (events.delete(id)) changed++;
-    if (changed > 0) this.#saveEvents([...events.values()], "update", summary);
-    return changed;
+    return this.#writer.run(() => {
+      const events = new Map(this.#loadEvents().map((e) => [e.id, e]));
+      let changed = 0;
+      for (const raw of changes.upsert) {
+        const e = validate(EventSchema, raw, "synced event");
+        const before = events.get(e.id);
+        if (before && JSON.stringify(before) === JSON.stringify(e)) continue;
+        events.set(e.id, e);
+        changed++;
+      }
+      for (const id of changes.remove) if (events.delete(id)) changed++;
+      if (changed > 0) this.#saveEvents([...events.values()], "update", summary);
+      return changed;
+    });
   }
 
   /** New id for an event, unique among `taken`. Exposed for sync code creating events. */
@@ -1058,15 +1112,17 @@ export class Store {
   }
 
   updateGoogleSettings(patch: GoogleSettingsPatch): GoogleSettings {
-    const current = this.getGoogleSettings();
-    const next = validate(
-      GoogleSettingsSchema,
-      { ...current, ...defined(patch), push: { ...current.push, ...defined(patch.push ?? {}) } },
-      "Google settings",
-    );
-    if (JSON.stringify(current) === JSON.stringify(next) && this.#exists(GOOGLE_SETTINGS)) return current;
-    this.#commit("update", "schedule/google", "update Google Calendar settings", { [GOOGLE_SETTINGS]: toYaml(next) });
-    return next;
+    return this.#writer.run(() => {
+      const current = this.getGoogleSettings();
+      const next = validate(
+        GoogleSettingsSchema,
+        { ...current, ...defined(patch), push: { ...current.push, ...defined(patch.push ?? {}) } },
+        "Google settings",
+      );
+      if (JSON.stringify(current) === JSON.stringify(next) && this.#exists(GOOGLE_SETTINGS)) return current;
+      this.#commit("update", "schedule/google", "update Google Calendar settings", { [GOOGLE_SETTINGS]: toYaml(next) });
+      return next;
+    });
   }
 
   #loadEvents(): ScheduleEvent[] {
@@ -1088,27 +1144,30 @@ export class Store {
 
   /** Most recent first. */
   listActivity(limit = this.#activityLimit): ActivitySummary[] {
-    return this.#readActivity().reverse().slice(0, limit).map(summarize);
+    return this.#writer.history().reverse().slice(0, limit).map(summarize);
   }
 
   /** Revert one logged change. Fails if its files changed since (undo newer changes first). */
   undo(activityId: string): ActivitySummary {
-    const entry = this.#readActivity().find((e) => e.id === activityId);
-    if (!entry) {
-      throw new BrainError("NOT_FOUND", `Change "${activityId}" is not in the last ${this.#activityLimit} changes`);
-    }
-    for (const f of entry.files) {
-      if (this.#read(f.path) !== f.after) {
-        throw new BrainError("CONFLICT", `"${f.path}" changed after ${activityId}; undo the newer change first`);
+    return this.#writer.run(() => {
+      const entry = this.#writer.history().find((e) => e.id === activityId);
+      if (!entry) {
+        throw new BrainError("NOT_FOUND", `Change "${activityId}" is not in the last ${this.#activityLimit} changes`);
       }
-    }
-    const result = this.#commit(
-      "undo",
-      entry.entity,
-      `undo ${entry.id} (${entry.summary})`,
-      Object.fromEntries(entry.files.map((f) => [f.path, f.before])),
-    );
-    return summarize(result!);
+      this.#writer.checkPaths(entry);
+      for (const f of entry.files) {
+        if (this.#read(f.path) !== f.after) {
+          throw new BrainError("CONFLICT", `"${f.path}" changed after ${activityId}; undo the newer change first`);
+        }
+      }
+      const result = this.#commit(
+        "undo",
+        entry.entity,
+        `undo ${entry.id} (${entry.summary})`,
+        Object.fromEntries(entry.files.map((f) => [f.path, f.before])),
+      );
+      return summarize(result!);
+    });
   }
 
   /* ======================= Delete a project / learning item ======================= */
@@ -1124,10 +1183,12 @@ export class Store {
    * deleted course go too. Assessments, finished quizzes and skill history stay: they are evidence (SPEC §4.9).
    */
   deleteEntity(kind: "projects" | "learning", id: string): DeleteImpact {
-    const { impact, changes } = this.#deletePlan(kind, id);
-    this.#commit("delete", impact.ref, `delete ${kind === "projects" ? "project" : "learning"} ${id}`, changes);
-    removeIfEmpty(this.#abs(impact.ref));
-    return impact;
+    return this.#writer.run(() => {
+      const { impact, changes } = this.#deletePlan(kind, id);
+      this.#commit("delete", impact.ref, `delete ${kind === "projects" ? "project" : "learning"} ${id}`, changes);
+      removeIfEmpty(this.#abs(impact.ref));
+      return impact;
+    });
   }
 
   #unlink(ref: string, changes: Record<string, string | null>): string[] {
@@ -1151,7 +1212,7 @@ export class Store {
     const item = kind === "projects" ? this.getProject(rawId) : this.getLearning(rawId);
     const ref = `${kind}/${item.id}`;
     const changes: Record<string, string | null> = {};
-    for (const f of listTree(this.#abs(ref))) changes[`${ref}/${f}`] = null;
+    for (const f of this.#writer.read(() => listTree(this.#abs(ref)))) changes[`${ref}/${f}`] = null;
 
     const unlinked = this.#unlink(ref, changes);
     const quizzes =
@@ -1161,7 +1222,7 @@ export class Store {
     const counts: Record<string, number> =
       kind === "projects"
         ? { tasks: (item as ProjectView).tasks.length, map: this.#exists(`${ref}/map.yaml`) ? 1 : 0 }
-        : { topics: (item as LearningView).topics.length, visuals: listFiles(this.#abs(`${ref}/visuals`), ".yaml").length };
+        : { topics: (item as LearningView).topics.length, visuals: this.#files(`${ref}/visuals`, ".yaml").length };
     return {
       impact: { ref, title: item.title, files: Object.values(changes).filter((v) => v === null).length - quizzes.length, counts, unlinked, quizzes },
       changes,
@@ -1173,7 +1234,7 @@ export class Store {
   /** Visuals of a learning item (optionally one topic), newest first. */
   listVisuals(learningId: string, topic?: string): VisualSummary[] {
     const { id } = this.getLearning(learningId);
-    return listFiles(this.#abs(`learning/${id}/visuals`), ".yaml")
+    return this.#files(`learning/${id}/visuals`, ".yaml")
       .flatMap((vid) => this.#tryRead(() => this.getVisual(id, vid)))
       .filter((v) => topic === undefined || v.topic === topic)
       .sort((a, b) => b.updated.localeCompare(a.updated) || a.title.localeCompare(b.title))
@@ -1188,45 +1249,49 @@ export class Store {
 
   /** Create, or replace when the id exists (one change, one undo). The id defaults to the title. */
   saveVisual(learningId: string, input: VisualInput): Visual {
-    const learning = this.getLearning(learningId);
-    const dir = `learning/${learning.id}/visuals`;
-    const taken = new Set(listFiles(this.#abs(dir), ".yaml"));
-    const id = input.id ? checkId(input.id, "visual") : uniqueId(slugify(input.title ?? "").slice(0, 40).replace(/-+$/, ""), taken);
-    const rel = `${dir}/${id}.yaml`;
-    const exists=this.#exists(rel);
-    const existing = exists ? this.#tryRead(() => this.getVisual(learning.id, id))[0] : undefined;
-    if((existing && existing.type!==input.type && (existing.type==="iso"||input.type==="iso"))||(input.type==="iso"&&exists&&!existing))
-      throw new BrainError("CONFLICT","An ISO visual ID must retain its existing type. Choose a new ID.");
-    const topic = input.topic ?? null;
-    if (topic !== null && !learning.topics.some((t) => t.id === topic)) {
-      throw new BrainError("VALIDATION", `Topic "${topic}" is not in ${learning.id} (topics: ${learning.topics.map((t) => t.id).join(", ") || "none"})`);
-    }
-    const today = this.today();
-    const draft={...defined(input),id,topic};
-    const iso=input.type==="iso"?validateIso(draft):undefined;
-    if(iso&&!iso.ok)throw new BrainError("VALIDATION","Invalid ISO illustration.",iso.issues);
-    const visual:Visual=iso?.ok
-      ? {...iso.value,id,topic,author:this.agent,created:existing?.created??today,updated:today}
-      : validate(VisualSchema, { ...draft, author: this.agent, created: existing?.created ?? today, updated: today }, "visual");
-    if (visual.type === "lesson") {
-      for (const b of visual.data.blocks) {
-        if (b.kind !== "visual") continue;
-        if (b.ref === id) throw new BrainError("VALIDATION", "A lesson cannot embed itself");
-        if (!taken.has(b.ref)) throw new BrainError("VALIDATION", `Lesson embeds visual "${b.ref}", which is not in ${learning.id} (visuals: ${[...taken].join(", ") || "none"})`);
+    return this.#writer.run(() => {
+      const learning = this.getLearning(learningId);
+      const dir = `learning/${learning.id}/visuals`;
+      const taken = new Set(this.#files(dir, ".yaml"));
+      const id = input.id ? checkId(input.id, "visual") : uniqueId(slugify(input.title ?? "").slice(0, 40).replace(/-+$/, ""), taken);
+      const rel = `${dir}/${id}.yaml`;
+      const exists=this.#exists(rel);
+      const existing = exists ? this.#tryRead(() => this.getVisual(learning.id, id))[0] : undefined;
+      if((existing && existing.type!==input.type && (existing.type==="iso"||input.type==="iso"))||(input.type==="iso"&&exists&&!existing))
+        throw new BrainError("CONFLICT","An ISO visual ID must retain its existing type. Choose a new ID.");
+      const topic = input.topic ?? null;
+      if (topic !== null && !learning.topics.some((t) => t.id === topic)) {
+        throw new BrainError("VALIDATION", `Topic "${topic}" is not in ${learning.id} (topics: ${learning.topics.map((t) => t.id).join(", ") || "none"})`);
       }
-    }
-    const yaml = toYaml(visual);
-    const max = MAX_VISUAL_BYTES[visual.type] ?? MAX_VISUAL_DEFAULT;
-    if(visual.type==="iso"&&Buffer.byteLength(yaml)>ISO_BYTES)
-      throw new BrainError("VALIDATION","Stored ISO illustration is too large.",[{rule:"payload-size",path:"data",message:"Serialized scene exceeds 64,000 UTF-8 bytes.",fix:"Split this scene or remove objects and waypoints."}]);
-    if (yaml.length > max) throw new BrainError("VALIDATION", `Visual is too big (${yaml.length} > ${max} characters); split it into smaller visuals`);
-    this.#commit(existing ? "update" : "create", `learning/${learning.id}`, `${existing ? "update" : "add"} ${visual.type} visual "${visual.title}"`, { [rel]: yaml });
-    return visual;
+      const today = this.today();
+      const draft={...defined(input),id,topic};
+      const iso=input.type==="iso"?validateIso(draft):undefined;
+      if(iso&&!iso.ok)throw new BrainError("VALIDATION","Invalid ISO illustration.",iso.issues);
+      const visual:Visual=iso?.ok
+        ? {...iso.value,id,topic,author:this.agent,created:existing?.created??today,updated:today}
+        : validate(VisualSchema, { ...draft, author: this.agent, created: existing?.created ?? today, updated: today }, "visual");
+      if (visual.type === "lesson") {
+        for (const b of visual.data.blocks) {
+          if (b.kind !== "visual") continue;
+          if (b.ref === id) throw new BrainError("VALIDATION", "A lesson cannot embed itself");
+          if (!taken.has(b.ref)) throw new BrainError("VALIDATION", `Lesson embeds visual "${b.ref}", which is not in ${learning.id} (visuals: ${[...taken].join(", ") || "none"})`);
+        }
+      }
+      const yaml = toYaml(visual);
+      const max = MAX_VISUAL_BYTES[visual.type] ?? MAX_VISUAL_DEFAULT;
+      if(visual.type==="iso"&&Buffer.byteLength(yaml)>ISO_BYTES)
+        throw new BrainError("VALIDATION","Stored ISO illustration is too large.",[{rule:"payload-size",path:"data",message:"Serialized scene exceeds 64,000 UTF-8 bytes.",fix:"Split this scene or remove objects and waypoints."}]);
+      if (yaml.length > max) throw new BrainError("VALIDATION", `Visual is too big (${yaml.length} > ${max} characters); split it into smaller visuals`);
+      this.#commit(existing ? "update" : "create", `learning/${learning.id}`, `${existing ? "update" : "add"} ${visual.type} visual "${visual.title}"`, { [rel]: yaml });
+      return visual;
+    });
   }
 
   deleteVisual(learningId: string, visualId: string): void {
-    const v = this.getVisual(learningId, visualId);
-    this.#commit("delete", `learning/${learningId}`, `delete visual "${v.title}"`, { [`learning/${learningId}/visuals/${v.id}.yaml`]: null });
+    return this.#writer.run(() => {
+      const v = this.getVisual(learningId, visualId);
+      this.#commit("delete", `learning/${learningId}`, `delete visual "${v.title}"`, { [`learning/${learningId}/visuals/${v.id}.yaml`]: null });
+    });
   }
 
   /* ======================= Health check ======================= */
@@ -1243,8 +1308,8 @@ export class Store {
     };
     check(TAXONOMY, () => this.getTaxonomy());
     check(ADJUSTMENTS, () => this.listAdjustments());
-    for (const id of listFiles(this.#abs("goals"), ".md")) check(`goals/${id}.md`, () => this.getGoal(id));
-    for (const id of listSubdirsWith(this.#abs("projects"), "project.md")) {
+    for (const id of this.#files("goals", ".md")) check(`goals/${id}.md`, () => this.getGoal(id));
+    for (const id of this.#subdirs("projects", "project.md")) {
       check(`projects/${id}`, () => {
         const { tasks, progress: _p, body: _b, ...p } = this.getProject(id);
         this.#checkRef("goals", p.goal);
@@ -1252,24 +1317,24 @@ export class Store {
         this.getProjectMap(id);
       });
     }
-    for (const id of listSubdirsWith(this.#abs("learning"), "learning.md")) {
+    for (const id of this.#subdirs("learning", "learning.md")) {
       check(`learning/${id}`, () => {
         const { topics, progress: _p, body: _b, ...l } = this.getLearning(id);
         this.#checkRef("goals", l.goal);
         this.#checkTopics(l, topics.map(stripTopicView));
       });
-      for (const vid of listFiles(this.#abs(`learning/${id}/visuals`), ".yaml")) {
+      for (const vid of this.#files(`learning/${id}/visuals`, ".yaml")) {
         check(`learning/${id}/visuals/${vid}.yaml`, () => {
           const v = this.getVisual(id, vid);
           if (v.topic && !this.getLearning(id).topics.some((t) => t.id === v.topic)) throw new Error(`topic "${v.topic}" not found`);
         });
       }
     }
-    for (const id of listFiles(this.#abs("assessments"), ".md")) check(`assessments/${id}.md`, () => this.getAssessment(id));
-    for (const id of listFiles(this.#abs("notes"), ".md")) check(`notes/${id}.md`, () => this.getNote(id));
+    for (const id of this.#files("assessments", ".md")) check(`assessments/${id}.md`, () => this.getAssessment(id));
+    for (const id of this.#files("notes", ".md")) check(`notes/${id}.md`, () => this.getNote(id));
     check(EVENTS, () => this.listEvents().forEach((e) => this.#checkLinks(e.links)));
     check(GOOGLE_SETTINGS, () => this.getGoogleSettings());
-    for (const id of listFiles(this.#abs("quizzes"), ".yaml")) {
+    for (const id of this.#files("quizzes", ".yaml")) {
       check(`quizzes/${id}.yaml`, () => {
         const q = this.getQuiz(id);
         this.#checkSkills(Object.keys(q.skills));
@@ -1286,8 +1351,16 @@ export class Store {
     return join(this.dataDir, rel);
   }
 
+  #files(dir: string, ext: string): string[] {
+    return this.#writer.read(() => listFiles(this.#abs(dir), ext));
+  }
+
+  #subdirs(dir: string, marker: string): string[] {
+    return this.#writer.read(() => listSubdirsWith(this.#abs(dir), marker));
+  }
+
   #read(rel: string): string | null {
-    return readText(this.#abs(rel));
+    return this.#writer.read(() => readText(this.#abs(rel)));
   }
 
   #exists(rel: string): boolean {
@@ -1315,7 +1388,7 @@ export class Store {
   }
 
   #listMd<S extends z.ZodType>(dir: string, schema: S, what: string): WithBody<z.output<S>>[] {
-    return listFiles(this.#abs(dir), ".md").flatMap((id) =>
+    return this.#files(dir, ".md").flatMap((id) =>
       this.#tryRead(() => this.#requireMd(`${dir}/${id}.md`, schema, what)),
     );
   }
@@ -1368,7 +1441,7 @@ export class Store {
     }
   }
 
-  /** Apply file changes atomically per file, then log them. Returns null if nothing changed. */
+  /** Prepare the undo history before touching any record. Returns null if nothing changed. */
   #commit(
     action: ActivityEntry["action"],
     entity: string,
@@ -1376,11 +1449,10 @@ export class Store {
     changes: Record<string, string | null>,
   ): ActivityEntry | null {
     const files: FileChange[] = Object.entries(changes)
-      .map(([path, after]) => ({ path, before: this.#read(path), after }))
+      // Match the UTF-8 text that will actually be written, including replacement of lone surrogates.
+      .map(([path, after]) => ({ path, before: readText(this.#abs(path), true), after: after === null ? null : toUSVString(after) }))
       .filter((f) => f.before !== f.after);
     if (files.length === 0) return null;
-
-    for (const f of files) writeAtomic(this.#abs(f.path), f.after);
 
     const entry: ActivityEntry = {
       id: randomUUID().slice(0, 8),
@@ -1391,20 +1463,10 @@ export class Store {
       summary,
       files,
     };
-    const log = [...this.#readActivity(), entry].slice(-this.#activityLimit);
-    writeAtomic(this.#abs(ACTIVITY_LOG), log.map((e) => JSON.stringify(e)).join("\n") + "\n");
+    this.#writer.commit(entry, this.#activityLimit);
 
     if (this.#gitCommit) this.#gitCommitEntry(entry);
     return entry;
-  }
-
-  #readActivity(): ActivityEntry[] {
-    const text = this.#read(ACTIVITY_LOG);
-    if (!text) return [];
-    return text
-      .split("\n")
-      .filter((line) => line.trim())
-      .map((line) => JSON.parse(line) as ActivityEntry);
   }
 
   /** Best effort: history must never block a write. */

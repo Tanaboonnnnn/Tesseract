@@ -210,7 +210,14 @@ Body Markdown with `[[wikilinks]]`. The Notes list and detail pages can delete a
 Workspace snapshots are a versioned JSON archive of validated managed records, protected against accidental corruption by SHA-256. The allow-list includes the primary Markdown/YAML records and local schedule, not machine settings, integrations, inbox, legacy undo log or the isolated Classroom database. Import creates a new data directory, never overwrites one, and is not a live-sync mechanism. The archive is private and unencrypted. See [BACKUP.md](docs/BACKUP.md).
 
 ### 4.11 Activity log — `.activity/log.jsonl`
-Every write appends: `{ ts, agent, action, entity, before, after }`.
+Each change records `{ id, ts, agent, action, entity, summary, files: [{ path, before, after }] }`.
+- The web server and MCP processes serialize each Store mutation from its initial read through the activity update.
+  They use the empty `.activity/writer.sqlite` for a local file lock. A busy writer can return `CONFLICT`.
+  Retry after a short delay. Use the same application version for all writers on one local filesystem.
+- Core prepares `.activity/log.jsonl.pending` before changing any records. Renaming it to `log.jsonl` commits the change.
+  After an interruption, the next writable Store rolls back unfinished changes using the saved file contents.
+  Recovery stops on conflicting edits. Read-only preview, backup and desktop import leave pending changes untouched.
+  Separate reads across multiple files can span different committed changes.
 - UI shows **last 20 changes**, each with **undo**.
 - Optional: git commit per change (`gitCommit` option, off by default) for full history beyond that.
 - Updates that change nothing are skipped, so they never fill the undo history.

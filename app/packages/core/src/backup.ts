@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
-import { DATA_FOLDERS } from "./config.ts";
+import { DATA_FOLDERS, PENDING_LOG } from "./config.ts";
 import { parseFrontmatter, parseYaml } from "./files.ts";
 import { AdjustmentListSchema, AssessmentSchema, EventListSchema, GoalSchema, LearningSchema, NoteSchema, ProjectMapSchema, ProjectSchema, QuizSchema, TaskListSchema, TaxonomySchema, TopicListSchema } from "./schemas.ts";
 import { VisualSchema } from "./visuals.ts";
@@ -28,6 +28,8 @@ const MANAGED: [RegExp, z.ZodType][] = [
   [new RegExp(`^quizzes/${slug}\\.yaml$`), QuizSchema],
   [/^schedule\/events\.yaml$/, EventListSchema],
 ];
+/** A local Store can use non-portable ids. Backup and desktop import apply stricter limits. */
+export const isManagedRecord = (path: string) => MANAGED.some(([match]) => match.test(path));
 export const workspaceRecordSchema = (path: string) => path.length <= 240 && PORTABLE.test(path) && !path.split("/").some((p) => p === "." || p === "..")
   ? MANAGED.find(([match]) => match.test(path))?.[1] : undefined;
 const Bundle = z.strictObject({
@@ -77,6 +79,13 @@ function readBounded(path: string, limit: number): Buffer {
 
 function gather(root: string): Entry[] {
   if (!lstatSync(root).isDirectory()) throw new Error("Source should be a workspace directory, not a link");
+  function checkOffline() {
+    const dir = lstatSync(join(root, ".activity"), { throwIfNoEntry: false });
+    if (dir && (!dir.isDirectory() || lstatSync(join(root, PENDING_LOG), { throwIfNoEntry: false }))) {
+      throw new Error("Workspace has a pending change. Reopen it to recover, then stop all writers before backup.");
+    }
+  }
+  checkOffline();
   const entries: Entry[] = [];
   let remaining = LIMIT;
   function walk(parts: string[], depth: number) {
@@ -101,12 +110,13 @@ function gather(root: string): Entry[] {
         remaining -= bytes.length;
         const content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
         entries.push({ path, content });
-      } else if (MANAGED.some(([re]) => re.test(path))) {
+      } else if (isManagedRecord(path)) {
         throw new Error("Workspace has a path not supported across operating systems");
       }
     }
   }
   for (const folder of WORKSPACE_FOLDERS) walk([folder], 0);
+  checkOffline();
   return entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 }
 

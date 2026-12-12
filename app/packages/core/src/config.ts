@@ -2,6 +2,9 @@ import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+export const ACTIVITY_LOG = ".activity/log.jsonl";
+export const PENDING_LOG = ACTIVITY_LOG + ".pending";
+
 /** Top-level folders inside the data directory (see SPEC.md §3). */
 export const DATA_FOLDERS = [
   "goals",
