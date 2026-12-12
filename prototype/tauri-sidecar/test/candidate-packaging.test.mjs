@@ -10,7 +10,7 @@ test('candidate has a distinct per-user Windows identity, no updater, and no sil
   assert.deepEqual([candidate.productName, candidate.identifier, candidate.mainBinaryName],
     ['Tesseract Desktop Candidate', 'dev.tesseract.desktop-candidate', 'tesseract-desktop-candidate']);
   for (const field of ['productName', 'identifier', 'version']) assert.notEqual(candidate[field], preview[field]);
-  assert.equal(candidate.version, '1.0.0');
+  assert.equal(candidate.version, '1.0.1');
   assert.deepEqual([ubuntu.version, ubuntu.identifier, ubuntu.productName, ubuntu.mainBinaryName],
     [candidate.version, candidate.identifier, candidate.productName, candidate.mainBinaryName]);
   assert.deepEqual(candidate.bundle.targets, ['nsis']);
