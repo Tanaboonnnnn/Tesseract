@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { Agent, createServer, request } from 'node:http';
 import { createInterface } from 'node:readline';
 import * as fs from 'node:fs/promises';
 import {realpathSync} from 'node:fs';
@@ -70,11 +71,26 @@ try{
   assert((await call(init)).result.serverInfo.name);m.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
   assert((await call(list)).result.tools.length>0);metrics.stdioResidentAfterInitKiB=await rss(m.pid);
   await sleep(5000);metrics.idleWindowSeconds=5;metrics.serverIdleRSSKiB=await rss(s.pid);metrics.stdioIdleRSSKiB=await rss(m.pid);
-  s.stdin.end('QUIT\n');assert.equal((await within(s.done)).code,0);assert((await call({...list,id:3})).result.tools.length>0);
+  // Quit with an accepted write still in flight. Its keep-alive socket only becomes idle after the reply.
+  const agent=new Agent({keepAlive:true});
+  try{
+    const write=request(base+'/api/notes',{agent,method:'POST',headers:{'content-type':'application/json',expect:'100-continue'}});
+    const accepted=once(write,'continue'), reply=once(write,'response');
+    write.flushHeaders();await within(accepted);
+    write.write('{"id":"on-quit",');
+    s.stdin.end('QUIT\n');
+    await sleep(100);
+    write.end('"title":"Saved during quit"}');
+    const [res]=await within(reply);res.resume();await within(once(res,'end'));
+    assert.equal(res.statusCode,201);
+    assert.equal((await within(s.done,4000)).code,0);
+  }finally{agent.destroy();}
+  assert((await call({...list,id:3})).result.tools.length>0);
   await assert.rejects(()=>rpc(init,info.token));m.stdin.end();assert.equal((await within(m.done)).code,0);assert(!invalid);
   [s,metrics.restartToExactSessionMs]=await boot();const drafts=await (await req(base+'/api/classroom/drafts')).json();assert(drafts.some(d=>d.revision_id===rev));
+  assert.equal((await (await req(base+'/api/notes/on-quit')).json()).title,'Saved during quit');
   s.stdin.end();assert.equal((await within(s.done)).code,0);
   const other=await bind(foreign);const clash=launch([srv,'--desktop','--data',data,'--port',String(other)]);clash.stdout.resume();assert.notEqual((await within(clash.done)).code,0);
   assert.equal(await (await req('http://127.0.0.1:'+other)).text(),'foreign-fixture');
-  console.log(JSON.stringify({result:'PASS',checks:['clean PATH','Thai/spaces resources + workspace','exact app identity','web entry and JS bytes','Classroom draft persisted across restart','authenticated HTTP MCP tools/list','independent stdio survives server Quit','EOF cleanup','foreign listener preserved'],metrics},null,2));
+  console.log(JSON.stringify({result:'PASS',checks:['clean PATH','Thai/spaces resources + workspace','exact app identity','web entry and JS bytes','Classroom draft persisted across restart','authenticated HTTP MCP tools/list','in-flight write survives Quit and restart','independent stdio survives server Quit','EOF cleanup','foreign listener preserved'],metrics},null,2));
 }finally{for(const c of children)if(c.exitCode===null)c.kill('SIGKILL');await Promise.allSettled([...children].map(c=>within(c.done,3000)));await close(foreign);await fs.rm(tmp,{recursive:true,force:true,maxRetries:4,retryDelay:100});}

@@ -67,7 +67,7 @@ if (webOverride !== undefined && (!isAbsolute(webOverride) || !existsSync(join(w
   throw new Error("TESSERACT_WEB_DIR must be an absolute built web directory containing index.html");
 }
 const webDir = webOverride ?? resolve(import.meta.dirname, "../../web/dist");
-const store = new Store({ agent: "web-ui", dataDir, gitCommit: !preview && process.env.BRAIN_GIT_COMMIT === "1" });
+const store = new Store({ agent: "web-ui", dataDir, readOnly: preview, gitCommit: !preview && process.env.BRAIN_GIT_COMMIT === "1" });
 
 // Google Calendar: syncs at start and every 15 min while running (once connected).
 const google = preview ? undefined : googleService(store);
@@ -138,6 +138,9 @@ async function shutdown() {
   closing = true;
   // A remote client may keep a connection open. Never wait forever to release our own ports.
   const deadline = setTimeout(() => process.exit(1), 2500);
+  // A request waiting for the workspace lock can finish after close() checks idle sockets.
+  // Drain newly idle keep-alive connections without cutting off the in-flight response.
+  const drain = setInterval(() => server.closeIdleConnections?.(), 50);
   try {
     const drained = new Promise<void>((done) => server.close(() => done()));
     // close() preserves remembered links; stop() and Gemini disconnect() change saved settings.
@@ -146,7 +149,10 @@ async function shutdown() {
   } catch (error) {
     console.error("Sidecar shutdown failed:", error);
     process.exit(1);
-  } finally { clearTimeout(deadline); }
+  } finally {
+    clearInterval(drain);
+    clearTimeout(deadline);
+  }
 }
 for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => { void shutdown(); });
 
@@ -180,7 +186,7 @@ function listen() {
       console.log("Keep it private. New token: add --reset-token (paired devices must pair again).");
     }
   });
-  return s as typeof s & { closeAllConnections?: () => void };
+  return s as typeof s & { closeAllConnections?: () => void; closeIdleConnections?: () => void };
 }
 let server = listen();
 server.once("listening", () => { if (!closing) { void localMcp?.restore(); void gemini?.restore(); } });

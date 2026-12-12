@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { workspaceRecordSchema } from "./backup.ts";
-import { DATA_FOLDERS } from "./config.ts";
+import { DATA_FOLDERS, PENDING_LOG } from "./config.ts";
 import { parseFrontmatter, parseYaml, toYaml } from "./files.ts";
 import { inspectClassroom, ImportFailure, refuse, requireImport as check } from "./desktop-import-db.ts";
 import { ManagedLinks } from "./desktop-import-records.ts";
@@ -147,6 +147,11 @@ function capture(root:string,spoolFile?:string,stage?:string){
   };
   const put=(rel:string,b:Buffer)=>{if(stage){expectedFiles.set(rel,fileHash(b));const p=path.join(stage,rel);fs.mkdirSync(path.dirname(p),{recursive:true,mode:0o700});fs.writeFileSync(p,b,{flag:"wx",mode:0o600,flush:true});}};
   const tops=s.list([]);
+  // The output deliberately excludes the undo log. Never copy an unfinished change without it.
+  const checkOffline=()=>{
+    if(tops.includes(".activity"))check(!s.list([".activity"]).some(n=>layoutId(".activity/"+n)===PENDING_LOG),"SOURCE_BUSY");
+  };
+  checkOffline();
   if(!tops.includes(".classroom")){
     // Refuse arbitrary directories with a notes subfolder, download folders, etc.
     check(tops.includes("skills")&&s.list(["skills"]).includes("taxonomy.yaml"),"WRONG_FOLDER");
@@ -202,7 +207,7 @@ function capture(root:string,spoolFile?:string,stage?:string){
     }
   };
   for(const top of tops){
-    caseCheck(top,[...folders,".classroom",PTR,"inbox","attachments"]);
+    caseCheck(top,[...folders,".classroom",".activity",PTR,"inbox","attachments"]);
     if(folders.has(top)){walk([top]);continue;}
     if(top===".classroom"){
       const names=s.list([top]);
@@ -238,6 +243,7 @@ function capture(root:string,spoolFile?:string,stage?:string){
     }else drop(r);}
   }
   check(classroom||resume===null,"MISSING_CLASSROOM");
+  checkOffline();
   const digest=fileHash(JSON.stringify(["tesseract-desktop-import-v1",String(s.rootId.dev),String(s.rootId.ino),
     [...included].sort(([a],[b])=>order(a,b)),excluded.sort(order)]));
   return {digest,counts,classroom,resume,expectedFiles};

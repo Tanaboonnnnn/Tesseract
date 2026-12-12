@@ -1,10 +1,24 @@
 /** Low-level file helpers: atomic writes, frontmatter, YAML. */
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { isUtf8 } from "node:buffer";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync,
+  rmdirSync, rmSync, statSync, writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import YAML from "yaml";
+import { BrainError } from "./errors.ts";
 
-export function readText(path: string): string | null {
-  return existsSync(path) ? readFileSync(path, "utf8") : null;
+export function readText(path: string, requireUtf8 = false): string | null {
+  try {
+    if (!requireUtf8) return readFileSync(path, "utf8");
+    const bytes = readFileSync(path);
+    if (!isUtf8(bytes)) throw new BrainError("CONFLICT", "Cannot safely undo changes to a non-UTF-8 file.");
+    return bytes.toString("utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
 }
 
 /** Write via temp file + rename so readers never see half a file. `null` deletes. */
@@ -14,9 +28,20 @@ export function writeAtomic(path: string, content: string | null): void {
     return;
   }
   mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, content, "utf8");
-  renameSync(tmp, path);
+  const tmp = join(dirname(path), `.tesseract-${randomUUID()}.tmp`);
+  const fd = openSync(tmp, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, content, "utf8");
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, path);
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
 }
 
 export function listFiles(dir: string, ext: string): string[] {
@@ -35,9 +60,16 @@ export function listTree(dir: string, prefix = ""): string[] {
   );
 }
 
-/** Remove a folder only if no files are left in it (empty subfolders are fine). */
+/** Best-effort cleanup after commit. rmdir preserves links and files created after the scan. */
 export function removeIfEmpty(dir: string): void {
-  if (existsSync(dir) && listTree(dir).length === 0) rmSync(dir, { recursive: true, force: true });
+  try {
+    for (const item of readdirSync(dir, { withFileTypes: true })) {
+      if (item.isDirectory()) removeIfEmpty(join(dir, item.name));
+    }
+    rmdirSync(dir);
+  } catch {
+    // Leftover directories have no record marker. The deletion is already committed and undoable.
+  }
 }
 
 export function listSubdirsWith(dir: string, marker: string): string[] {

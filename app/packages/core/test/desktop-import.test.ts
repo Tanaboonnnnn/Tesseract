@@ -70,10 +70,10 @@ describe("private offline workspace import",()=>{
       expect(fs.existsSync(dest)).toBe(false);
     }
   });
-  it.each(["-wal","-shm","-journal"])("refuses even empty or isolated SQLite helper %s without touching it",(suffix)=>{
-    const d=preview().digest;put(dbRel+suffix,Buffer.alloc(0));
+  it.each([dbRel+"-wal",dbRel+"-shm",dbRel+"-journal",".activity/log.jsonl.pending"])("refuses an unresolved journal %s without touching it",(journal)=>{
+    const d=preview().digest;put(journal,Buffer.alloc(0));
     expect(preview).toThrow("SOURCE_BUSY");expect(()=>apply(d)).toThrow("SOURCE_BUSY");
-    expect(get(source,dbRel+suffix)).toHaveLength(0);expect(fs.existsSync(dest)).toBe(false);
+    expect(get(source,journal)).toHaveLength(0);expect(fs.existsSync(dest)).toBe(false);
   });
   it("refuses actual active WAL writer and leaves unresolved receipt in WAL",()=>{
     const db=new DatabaseSync(path.join(source,dbRel));

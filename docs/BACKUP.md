@@ -2,6 +2,11 @@
 
 Run these commands from `app/`. Close Tesseract, its desktop launcher, any MCP process writing to this workspace, and any other concurrent writer first. The exporter checks the files twice; it is not a live database snapshot.
 
+If export or desktop import reports a pending change, keep the entire workspace intact, including `.activity/`.
+Make a private copy while all writers are stopped. Reopen the trusted original with a matching, writable version
+of Tesseract to recover an interrupted write. Check your records and close it again before retrying.
+If recovery reports a conflict, preserve both copies for review. Never delete the pending log to bypass the check.
+
 ```sh
 npm run backup -- export ../data /path/to/private-backups/tesseract-2026-11-25.json
 npm run backup -- restore /path/to/private-backups/tesseract-2026-11-25.json /path/to/private-backups/restored-workspace
