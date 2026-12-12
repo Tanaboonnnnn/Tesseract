@@ -276,6 +276,24 @@ jobs:
           cp -- "$src/$package" "$output/$package"
           cmp -- "$src/$package" "$output/$package"
           (cd -- "$output" && sha256sum -- "$package" > SHA256SUMS.transfer)
+      - name: Reopen 1.0.0 data after concurrent HTTP and MCP writes with the packaged 1.0.1 sidecars
+        if: ${{ success() && runner.os == 'Linux' && github.ref_name == 'release/tesseract-1.0.1-studio' }}
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/tesseract-patch-smoke"
+          mkdir "$work"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-filesize 52028712 --max-time 90 --retry 2 --output "$work/previous.deb" \
+            https://github.com/Tanaboonnnnn/Tesseract/releases/download/v1.0.0/Tesseract-1.0.0-Ubuntu-24.04-amd64.deb
+          echo "d0cde1bb8dab9ef783aab0133dd7ce46c416dda098dba58163090c3063054504  $work/previous.deb" | sha256sum --strict -c -
+          output="$RUNNER_TEMP/tesseract-ubuntu-untested"
+          (cd -- "$output" && sha256sum --strict -c SHA256SUMS.transfer)
+          dpkg-deb -x "$work/previous.deb" "$work/previous"
+          dpkg-deb -x "$output/Tesseract-Desktop-Candidate-ubuntu-24.04-amd64.deb" "$work/current"
+          payload='usr/lib/Tesseract Desktop Candidate/p5'
+          node app/scripts/desktop-upgrade-smoke.mjs "$work/previous/$payload" "$work/current/$payload"
       - name: Scope of this run
         if: always()
         shell: bash
@@ -470,7 +488,14 @@ jobs:
       - name: Prove the aggregator rejects incomplete or mismatched receipts
         run: python3 prototype/tauri-sidecar/test/desktop/test-stable-gate.py
       - name: Check evidence and exact bytes of both native packages
-        run: python3 prototype/tauri-sidecar/test/desktop/verify-stable-gate.py "$RUNNER_TEMP/tested" "$RUNNER_TEMP/verified-stable"
+        shell: bash
+        run: |
+          python3 prototype/tauri-sidecar/test/desktop/verify-stable-gate.py "$RUNNER_TEMP/tested" "$RUNNER_TEMP/verified-stable"
+          cd -- "$RUNNER_TEMP/verified-stable"
+          sha256sum --strict -c SHA256SUMS.txt
+          while read -r digest filename; do
+            echo "::notice title=Installer SHA-256::$digest  $filename"
+          done < SHA256SUMS.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: Tesseract-1.0.1-verified-installers
