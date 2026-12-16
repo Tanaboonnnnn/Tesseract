@@ -10,6 +10,7 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {seedClassroom,coursePath} from './classroom-fixture.mjs';
 import {probeClassroom} from './classroom-probe.mjs';
+import {prepareGioRecorder,probeClassroomLinks} from './classroom-links.mjs';
 
 assert.equal(process.platform,'linux');assert(process.env.DISPLAY&&process.env.DBUS_SESSION_BUS_ADDRESS,'X display and session bus are required');
 const shell=process.env.TESSERACT_QA_SHELL??fileURLToPath(new URL('../../src-tauri/target/debug/tesseract-prototype',import.meta.url));
@@ -35,6 +36,7 @@ try{
     DISPLAY:process.env.DISPLAY,DBUS_SESSION_BUS_ADDRESS:process.env.DBUS_SESSION_BUS_ADDRESS,LANG:'C.UTF-8',TAURI_WEBVIEW_AUTOMATION:'true',
     LIBGL_ALWAYS_SOFTWARE:'1',WEBKIT_DISABLE_DMABUF_RENDERER:'1'};
   if(process.env.XAUTHORITY)env.XAUTHORITY=process.env.XAUTHORITY;
+  const journal=await prepareGioRecorder(scratch,env);
   child=spawn(driver,['--host=local','--port='+wp],{cwd:scratch,env,detached:true,stdio:['ignore','pipe','pipe']});
   done=new Promise(resolve=>{child.once('error',e=>{spawnError=e;resolve();});child.once('exit',resolve);});
   for(const stream of [child.stdout,child.stderr])stream.on('data',b=>{log=(log+b).slice(-5000);});
@@ -64,7 +66,15 @@ try{
     await fs.mkdir(process.env.PROTOTYPE_EVIDENCE_DIR,{recursive:true});
     await fs.writeFile(path.join(process.env.PROTOTYPE_EVIDENCE_DIR,'ubuntu-webkitgtk-classroom.png'),screenshot);
   }
-  console.log('PASS native WebKitGTK classroom (Xvfb, Mesa software path)',JSON.stringify({capabilities:created.capabilities.browserVersion,visual}));
+  const click=async selector=>{
+    const matched=await command('POST',endpoint+'/element',{using:'css selector',value:selector});
+    const id=matched['element-6066-11e4-a52e-4f735466cecf'];
+    assert.equal(typeof id,'string','Not a W3C WebDriver element');
+    await command('POST',endpoint+'/element/'+encodeURIComponent(id)+'/click',{});
+  };
+  const links=await probeClassroomLinks({execute:exec,click,journal,pages:async()=>
+    (await command('GET',endpoint+'/window/handles')).sort()});
+  console.log('PASS native WebKitGTK classroom (Xvfb, Mesa software path)',JSON.stringify({capabilities:created.capabilities.browserVersion,visual,links}));
 } catch(e){console.error('Owned native WebDriver diagnostics:',log);throw e;}
 finally{
   if(session)await command('DELETE','/session/'+encodeURIComponent(session),undefined,4000).catch(()=>{});

@@ -64,7 +64,7 @@ try {
   const project = "weather-app", route = "projects/" + project;
   const tasks = [];
   let history, drafts;
-  const before = await withServer(previous, "1.0.0", async api => {
+  const before = await withServer(previous, "1.0.1", async api => {
     tasks.push(await api(route + "/tasks", { title: "Before upgrade" }));
     await api("notes", { id: "upgrade-check", title: "บันทึกก่อนอัปเกรด" });
     const contents = await readFile(new URL("../fixtures/studio-queue-course.json", import.meta.url), "base64");
@@ -74,7 +74,7 @@ try {
     history = await api("activity");
     assert.equal(history.length, 2);
   });
-  const after = await withServer(current, "1.0.1", async api => {
+  const after = await withServer(current, "1.0.2-rc.1", async api => {
     assert.deepEqual(await api("activity"), history);
     const client = new Client({ name: "patch-check", version: "1" });
     try {
@@ -93,7 +93,7 @@ try {
     } finally { await client.close(); }
   });
   assert.notEqual(before, after);
-  const reopened = await withServer(current, "1.0.1", async api => {
+  const reopened = await withServer(current, "1.0.2-rc.1", async api => {
     const saved = (await api(route)).tasks;
     assert.equal(new Set(tasks.map(t => t.id)).size, tasks.length);
     for (const task of tasks) assert(saved.some(t => t.id === task.id && t.title === task.title));
@@ -105,7 +105,7 @@ try {
     assert.deepEqual((await api("health")).problems, []);
   });
   assert.equal(reopened, after);
-  console.log("PASS 1.0.0 to 1.0.1: note, Studio draft, activity and all 19 tasks survived restart.");
+  console.log("PASS 1.0.1 to 1.0.2-rc.1: note, Studio draft, activity and all 19 tasks survived restart.");
 } finally {
   await rm(home, { recursive: true, force: true });
 }

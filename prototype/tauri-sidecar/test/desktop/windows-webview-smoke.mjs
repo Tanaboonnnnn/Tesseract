@@ -2,6 +2,7 @@
 // browser profile, global registry change, remote target, or persistent debug port.
 import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import * as fs from 'node:fs/promises';
 import { createServer, connect } from 'node:net';
@@ -11,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { seedClassroom, coursePath, olderCourseId, newerCourseId } from './classroom-fixture.mjs';
 import { probeClassroom } from './classroom-probe.mjs';
+import { probeClassroomLinks } from './classroom-links.mjs';
 
 assert.equal(process.platform,'win32','Requires Windows WebView2');
 const exe = fileURLToPath(new URL('../../src-tauri/target/debug/tesseract-prototype.exe',import.meta.url));
@@ -107,10 +109,16 @@ try {
     LOCALAPPDATA:path.join(scratch,'local'),APPDATA:path.join(scratch,'roaming')};
   for(const key of ['SystemRoot','WINDIR','ProgramFiles','ProgramFiles(x86)','ProgramW6432','ProgramData','ComSpec','PATHEXT'])if(process.env[key])env[key]=process.env[key];
   for(const d of [env.LOCALAPPDATA,env.APPDATA])await fs.mkdir(d);
+  let linkRecorderReady=false;
+  let linkEvents=[];
   async function launch() {
-    log='';
+    log=''; linkRecorderReady=false; linkEvents=[];
     const child=spawn(exe,['--data',data,'--profile-dir',profile,'--port',String(appPort),'--opacity','90','--qa-webview-port',String(debugPort)],{cwd:scratch,env,stdio:['ignore','ignore','pipe']});
     let err; child.once('error',e=>{err=e;}); child.stderr.on('data',b=>{log=(log+b).slice(-5000);});
+    createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
+      if (line==='qa_citation_recorder_ready=1') linkRecorderReady=true;
+      if (line.startsWith('qa_citation_url=')) linkEvents.push(line.slice('qa_citation_url='.length));
+    });
     current=child;
     let diagnostic='waiting for shell';
     const target=await until('owned WebView2 page',async()=>{
@@ -180,6 +188,24 @@ try {
     await fs.mkdir(process.env.PROTOTYPE_EVIDENCE_DIR,{recursive:true});
     await fs.writeFile(path.join(process.env.PROTOTYPE_EVIDENCE_DIR,'windows-webview2-classroom.png'),image);
   }
+  // No links are clicked unless the isolated native debug recorder confirms
+  // that OS browser launch is suppressed for the duration of this fixture.
+  assert(linkRecorderReady,'Native citation recorder unavailable; refusing to touch the default browser');
+  const click=async selector=>{
+    const point=await cdp.execute(s=>{
+      const a=document.querySelector(s);if(!a) return null;
+      a.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+      const r=a.getClientRects()[0];if(!r) return null;
+      const x=r.left+r.width/2,y=r.top+r.height/2;
+      return a.contains(document.elementFromPoint(x,y)) ? {x,y} : null;
+    },selector);
+    assert(point,'WebView2 element not pointer-interactable');
+    await cdp.call('Input.dispatchMouseEvent',{type:'mouseMoved',...point});
+    await cdp.call('Input.dispatchMouseEvent',{type:'mousePressed',...point,button:'left',clickCount:1});
+    await cdp.call('Input.dispatchMouseEvent',{type:'mouseReleased',...point,button:'left',clickCount:1});
+  };
+  const links=await probeClassroomLinks({execute:cdp.execute,click,journal:async()=>[...linkEvents],
+    pages:async()=>(await json(cdpOrigin+'/json/list')).filter(t=>t.type==='page').map(t=>t.id).sort()});
   await hwnd('opacity',current);cdp.close();cdp=null;
   await hwnd('close',current);
   await until('graceful native Quit',()=>current.exitCode!==null);assert.equal(current.exitCode,0);
@@ -201,7 +227,7 @@ try {
   assert(current.kill('SIGKILL'),'cannot crash owned shell');
   await until('backend socket released after shell crash',()=>closedPort(appPort));
   await until('test debug socket released after shell crash',()=>closedPort(debugPort));
-  console.log('PASS Windows native WebView2 fixture',JSON.stringify({os:os.version(),engine:version.product,lesson:coursePath,visual:result,configuredHwndOpacityAlpha:230,cleanQuit:true,reopen:true,resumedOlderSecondLesson:true,staleResumeFallback:true,crashRelease:true}));
+  console.log('PASS Windows native WebView2 fixture',JSON.stringify({os:os.version(),engine:version.product,lesson:coursePath,visual:result,links,configuredHwndOpacityAlpha:230,cleanQuit:true,reopen:true,resumedOlderSecondLesson:true,staleResumeFallback:true,crashRelease:true}));
 } catch(e) {primaryError=e;console.error('Owned shell diagnostics:',log);throw e;}
 finally {
   try {

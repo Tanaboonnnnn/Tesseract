@@ -1,7 +1,7 @@
 name: Tesseract sidecar prototype
 on:
   push:
-    branches: [prototype/tauri-v2-sidecar, candidate/tauri-desktop-full, release/tesseract-1.0.1-studio]
+    branches: ['release/tesseract-1.0.2-rc.1']
 permissions:
   contents: read
 concurrency:
@@ -10,6 +10,7 @@ concurrency:
 jobs:
   verify:
     name: ${{ matrix.os }} prototype
+    if: ${{ github.repository_id == '1471748703' && github.run_attempt == 1 }}
     strategy:
       fail-fast: false
       matrix:
@@ -27,6 +28,7 @@ jobs:
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
           node-version: '24.22.3'
+          package-manager-cache: false
       - name: Install Ubuntu build and virtual display dependencies
         if: runner.os == 'Linux'
         run: |
@@ -57,6 +59,9 @@ jobs:
             export VITEST_MAX_WORKERS=1
           fi
           npm test
+      - name: Verify launcher citation handoff policy
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.deps.outcome == 'success' }}
+        run: node --test prototype/tauri-sidecar/test/reference-handoff.test.mjs
       - name: Build and stage portable runtime
         id: stage
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
@@ -65,10 +70,10 @@ jobs:
         if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         run: node prototype/tauri-sidecar/test/backend-smoke.mjs prototype/tauri-sidecar/src-tauri/staged
       - name: Candidate identity and generated installer source
-        if: ${{ (github.ref_name == 'candidate/tauri-desktop-full' || github.ref_name == 'release/tesseract-1.0.1-studio') && !cancelled() && steps.stage.outcome == 'success' }}
+        if: ${{ github.ref_name == 'release/tesseract-1.0.2-rc.1' && !cancelled() && steps.stage.outcome == 'success' }}
         run: node --test prototype/tauri-sidecar/test/candidate-packaging.test.mjs
       - name: Candidate reconnect and connector compatibility
-        if: ${{ (github.ref_name == 'candidate/tauri-desktop-full' || github.ref_name == 'release/tesseract-1.0.1-studio') && !cancelled() && steps.stage.outcome == 'success' }}
+        if: ${{ github.ref_name == 'release/tesseract-1.0.2-rc.1' && !cancelled() && steps.stage.outcome == 'success' }}
         run: node prototype/tauri-sidecar/test/integration/candidate-reconnect.mjs prototype/tauri-sidecar/src-tauri/staged
       - name: Preserve legacy courses on a disposable workspace copy
         if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
@@ -80,14 +85,14 @@ jobs:
           git fetch --depth=1 origin tag v0.6.8-rc.3
           node prototype/tauri-sidecar/test/migration/workspace-copy-smoke.mjs --legacy-rc3
       - name: Build test-only, pinned RC3 comparator for installed import acceptance
-        if: ${{ success() && (github.ref_name == 'candidate/tauri-desktop-full' || github.ref_name == 'release/tesseract-1.0.1-studio') }}
+        if: ${{ success() && github.ref_name == 'release/tesseract-1.0.2-rc.1' }}
         shell: bash
         run: |
           output="$RUNNER_TEMP/qa-import-comparator/rc3.mjs"
           node prototype/tauri-sidecar/test/migration/build-legacy-import-probe.mjs "$output"
           (cd "$RUNNER_TEMP/qa-import-comparator" && sha256sum rc3.mjs > SHA256SUMS)
       - name: Transfer the old-server test comparator (not a release asset)
-        if: ${{ success() && runner.os == 'Linux' && (github.ref_name == 'candidate/tauri-desktop-full' || github.ref_name == 'release/tesseract-1.0.1-studio') }}
+        if: ${{ success() && runner.os == 'Linux' && github.ref_name == 'release/tesseract-1.0.2-rc.1' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: qa-pinned-rc3-import-comparator
@@ -145,41 +150,9 @@ jobs:
       - name: Windows native WebView2 Classroom visual and lifecycle fixture
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.windows_qa.outcome == 'success' }}
         run: node prototype/tauri-sidecar/test/desktop/windows-webview-smoke.mjs
-      - name: Build, install and remove the isolated Windows preview
-        id: windows_preview
-        if: ${{ success() && runner.os == 'Windows' && github.ref_name == 'prototype/tauri-v2-sidecar' }}
-        env:
-          TESSERACT_INSTALLER_SMOKE: '1'
-        shell: pwsh
-        run: |
-          node prototype/tauri-sidecar/build-preview.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $bundle = 'prototype/tauri-sidecar/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis'
-          $setup = @(Get-ChildItem -LiteralPath $bundle -Filter '*-setup.exe' -File)
-          if ($setup.Count -ne 1) { throw "Expected exactly one Windows preview installer; got $($setup.Count)" }
-          node prototype/tauri-sidecar/test/desktop/windows-installer-smoke.mjs --installer $setup[0].FullName --product-name 'Tesseract Preview'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $output = Join-Path $env:RUNNER_TEMP 'tesseract-preview-windows-x64'
-          New-Item -ItemType Directory -Path $output -ErrorAction Stop | Out-Null
-          $releaseFile = Join-Path $output 'Tesseract-Preview-windows-x64-setup.exe'
-          Copy-Item -LiteralPath $setup[0].FullName -Destination $releaseFile
-          $sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup[0].FullName).Hash.ToLowerInvariant()
-          $releaseHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $releaseFile).Hash.ToLowerInvariant()
-          if ($sourceHash -ne $releaseHash) { throw 'Installer contents changed when staged for upload' }
-          "$releaseHash  Tesseract-Preview-windows-x64-setup.exe" | Set-Content -Encoding ascii -Path (Join-Path $output 'SHA256SUMS.txt')
-          "Tested Windows Preview: $((Get-Item -LiteralPath $releaseFile).Length) bytes, SHA-256 $releaseHash" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
-      - name: Upload tested Windows preview installer
-        if: ${{ success() && github.ref_name == 'prototype/tauri-v2-sidecar' && steps.windows_preview.outcome == 'success' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: tesseract-preview-windows-x64
-          path: ${{ runner.temp }}/tesseract-preview-windows-x64/
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
       - name: Verify the exact shipped Windows Preview baseline
         id: windows_preview_reference
-        if: ${{ success() && runner.os == 'Windows' && (github.ref_name == 'candidate/tauri-desktop-full' || github.ref_name == 'release/tesseract-1.0.1-studio') }}
+        if: ${{ success() && runner.os == 'Windows' && github.ref_name == 'release/tesseract-1.0.2-rc.1' }}
         env:
           TESSERACT_INSTALLER_SMOKE: '1'
         shell: pwsh
@@ -218,13 +191,13 @@ jobs:
           node prototype/tauri-sidecar/test/desktop/windows-installer-smoke.mjs --installer $setup --product-name 'Tesseract Preview'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "Verified pinned shipped Preview (no rebuild): $expectedBytes bytes, SHA-256 $expectedSha" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
-      - name: Fetch exact old Windows Candidate as an upgrade comparator
-        if: ${{ success() && runner.os == 'Windows' && github.ref_name == 'release/tesseract-1.0.1-studio' }}
+      - name: Fetch exact shipped Windows 1.0.1 as an upgrade comparator
+        if: ${{ success() && runner.os == 'Windows' && github.ref_name == 'release/tesseract-1.0.2-rc.1' }}
         shell: pwsh
-        run: python prototype/tauri-sidecar/test/desktop/fetch-upgrade-reference.py windows
+        run: python -I prototype/tauri-sidecar/test/desktop/fetch-upgrade-reference.py windows
       - name: Build, install and remove the isolated Windows Candidate
         id: windows_candidate
-        if: ${{ success() && runner.os == 'Windows' && (github.ref_name == 'candidate/tauri-desktop-full' || github.ref_name == 'release/tesseract-1.0.1-studio') }}
+        if: ${{ success() && runner.os == 'Windows' && github.ref_name == 'release/tesseract-1.0.2-rc.1' }}
         env:
           TESSERACT_INSTALLER_SMOKE: '1'
           TESSERACT_RC3_COMPARATOR: ${{ runner.temp }}/qa-import-comparator/rc3.mjs
@@ -241,7 +214,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $output = Join-Path $env:RUNNER_TEMP 'tesseract-candidate-windows-x64'
           New-Item -ItemType Directory -Path $output -ErrorAction Stop | Out-Null
-          if ($env:GITHUB_REF_NAME -eq 'release/tesseract-1.0.1-studio') {
+          if ($env:GITHUB_REF_NAME -eq 'release/tesseract-1.0.2-rc.1') {
             if (!(Test-Path -LiteralPath $env:TESSERACT_UPGRADE_RECEIPT -PathType Leaf)) { throw 'Missing Windows upgrade receipt' }
             Copy-Item -LiteralPath $env:TESSERACT_UPGRADE_RECEIPT -Destination (Join-Path $output 'windows-upgrade.json')
           }
@@ -259,14 +232,15 @@ jobs:
           name: tesseract-candidate-windows-x64
           path: ${{ runner.temp }}/tesseract-candidate-windows-x64/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
           compression-level: 0
       - name: Build the Ubuntu 24.04 amd64 Candidate package
         id: ubuntu_candidate_build
-        if: ${{ success() && runner.os == 'Linux' && (github.ref_name == 'candidate/tauri-desktop-full' || github.ref_name == 'release/tesseract-1.0.1-studio') }}
+        if: ${{ success() && runner.os == 'Linux' && github.ref_name == 'release/tesseract-1.0.2-rc.1' }}
         shell: bash
         run: |
           set -eu
+          python3 -I prototype/tauri-sidecar/test/test-normalize-prerelease-deb.py
           node prototype/tauri-sidecar/build-candidate-linux.mjs
           cargo test --locked --manifest-path prototype/tauri-sidecar/src-tauri/Cargo.toml --features linux-candidate
           src=prototype/tauri-sidecar/src-tauri/target/candidate-linux/x86_64-unknown-linux-gnu/release/bundle/deb
@@ -276,21 +250,19 @@ jobs:
           cp -- "$src/$package" "$output/$package"
           cmp -- "$src/$package" "$output/$package"
           (cd -- "$output" && sha256sum -- "$package" > SHA256SUMS.transfer)
-      - name: Reopen 1.0.0 data after concurrent HTTP and MCP writes with the packaged 1.0.1 sidecars
-        if: ${{ success() && runner.os == 'Linux' && github.ref_name == 'release/tesseract-1.0.1-studio' }}
+      - name: Reopen 1.0.1 data after concurrent HTTP and MCP writes with the packaged 1.0.2-rc.1 sidecars
+        if: ${{ success() && runner.os == 'Linux' && github.ref_name == 'release/tesseract-1.0.2-rc.1' }}
         shell: bash
         timeout-minutes: 5
         run: |
           set -euo pipefail
+          python3 -I prototype/tauri-sidecar/test/desktop/fetch-upgrade-reference.py ubuntu
           work="$RUNNER_TEMP/tesseract-patch-smoke"
           mkdir "$work"
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --max-filesize 52028712 --max-time 90 --retry 2 --output "$work/previous.deb" \
-            https://github.com/Tanaboonnnnn/Tesseract/releases/download/v1.0.0/Tesseract-1.0.0-Ubuntu-24.04-amd64.deb
-          echo "d0cde1bb8dab9ef783aab0133dd7ce46c416dda098dba58163090c3063054504  $work/previous.deb" | sha256sum --strict -c -
+          previous="$RUNNER_TEMP/qa-release-reference/Tesseract-1.0.1-Ubuntu-24.04-amd64.deb"
           output="$RUNNER_TEMP/tesseract-ubuntu-untested"
           (cd -- "$output" && sha256sum --strict -c SHA256SUMS.transfer)
-          dpkg-deb -x "$work/previous.deb" "$work/previous"
+          dpkg-deb -x "$previous" "$work/previous"
           dpkg-deb -x "$output/Tesseract-Desktop-Candidate-ubuntu-24.04-amd64.deb" "$work/current"
           payload='usr/lib/Tesseract Desktop Candidate/p5'
           node app/scripts/desktop-upgrade-smoke.mjs "$work/previous/$payload" "$work/current/$payload"
@@ -302,7 +274,7 @@ jobs:
             echo "### Prototype-only checks"
             echo "- Windows uses a standard Windows Server runner, not Windows 11 desktop."
             echo "- The synthetic Classroom scene probes native engines; Xvfb/software rendering and HWND opacity readback do not establish hardware performance, compositor parity, or the in-app opacity slider."
-            echo "- Windows Preview is an isolated, unsigned test installation; CI does not publish a release."
+            echo "- Only exact unsigned prerelease installer artifacts are built; this job cannot create a tag or publish a release."
             echo "- No live workspace, live credentials, or public Funnel tested."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Transfer the untested Ubuntu package to the runtime-only job
@@ -320,7 +292,7 @@ jobs:
     needs: verify
     # Windows failure must not hide Ubuntu results. A missing same-run Ubuntu handoff
     # still fails the named download before apt, native tests, or any tested upload.
-    if: ${{ !cancelled() && (github.ref_name == 'candidate/tauri-desktop-full' || github.ref_name == 'release/tesseract-1.0.1-studio') && (needs.verify.result == 'success' || needs.verify.result == 'failure') }}
+    if: ${{ !cancelled() && github.repository_id == '1471748703' && github.ref_name == 'release/tesseract-1.0.2-rc.1' && github.run_attempt == 1 && (needs.verify.result == 'success' || needs.verify.result == 'failure') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -345,9 +317,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             xvfb xauth x11-utils openbox wmctrl desktop-file-utils \
             dbus-x11 libglib2.0-bin at-spi2-core gir1.2-atspi-2.0 gir1.2-gtk-3.0 python3-gi xdotool xclip
-      - name: Fetch exact old Ubuntu Candidate as an upgrade comparator
-        if: ${{ success() && github.ref_name == 'release/tesseract-1.0.1-studio' }}
-        run: /usr/bin/python3 prototype/tauri-sidecar/test/desktop/fetch-upgrade-reference.py ubuntu
+      - name: Fetch exact shipped Ubuntu 1.0.1 as an upgrade comparator
+        if: ${{ success() && github.ref_name == 'release/tesseract-1.0.2-rc.1' }}
+        run: /usr/bin/python3 -I prototype/tauri-sidecar/test/desktop/fetch-upgrade-reference.py ubuntu
       - name: Install, launch, restart and remove the exact Ubuntu Candidate
         id: ubuntu_candidate
         env:
@@ -371,7 +343,7 @@ jobs:
             /usr/bin/python3 prototype/tauri-sidecar/test/desktop/ubuntu-installer-smoke.py "$transfer/$package" "$expected"
           output="$RUNNER_TEMP/tesseract-candidate-ubuntu-24.04-amd64"
           mkdir "$output"
-          if [ "$GITHUB_REF_NAME" = release/tesseract-1.0.1-studio ]; then test -s "$TESSERACT_UPGRADE_RECEIPT"; cp -- "$TESSERACT_UPGRADE_RECEIPT" "$output/ubuntu-upgrade.json"; fi
+          if [ "$GITHUB_REF_NAME" = release/tesseract-1.0.2-rc.1 ]; then test -s "$TESSERACT_UPGRADE_RECEIPT"; cp -- "$TESSERACT_UPGRADE_RECEIPT" "$output/ubuntu-upgrade.json"; fi
           cp -- "$transfer/$package" "$output/$package"
           cp -- "$transfer/SHA256SUMS.transfer" "$output/$sums"
           (cd -- "$output" && sha256sum --strict -c "$sums")
@@ -386,52 +358,12 @@ jobs:
           name: tesseract-candidate-ubuntu-24.04-amd64
           path: ${{ runner.temp }}/tesseract-candidate-ubuntu-24.04-amd64/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
           compression-level: 0
-
-  candidate-profile:
-    name: Windows paired installer profile (diagnostic)
-    needs: verify
-    if: ${{ (github.ref_name == 'candidate/tauri-desktop-full' || github.ref_name == 'release/tesseract-1.0.1-studio') }}
-    continue-on-error: true
-    runs-on: windows-2025
-    timeout-minutes: 16
-    steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
-        with:
-          node-version: '24.22.3'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: tesseract-candidate-windows-x64
-          path: ${{ runner.temp }}/profile-candidate/
-      - name: Profile exact tested Candidate against released Preview
-        env:
-          TESSERACT_INSTALLER_SMOKE: '1'
-        shell: pwsh
-        run: |
-          $preview = Join-Path $env:RUNNER_TEMP 'Tesseract-Preview-windows-x64-setup.exe'
-          $reference = 'https://github.com/Tanaboonnnnn/Tesseract/releases/download/v0.6.8-desktop-preview.1/Tesseract-Preview-windows-x64-setup.exe'
-          Invoke-WebRequest -UseBasicParsing -Uri $reference -OutFile $preview
-          $folder = Join-Path $env:RUNNER_TEMP 'profile-candidate'
-          $candidate = Join-Path $folder 'Tesseract-Desktop-Candidate-windows-x64-setup.exe'
-          $sha = Join-Path $folder 'SHA256SUMS.txt'
-          $report = Join-Path $env:RUNNER_TEMP 'tesseract-windows-paired-profile.json'
-          node prototype/tauri-sidecar/test/desktop/windows-paired-profile.mjs --preview $preview --candidate $candidate --candidate-sums $sha --report $report
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Retain non-release performance report
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: tesseract-windows-paired-profile
-          path: ${{ runner.temp }}/tesseract-windows-paired-profile.json
-          retention-days: 7
-          if-no-files-found: error
 
   studio-portability:
     name: Compiled Studio authoring, camera and data round-trip
-    if: ${{ github.ref_name == 'release/tesseract-1.0.1-studio' }}
+    if: ${{ github.repository_id == '1471748703' && github.ref_name == 'release/tesseract-1.0.2-rc.1' && github.run_attempt == 1 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -441,6 +373,7 @@ jobs:
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
         with:
           node-version: '24.22.3'
+          package-manager-cache: false
       - name: Build once, then test an already-built app using disposable course data
         working-directory: app
         shell: bash
@@ -461,11 +394,11 @@ jobs:
           name: studio-browser-evidence
           path: ${{ runner.temp }}/studio-evidence/
           if-no-files-found: error
-          retention-days: 7
-  stable-native-gate:
-    name: Exact 1.0.1 native upgrades verified (no public release)
+          retention-days: 1
+  prerelease-native-gate:
+    name: Exact 1.0.2-rc.1 native upgrades verified (artifacts only)
     needs: [verify, ubuntu-candidate-runtime, studio-portability]
-    if: ${{ always() && github.ref_name == 'release/tesseract-1.0.1-studio' }}
+    if: ${{ always() && github.repository_id == '1471748703' && github.ref_name == 'release/tesseract-1.0.2-rc.1' && github.run_attempt == 1 }}
     runs-on: ubuntu-24.04
     steps:
       - name: Reject failed, cancelled, or skipped required jobs
@@ -486,20 +419,20 @@ jobs:
           name: tesseract-candidate-ubuntu-24.04-amd64
           path: ${{ runner.temp }}/tested/ubuntu
       - name: Prove the aggregator rejects incomplete or mismatched receipts
-        run: python3 prototype/tauri-sidecar/test/desktop/test-stable-gate.py
+        run: python3 -I prototype/tauri-sidecar/test/desktop/test-prerelease-gate.py
       - name: Check evidence and exact bytes of both native packages
         shell: bash
         run: |
-          python3 prototype/tauri-sidecar/test/desktop/verify-stable-gate.py "$RUNNER_TEMP/tested" "$RUNNER_TEMP/verified-stable"
-          cd -- "$RUNNER_TEMP/verified-stable"
+          python3 -I prototype/tauri-sidecar/test/desktop/verify-prerelease-gate.py "$RUNNER_TEMP/tested" "$RUNNER_TEMP/verified-prerelease"
+          cd -- "$RUNNER_TEMP/verified-prerelease"
           sha256sum --strict -c SHA256SUMS.txt
           while read -r digest filename; do
             echo "::notice title=Installer SHA-256::$digest  $filename"
           done < SHA256SUMS.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: Tesseract-1.0.1-verified-installers
-          path: ${{ runner.temp }}/verified-stable/
+          name: Tesseract-1.0.2-rc.1-verified-installers
+          path: ${{ runner.temp }}/verified-prerelease/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
           compression-level: 0

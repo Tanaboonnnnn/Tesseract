@@ -1,6 +1,7 @@
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import { Link } from "react-router";
 import remarkGfm from "remark-gfm";
+import { ExternalReference } from "./ExternalReference.tsx";
 
 /** App route for an entity ref, or null when there is no page for it. */
 export function refRoute(ref: string): string | null {
@@ -39,7 +40,8 @@ export function Markdown({ text, wikilinks = [] }: { text: string; wikilinks?: {
         components={{
           a: ({ href = "", children }) => {
             if (href.startsWith("wiki:")) {
-              const ref = decodeURIComponent(href.slice(5));
+              let ref: string;
+              try { ref = decodeURIComponent(href.slice(5)); } catch { return <span>{children}</span>; }
               const route = ref === "missing" ? null : refRoute(ref);
               return route ? (
                 <Link to={route} className="wikilink">
@@ -51,6 +53,10 @@ export function Markdown({ text, wikilinks = [] }: { text: string; wikilinks?: {
                 </span>
               );
             }
+            if (/^https?:/i.test(href)) return <ExternalReference href={href}>{children}</ExternalReference>;
+            // Keep mail and relative links in the browser without a native handoff.
+            if (!href || href.startsWith("//") || href.includes("\\") ||
+                (/^[a-z][a-z0-9+.-]*:/i.test(href) && !/^mailto:/i.test(href))) return <span>{children}</span>;
             return (
               <a href={href} target="_blank" rel="noopener noreferrer">
                 {children}

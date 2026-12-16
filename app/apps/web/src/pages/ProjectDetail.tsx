@@ -6,6 +6,7 @@ import { Link, useParams } from "react-router";
 import { IconTile } from "../components/cards.tsx";
 import { DeleteEntity } from "../components/DeleteEntity.tsx";
 import { Description } from "../components/Description.tsx";
+import { ExternalReference } from "../components/ExternalReference.tsx";
 import { SystemMap } from "../components/SystemMap.tsx";
 import { Button, Card, Chip, Dialog, ErrorNote, Field, inputClass, Loading, ProgressBar, SectionTitle } from "../components/ui.tsx";
 import { api, type ProjectView, type Task } from "../lib/api.ts";
@@ -113,14 +114,12 @@ export function ProjectDetail() {
             )}
             {p.repo && (
               <Info icon={<GitBranch size={15} />} title="Repository">
-                <a
+                <ExternalReference
                   href={p.repo.startsWith("http") ? p.repo : `https://${p.repo}`}
-                  target="_blank"
-                  rel="noreferrer noopener"
                   className="inline-flex items-center gap-1 break-all text-accent-600 hover:underline"
                 >
                   {p.repo.replace(/^https?:\/\//, "")} <ExternalLink size={12} />
-                </a>
+                </ExternalReference>
               </Info>
             )}
             {p.stack && p.stack.length > 0 && (

@@ -6,6 +6,7 @@ import { api, type CourseDetail, type CourseProgress, type CourseRevision } from
 import { Button, Card, ErrorNote, Loading, inputClass } from "../components/ui.tsx";
 import { lessonLabels, isThaiLesson } from "../lib/lesson-language.ts";
 import { Markdown } from "../components/Markdown.tsx";
+import { ExternalReference } from "../components/ExternalReference.tsx";
 import { chapterWindow, classroomOutline, classroomTitle } from "../lib/classroom-layout.ts";
 import { rememberFieldbookLesson, usesReadingLayout } from "../lib/fieldbook-workspace.ts";
 import { useLayout } from "../lib/theme.ts";
@@ -343,7 +344,7 @@ export function ClassroomPage({draft=false}:{draft?:boolean}) {
         </div>}
         {tab !== "check" && sources.length>0 && <details className="classroom-reading__sources">
           <summary>{label.sources}</summary>
-          <ul className="mt-2 space-y-1">{sources.map(s=><li key={s.id}><a href={s.url} className="underline break-words" target="_blank" rel="noreferrer">{s.title}</a></li>)}</ul>
+          <ul className="mt-2 space-y-1">{sources.map(s=><li key={s.id}><ExternalReference href={s.url} className="underline break-words">{s.title}</ExternalReference></li>)}</ul>
         </details>}
       </section>
       {!draft && <RelatedTasks id={d.course_id}/>}
@@ -363,7 +364,7 @@ function PracticeLab({labs,downloads,thai,empty}:{
   return <section className="classroom-lab" data-has-files={downloads.length>0||undefined} aria-label={words.practice}>
     {downloads.length>0&&<aside className="classroom-lab__files" aria-label={words.files}>
       <h3>{words.files}</h3>
-      <ul>{downloads.map(s=><li key={s.id}><a href={s.url} target="_blank" rel="noreferrer">{s.title}</a></li>)}</ul>
+      <ul>{downloads.map(s=><li key={s.id}><ExternalReference href={s.url}>{s.title}</ExternalReference></li>)}</ul>
     </aside>}
     <div className="classroom-lab__main">
     {!labs.length&&<div><h2 className="classroom-reading__section-title">{words.practice}</h2><p className="muted">{empty}</p></div>}

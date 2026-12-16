@@ -15,6 +15,7 @@ assert(/(?:^|\n)ID="?ubuntu"?(?:\n|$)/.test(osRelease) && /(?:^|\n)VERSION_ID="?
 const root = fileURLToPath(new URL('.', import.meta.url));
 const app = path.join(root, 'src-tauri');
 const configName = 'tauri.candidate-linux.conf.json';
+const debVersion = '1.0.2~rc.1';
 const config = JSON.parse(await fs.readFile(path.join(app, configName), 'utf8'));
 const cli = '@tauri-apps/cli@2.13.0';
 const triple = 'x86_64-unknown-linux-gnu';
@@ -24,7 +25,7 @@ const releaseTarget = path.join(app, 'target', 'candidate-linux');
 const bundle = path.join(releaseTarget, triple, 'release', 'bundle', 'deb');
 assert.equal(config.identifier, 'dev.tesseract.desktop-candidate');
 assert.equal(config.mainBinaryName, debName);
-assert.equal(config.version, "1.0.1", "Stable package version does not match this release");
+assert.equal(config.version, "1.0.2-rc.1", "Tauri package version does not match the prerelease");
 assert.deepEqual(config.bundle.targets, ['deb']);
 assert.equal(config.bundle.createUpdaterArtifacts, false);
 assert.deepEqual(config.bundle.externalBin, [], 'Do not install a generic global sidecar');
@@ -77,10 +78,13 @@ run('npm', ['exec', '--yes', '--package=' + cli, '--', 'tauri', 'build',
 
 const built = (await fs.readdir(bundle)).filter(f => f.endsWith('.deb'));
 assert.deepEqual(built, [config.productName + '_' + config.version + '_amd64.deb'], 'Unexpected Debian build output');
-const artifact = path.join(bundle, built[0]);
+const raw = path.join(bundle, built[0]);
+const artifact = path.join(bundle, fileName);
+// Keep Tauri/app SemVer but order the Debian package below eventual 1.0.2.
+run('python3', ['-I', path.join(root, 'normalize-prerelease-deb.py'), raw, artifact]);
 const controlField = field => run('dpkg-deb', ['--field', artifact, field], { encoding: 'utf8' }).trim();
 assert.deepEqual([controlField('Package'), controlField('Architecture'), controlField('Version')],
-  [debName, 'amd64', config.version], 'Wrong Debian package identity');
+  [debName, 'amd64', debVersion], 'Wrong Debian package identity');
 for (const field of ['Conflicts', 'Replaces', 'Provides']) assert.equal(controlField(field), '', 'No package overrides');
 const depends = controlField('Depends');
 for (const dep of ['libwebkit2gtk-4.1-0', 'libgtk-3-0', 'libc6 (>= 2.39)', 'libstdc++6', 'libgcc-s1']) {
@@ -123,11 +127,8 @@ assert(!members.has('usr/bin/tesseract-sidecar'), 'Generic sidecar leaked into /
 
 const bytes = (await fs.stat(artifact)).size;
 const hash = await sha256(artifact);
-const output = path.join(bundle, fileName);
-await fs.rename(artifact, output);
-assert.equal(await sha256(output), hash, 'Package changed while naming the release artifact');
 const report = { type: 'ubuntu-24.04-amd64-deb-candidate', product: config.productName, package: debName,
-  version: config.version, filename: fileName, architecture: 'amd64', target: triple, defaultCandidatePort: 24320,
+  version: config.version, debVersion, filename: fileName, architecture: 'amd64', target: triple, defaultCandidatePort: 24320,
   setupBytes: bytes, setupSha256: hash, node: nodeProof.version, tauriCli: cli };
 await fs.writeFile(path.join(bundle, 'candidate-linux-build.json'), JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
 console.log(JSON.stringify(report, null, 2));

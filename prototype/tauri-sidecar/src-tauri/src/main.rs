@@ -247,6 +247,34 @@ fn allowed_popup(url: &tauri::Url) -> bool {
         && t.password().is_none()
 }
 
+const REFERENCE_BRIDGE_PATH: &str = "/.tesseract/open-reference/";
+
+fn reference_target(request: &tauri::Url, bridge_path: &str) -> Option<tauri::Url> {
+    if request.path() != bridge_path || request.query().is_some() {
+        return None;
+    }
+    let fragment = request.fragment()?;
+    if fragment.len() > 3 * 8192 + 4 {
+        return None;
+    }
+    // Decode the fragment as one URL parameter without ever issuing a request.
+    let mut envelope = request.clone();
+    envelope.set_query(Some(fragment));
+    let mut params = envelope.query_pairs();
+    let (key, raw) = params.next()?;
+    if key != "url" || params.next().is_some()
+        || raw.len() > 8192 || raw.chars().any(|c| c.is_control() || c == '\\') {
+        return None;
+    }
+    let absolute = raw.strip_prefix("https://").or_else(|| raw.strip_prefix("http://"))?;
+    if absolute.starts_with('/') || absolute.is_empty() {
+        return None;
+    }
+    let url = tauri::Url::parse(&raw).ok()?;
+    (url.host_str().is_some() && url.username().is_empty() && url.password().is_none()
+        && url.origin() != request.origin()).then_some(url)
+}
+
 fn system_browser(url: tauri::Url) {
     // No process arguments or shell source are constructed from URL pieces.
     thread::spawn(move || {
@@ -452,8 +480,17 @@ fn launch_session(app: &tauri::AppHandle, o: Opts, port: u16,
     eprintln!("verified_session_ms={}", t.elapsed().as_millis());
     let url: tauri::Url = origin.parse()?;
     let expected = url.origin();
+    let bridge_path = format!("{REFERENCE_BRIDGE_PATH}{}", uuid::Uuid::new_v4());
+    let bridge_init = format!(
+        "({})({}, {});",
+        include_str!("reference-handoff.js"),
+        serde_json::to_string(&origin)?,
+        serde_json::to_string(&bridge_path)?,
+    );
     let owner = Arc::new(Mutex::new(Some(lease)));
     let nav_owner = owner.clone();
+    #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
+    let record_qa_citations = o.qa_webview_port.is_some(); // Dedicated synthetic marker already verified.
     #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
     let webview_profile = paths.webview;
     #[cfg(not(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate"))))]
@@ -462,19 +499,33 @@ fn launch_session(app: &tauri::AppHandle, o: Opts, port: u16,
         .title(PRODUCT_TITLE)
         .inner_size(1200., 800.)
         .data_directory(webview_profile)
+        .initialization_script(bridge_init)
         .on_navigation(move |u| {
-            u.origin() == expected
-                && u.username().is_empty()
-                && u.password().is_none()
-                && nav_owner
-                    .lock()
-                    .ok()
-                    .and_then(|mut guard| {
-                        guard
-                            .as_mut()
-                            .map(|lease| matches!(lease.child.try_wait(), Ok(None)))
-                    })
-                    .unwrap_or(false)
+            if u.origin() != expected || !u.username().is_empty() || u.password().is_some() {
+                return false;
+            }
+            let owned = nav_owner.lock().ok().and_then(|mut guard| {
+                guard.as_mut().map(|lease| matches!(lease.child.try_wait(), Ok(None)))
+            }).unwrap_or(false);
+            if !owned {
+                return false;
+            }
+            if u.path().starts_with(REFERENCE_BRIDGE_PATH) {
+                if let Some(destination) = reference_target(u, &bridge_path) {
+                    #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
+                    if record_qa_citations {
+                        // The debug fixture never invokes the runner’s default browser.
+                        if destination.host_str() == Some("example.invalid") {
+                            eprintln!("qa_citation_url={destination}");
+                        }
+                        return false;
+                    }
+                    system_browser(destination);
+                }
+                // Never let a handoff replace the workspace document or reach the HTTP API.
+                return false;
+            }
+            true
         })
         .on_new_window(move |url, _| {
             if allowed_popup(&url) {
@@ -501,6 +552,10 @@ fn launch_session(app: &tauri::AppHandle, o: Opts, port: u16,
             if event.id().as_ref() == "existing-import" { candidate_setup::existing_info(window.app_handle()); }
         });
     let window = builder.build()?;
+    #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
+    if record_qa_citations {
+        eprintln!("qa_citation_recorder_ready=1");
+    }
     if let Some(level) = o.opacity {
         opacity(&window, level)?;
     }
@@ -663,6 +718,33 @@ mod tests {
         assert!(!is_allowed("https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http://example.com:10000/callback"));
         assert!(!is_allowed("https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http://127.0.0.1:10000/callback&redirect_uri=http://example.com/callback"));
         assert!(!is_allowed("https://accounts.google.com:444/o/oauth2/v2/auth?redirect_uri=http://127.0.0.1:10000/callback"));
+    }
+    #[test]
+    fn reference_bridge_accepts_only_one_safe_http_destination_on_its_exact_path() {
+        let origin = "http://127.0.0.1:24320";
+        let bridge = "/.tesseract/open-reference/synthetic-session";
+        let request = |path: &str, target: &str| {
+            tauri::Url::parse(&format!("{origin}{path}#url={target}")).unwrap()
+        };
+        let secure = request(bridge, "https%3A%2F%2Fexample.invalid%2Fread%3Fq%3Da%2520b%26page%3D2%23heading");
+        assert_eq!(reference_target(&secure, bridge).unwrap().as_str(),
+                   "https://example.invalid/read?q=a%20b&page=2#heading");
+        let plain = request(bridge, "http%3A%2F%2Fexample.invalid%3A8080%2Fread");
+        assert_eq!(reference_target(&plain, bridge).unwrap().as_str(), "http://example.invalid:8080/read");
+        for invalid in [
+            "file%3A%2F%2F%2Ftmp%2Fsynthetic", "javascript%3Avoid(0)", "data%3Atext%2Fplain%2Csynthetic",
+            "%2F%2Fexample.invalid%2Fread", "https%3A%2F%2F%2Fexample.invalid%2Fread",
+            "https%3A%2F%2Fuser%3Apassword%40example.invalid%2F",
+            "https%3A%2F%2Fexample.invalid%2F%00", "https%3A%2F%2Fexample.invalid%2F%5Cnext",
+            "https%3A%2F%2Fexample.invalid%2F&url=http%3A%2F%2Fexample.invalid",
+            "http%3A%2F%2F127.0.0.1%3A24320%2Fapi%2Fsession",
+        ] {
+            assert!(reference_target(&request(bridge, invalid), bridge).is_none(), "{invalid}");
+        }
+        assert!(reference_target(&request("/.tesseract/open-reference/other-session", "https%3A%2F%2Fexample.invalid"), bridge).is_none());
+        assert!(reference_target(&request(&format!("{bridge}?url=unexpected"), "https%3A%2F%2Fexample.invalid"), bridge).is_none());
+        // The existing integration popup allowlist stays closed to general reference URLs.
+        assert!(!allowed_popup(&reference_target(&secure, bridge).unwrap()));
     }
     #[test]
     fn rejects_overlaps_before_writing() {
