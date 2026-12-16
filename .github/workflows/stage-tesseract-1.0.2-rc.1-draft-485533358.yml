@@ -1,0 +1,289 @@
+name: Stage verified Tesseract 1.0.2-rc.1 assets on draft 485533358
+on:
+  push:
+    branches: ['ops/stage-tesseract-1.0.2-rc.1-draft-485533358']
+permissions: {}
+concurrency:
+  group: tesseract-draft-assets-485533358
+  cancel-in-progress: false
+jobs:
+  stage:
+    if: ${{ github.repository_id == '1471748703' && github.repository == 'Tanaboonnnnn/Tesseract' && github.ref == 'refs/heads/ops/stage-tesseract-1.0.2-rc.1-draft-485533358' && github.event.created == false && github.event.deleted == false && github.event.forced == false && github.event.before == '77bfefd92e28b65c69d4bcd4ce3a9dd6b8961d6c' && github.actor == 'Tanaboonnnnn' && github.actor_id == '160036858' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Verify one frozen native QA artifact and attach its three approved files to this existing draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_HOST: github.com
+          GH_PROMPT_DISABLED: '1'
+          GH_NO_UPDATE_NOTIFIER: '1'
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY_STAGE'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import stat
+          import subprocess
+          import tempfile
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import zipfile
+
+          REPO = 'Tanaboonnnnn/Tesseract'
+          REPO_ID = 1471748703
+          OWNER = 'Tanaboonnnnn'
+          OWNER_ID = 160036858
+          SOURCE = '04b24db2af3a999d9650bfa396aabf9c2e26e1b9'
+          TREE = 'c5ac9c3acdd3674c3662213ca978ced7dbe50954'
+          STABLE = '77bfefd92e28b65c69d4bcd4ce3a9dd6b8961d6c'
+          MAIN = 'cd6067b53375005dcf259490d2b1278a6bcb3a59'
+          RC_BRANCH = 'release/tesseract-1.0.2-rc.1'
+          VERSION = '1.0.2-rc.1'
+          TAG = 'v' + VERSION
+          QA_RUN = 49913658947
+          QA_WORKFLOW = 446883735
+          QA_PATH = '.github/workflows/tesseract-prototype-ci.yml'
+          QA_JOBS = {
+              153833402467: 'windows-2025 prototype',
+              153833402939: 'Compiled Studio authoring, camera and data round-trip',
+              153833403095: 'ubuntu-24.04 prototype',
+              153843745252: 'Ubuntu 24.04 Candidate installed lifecycle',
+              153844792702: 'Exact 1.0.2-rc.1 native upgrades verified (artifacts only)',
+          }
+          ARCHIVE = 17054720791
+          ARCHIVE_NAME = 'Tesseract-1.0.2-rc.1-verified-installers'
+          ARCHIVE_SIZE = 79884120
+          ARCHIVE_HASH = '6b59ee6df3875d1eb3895fc8d1d7c90395bc923b8f1046745b2ad0a59d83b1b8'
+          # Frozen owner-verified empty draft; no workflow inputs or tag operations.
+          DRAFT_ID = '485533358'
+          DRAFT_TITLE = 'Tesseract Desktop 1.0.2 RC 1'
+          BODY_LF_BYTES = 7331
+          BODY_LF_HASH = '1b9b8071c9d7521d50b3f61e95da02a0b3fe63f2a1331ff2288ff69ea797f2f8'
+          OPS = 'ops/stage-tesseract-1.0.2-rc.1-draft-' + DRAFT_ID
+          OPS_FILE = '.github/workflows/stage-tesseract-1.0.2-rc.1-draft-' + DRAFT_ID + '.yml'
+          API = 'https://api.github.com/repos/' + REPO
+          UPLOAD = 'https://uploads.github.com/repos/' + REPO + '/releases/' + DRAFT_ID + '/assets'
+          ASSETS = {
+              'Tesseract-1.0.2-rc.1-Windows-x64-Setup.exe': (27830729, 'b386bcc4591ba88ad507da7600a8c44e0bff1326e9dbb13536db7545b43d5e45'),
+              'Tesseract-1.0.2-rc.1-Ubuntu-24.04-amd64.deb': (52051176, '402efe9bca3e459dcea04d87a22a65fcb7ce02ad639158888b1bfadc391cb741'),
+              'SHA256SUMS.txt': (219, '480e2c6be796f385a9476ce68dc0d5c5f6162fad2629863fcf8e2601bfcfacc5'),
+          }
+          OLD_HASH = {
+              'windows': '424767b2a2d920651855a378fd6eb9398721f2cfa330fcc7092c98805e4c8eee',
+              'ubuntu': '7343b9b7e1ac9add1c8b0e67031c184b26a40a22c3cde8bb0581e247bf1d86b9',
+          }
+          PROOFS = ('retainedWorkspace', 'retainedProfile', 'installedNewModelPreview', 'installedStdioReopen')
+          RECEIPTS = {'windows-upgrade.json', 'ubuntu-upgrade.json'}
+          HEADERS = {
+              'Accept': 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+              'User-Agent': 'Tesseract-verified-draft-assets',
+          }
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          http = urllib.request.build_opener(NoRedirect())
+
+          def get(path, missing=False):
+              req = urllib.request.Request(API + path, headers=HEADERS, method='GET')
+              req.add_unredirected_header('Authorization', 'Bearer ' + os.environ['GH_TOKEN'])
+              try:
+                  with http.open(req, timeout=30) as response:
+                      assert response.status == 200
+                      data = response.read(3_000_001)
+              except urllib.error.HTTPError as error:
+                  if missing and error.code == 404:
+                      return None
+                  raise
+              assert len(data) <= 3_000_000
+              return json.loads(data)
+
+          def verify_origin():
+              assert re.fullmatch(r'[1-9][0-9]{1,11}', DRAFT_ID), 'Refusing an unbound draft ID'
+              assert os.environ['GITHUB_REPOSITORY'] == REPO and os.environ['GITHUB_REPOSITORY_ID'] == str(REPO_ID)
+              assert os.environ['RUNNER_ENVIRONMENT'] == 'github-hosted' and os.environ['GITHUB_ACTIONS'] == 'true'
+              assert os.environ['GITHUB_EVENT_NAME'] == 'push' and os.environ['GITHUB_RUN_ATTEMPT'] == '1'
+              assert os.environ['GITHUB_ACTOR'] == OWNER and os.environ['GITHUB_ACTOR_ID'] == str(OWNER_ID)
+              ref = 'refs/heads/' + OPS
+              assert os.environ['GITHUB_REF'] == ref
+              head = os.environ['GITHUB_SHA']
+              assert re.fullmatch(r'[0-9a-f]{40}', head)
+              payload_file = pathlib.Path(os.environ['GITHUB_EVENT_PATH'])
+              assert payload_file.stat().st_size <= 2_000_000
+              push = json.loads(payload_file.read_text(encoding='utf8'))
+              assert push['repository']['id'] == REPO_ID and push['ref'] == ref
+              assert push['before'] == STABLE and push['after'] == head
+              assert push['sender']['login'] == OWNER and push['sender']['id'] == OWNER_ID
+              assert all(push[key] is False for key in ('created', 'deleted', 'forced'))
+              live = get('/git/ref/heads/' + OPS)
+              assert live['ref'] == ref and live['object']['type'] == 'commit' and live['object']['sha'] == head
+              ops_commit = get('/git/commits/' + head)
+              assert ops_commit['sha'] == head and [x['sha'] for x in ops_commit['parents']] == [STABLE]
+              comparison = get('/compare/' + STABLE + '...' + head)
+              assert comparison['status'] == 'ahead' and comparison['ahead_by'] == 1 and comparison['behind_by'] == 0
+              assert comparison['base_commit']['sha'] == STABLE
+              assert [(x['filename'], x['status']) for x in comparison['files']] == [(OPS_FILE, 'added')]
+
+          def preserve_refs():
+              live = get('/git/ref/heads/' + OPS)
+              assert live['ref'] == os.environ['GITHUB_REF']
+              assert live['object']['type'] == 'commit' and live['object']['sha'] == os.environ['GITHUB_SHA']
+              latest = get('/releases/latest')
+              assert latest['id'] == 479177842 and latest['tag_name'] == 'v1.0.1'
+              assert latest['target_commitish'] == STABLE and latest['draft'] is False and latest['prerelease'] is False
+              main = get('/git/ref/heads/main')
+              assert main['object']['sha'] == MAIN and main['object']['type'] == 'commit'
+              baseline = get('/git/ref/tags/v1.0.1')
+              assert baseline['object']['sha'] == STABLE and baseline['object']['type'] == 'commit'
+              candidate = get('/git/ref/heads/' + RC_BRANCH)
+              assert candidate['object']['sha'] == SOURCE and candidate['object']['type'] == 'commit'
+              assert get('/git/ref/tags/' + TAG, missing=True) is None, 'Refusing to stage alongside an existing RC tag'
+
+          def verify_qa():
+              source = get('/git/commits/' + SOURCE)
+              assert source['sha'] == SOURCE and source['tree']['sha'] == TREE
+              assert [x['sha'] for x in source['parents']] == [STABLE]
+              run = get('/actions/runs/' + str(QA_RUN))
+              assert run['id'] == QA_RUN and run['workflow_id'] == QA_WORKFLOW and run['path'] == QA_PATH
+              assert run['head_sha'] == SOURCE and run['head_branch'] == RC_BRANCH and run['event'] == 'push'
+              assert run['repository']['id'] == REPO_ID == run['head_repository']['id']
+              assert run['actor']['login'] == run['triggering_actor']['login'] == OWNER
+              assert run['actor']['id'] == run['triggering_actor']['id'] == OWNER_ID
+              assert run['run_attempt'] == 1 and run['status'] == 'completed' and run['conclusion'] == 'success'
+              jobs = get('/actions/runs/' + str(QA_RUN) + '/attempts/1/jobs?per_page=20')
+              assert jobs['total_count'] == len(QA_JOBS) and len(jobs['jobs']) == len(QA_JOBS)
+              assert {x['id']: x['name'] for x in jobs['jobs']} == QA_JOBS
+              for job in jobs['jobs']:
+                  assert job['run_id'] == QA_RUN and job['head_sha'] == SOURCE and job['run_attempt'] == 1
+                  assert job['status'] == 'completed' and job['conclusion'] == 'success'
+              meta = get('/actions/artifacts/' + str(ARCHIVE))
+              assert meta['id'] == ARCHIVE and meta['name'] == ARCHIVE_NAME and meta['expired'] is False
+              assert meta['size_in_bytes'] == ARCHIVE_SIZE and meta['digest'] == 'sha256:' + ARCHIVE_HASH
+              assert meta['expires_at'] == '2026-12-17T22:07:13Z'
+              a = meta['workflow_run']
+              assert a['id'] == QA_RUN and a['repository_id'] == a['head_repository_id'] == REPO_ID
+              assert a['head_sha'] == SOURCE and a['head_branch'] == RC_BRANCH
+
+          def check_asset(asset):
+              name = asset['name']
+              size, digest = ASSETS[name]
+              assert isinstance(asset['id'], int) and asset['id'] > 0 and asset['state'] == 'uploaded'
+              assert asset['digest'] == 'sha256:' + digest and asset['size'] == size
+              return name
+
+          def verified_draft():
+              draft = get('/releases/' + DRAFT_ID)
+              assert draft['id'] == int(DRAFT_ID) and draft['tag_name'] == TAG and draft['name'] == DRAFT_TITLE
+              assert draft['draft'] is True and draft['prerelease'] is True and draft['published_at'] is None
+
+              assert draft['target_commitish'] == SOURCE
+              body = draft['body'].replace('\r\n', '\n').encode('utf8')
+              assert len(body) == BODY_LF_BYTES and hashlib.sha256(body).hexdigest() == BODY_LF_HASH
+              assert draft['upload_url'] == UPLOAD + '{?name,label}'
+              visible = get('/releases?per_page=50&page=1')
+              matches = [(x['id'], x['draft'], x['prerelease']) for x in visible if x['tag_name'] == TAG]
+              assert matches == [(int(DRAFT_ID), True, True)]
+              names = [check_asset(x) for x in draft['assets']]
+              assert len(names) == len(set(names))
+              return set(names)
+
+          def verify_receipt(receipt, platform, digest):
+              assert receipt['platform'] == platform and receipt['from'] == '1.0.1' and receipt['to'] == VERSION
+              assert receipt['commit'] == SOURCE and receipt['oldSha256'] == OLD_HASH[platform]
+              assert receipt['sha256'] == digest and receipt['sha256'] != receipt['oldSha256']
+              assert all(receipt[k] is True for k in PROOFS)
+              assert all(re.fullmatch(r'[0-9a-f]{64}', receipt[k]) for k in ('oldBuild', 'newBuild'))
+              assert receipt['oldBuild'] != receipt['newBuild']
+              if platform == 'windows':
+                  assert receipt['mode'] == 'binary-only uninstall then same-state install'
+                  assert receipt['directOverwrite'] == 'refused exit 4'
+              else:
+                  assert receipt['mode'] == 'same-package apt upgrade no purge'
+                  assert receipt['debVersion'] == '1.0.2~rc.1'
+
+          def verified_files(archive, folder):
+              assert archive.stat().st_size == ARCHIVE_SIZE
+              with archive.open('rb') as stream:
+                  assert hashlib.file_digest(stream, 'sha256').hexdigest() == ARCHIVE_HASH
+              with zipfile.ZipFile(archive) as zipped:
+                  members = zipped.infolist()
+                  assert len(members) == 5 and {m.filename for m in members} == set(ASSETS) | RECEIPTS
+                  for item in members:
+                      assert not item.is_dir() and not (item.flag_bits & 1)
+                      assert stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG)
+                      if item.filename in ASSETS:
+                          assert item.file_size == ASSETS[item.filename][0]
+                      else:
+                          assert 0 < item.file_size <= 8192
+                  expected_list = ''.join(
+                      digest + '  ' + name + '\n' for name, (_size, digest) in ASSETS.items() if name != 'SHA256SUMS.txt'
+                  ).encode('ascii')
+                  assert zipped.read('SHA256SUMS.txt') == expected_list
+                  for platform, (name, (_size, digest)) in zip(('windows', 'ubuntu'), ASSETS.items()):
+                      verify_receipt(json.loads(zipped.read(platform + '-upgrade.json')), platform, digest)
+                  # No zip extraction to filesystem paths from the archive. Only the three exact names.
+                  for name, (size, digest) in ASSETS.items():
+                      hashed = hashlib.sha256()
+                      n = 0
+                      with zipped.open(name) as reader, (folder / name).open('xb') as writer:
+                          while chunk := reader.read(1024 * 1024):
+                              n += len(chunk)
+                              assert n <= size
+                              writer.write(chunk)
+                              hashed.update(chunk)
+                      assert n == size and hashed.hexdigest() == digest
+
+          def upload_one(folder, name):
+              size, digest = ASSETS[name]
+              data = (folder / name).read_bytes()
+              assert len(data) == size and hashlib.sha256(data).hexdigest() == digest
+              headers = {**HEADERS, 'Content-Type': 'text/plain' if name == 'SHA256SUMS.txt' else 'application/octet-stream'}
+              req = urllib.request.Request(UPLOAD + '?' + urllib.parse.urlencode({'name': name}), data=data, headers=headers, method='POST')
+              req.add_unredirected_header('Authorization', 'Bearer ' + os.environ['GH_TOKEN'])
+              with http.open(req, timeout=150) as response:
+                  assert response.status == 201
+                  asset = json.loads(response.read(100_001))
+              assert check_asset(asset) == name
+              print('::notice title=Verified draft asset::' + digest + '  ' + name, flush=True)
+
+          def stage():
+              verify_origin()
+              preserve_refs()
+              existing = verified_draft()
+              assert not existing, 'Expected the authorized empty draft; no recovery or overwrite in this workflow'
+              verify_qa()
+              print('Verified the existing draft, source commit, all native jobs and exact artifact metadata.', flush=True)
+              with tempfile.TemporaryDirectory(prefix='tesseract-draft-assets-') as tmp:
+                  root = pathlib.Path(tmp)
+                  archive = root / 'source.zip'
+                  # Official GitHub CLI follows the short-lived signed Actions download redirect.
+                  # Its token is scoped to this job; no user secret or connector token is used.
+                  with archive.open('xb') as out:
+                      subprocess.run(['gh', 'api', '--hostname', 'github.com', '--method', 'GET',
+                                      'repos/' + REPO + '/actions/artifacts/' + str(ARCHIVE) + '/zip'],
+                                     stdout=out, check=True, timeout=160)
+                  verified_files(archive, root)
+                  print('Verified archive SHA-256, both upgrade receipts, and all three exact file bytes.', flush=True)
+                  for name in ASSETS:
+                      preserve_refs()
+                      assert verified_draft() == existing, 'Draft changed while staging'
+                      upload_one(root, name)
+                      existing = existing | {name}
+                  assert verified_draft() == set(ASSETS)
+              preserve_refs()
+              print('The existing release is still a prerelease draft with exactly three verified assets. No publish or tag operation.', flush=True)
+
+          if __name__ == '__main__':
+              stage()
+          PY_STAGE
