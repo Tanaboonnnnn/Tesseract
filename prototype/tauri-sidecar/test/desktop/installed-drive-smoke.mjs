@@ -2,7 +2,7 @@
 // Transport-only preload replaces Google fetch; this does not prove live Google or native Picker.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -10,15 +10,33 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [payload, build, mode] = process.argv.slice(2);
+const [payload, arg2, arg3, extra] = process.argv.slice(2);
+const shortProbe = arg2 === "--win-dpapi-preflight" && arg3 === undefined;
+const mode = shortProbe ? arg2 : arg3;
+const preflight = mode === "--win-dpapi-preflight";
 const sourceSmoke = mode === "--source-test";
-assert(isAbsolute(payload) && /^[a-f0-9]{64}$/.test(build));
-assert(sourceSmoke || mode === undefined && process.env.TESSERACT_INSTALLER_SMOKE === "1" &&
-       process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted",
+const suppliedBuild = shortProbe ? undefined : arg2;
+const nativeAllowed = process.env.TESSERACT_INSTALLER_SMOKE === "1" &&
+  process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted";
+assert(extra === undefined && typeof payload === "string" && isAbsolute(payload));
+assert(shortProbe || /^[a-f0-9]{64}$/.test(suppliedBuild ?? ""));
+assert(sourceSmoke || (mode === undefined || preflight) && nativeAllowed,
        "Native smoke requires the explicitly enabled disposable CI runner");
+assert(!preflight || process.platform === "win32", "DPAPI preflight requires a Windows hosted runner");
 const runtime = sourceSmoke ? process.execPath : join(payload, "node", process.platform === "win32" ? "node.exe" : "node");
-const backend = join(payload, "backend", "server.mjs");
-for (const file of [runtime, backend, join(payload, "web", "index.html")]) assert((await lstat(file)).isFile());
+const backend = join(payload, "backend", "server.mjs"), webIndex = join(payload, "web", "index.html");
+for (const file of [runtime, backend, webIndex]) assert((await lstat(file)).isFile());
+let build = suppliedBuild;
+if (preflight) {
+  // Same build identity as the launcher; no arbitrary target or live provider.
+  const hash = createHash("sha256");
+  for (const file of [backend, webIndex]) {
+    const bytes = await readFile(file);
+    hash.update(String(bytes.length) + ":").update(bytes);
+  }
+  build = hash.digest("hex");
+  assert(!suppliedBuild || suppliedBuild === build, "Staged build identity mismatch");
+}
 const baseTemp = await realpath(sourceSmoke ? tmpdir() : process.env.RUNNER_TEMP);
 const root = await mkdtemp(join(baseTemp, "tesseract-drive-smoke-"));
 const remote = join(root, "fake-drive.json"), modeFile = join(root, "synthetic-mode.txt");
@@ -46,22 +64,65 @@ const lessonFixture = {
       { id: "explain", type: "explain", prompt: "Explain this.", rubric: ["Uses an example"], model_answer: "One example." },
     ] }],
 };
-let step = "fixture", lastIssue = "";
+let step = "fixture", lastIssue = null, lastCallback = null;
 const setMode = value => writeFile(modeFile, value);
+const safeIssues = new Set(["setup", "auth", "auth-cancelled", "picker", "offline", "folder", "quota", "corrupt",
+  "unavailable", "local-space", "local-permission", "local-busy", "local-limit", "local-visual", "local-asset",
+  "local-reference", "local-classroom", "local-path", "local-invalid", "local", "internal", "conflict"]);
+function rememberIssue(state) {
+  const code = state?.error?.code;
+  if (code) lastIssue = safeIssues.has(code) ? code : "other";
+}
+function freshRemote() {
+  return writeFile(remote, JSON.stringify({ files: [], listings: 0, downloads: 0, refreshes: 0, rejected: 0 }), { mode: 0o600 });
+}
+const defaultProfile = process.platform === "win32" ? "launcher-profile" : "legacy-collapsed";
 
-async function until(read) {
+async function sterileEnv(home, launchId, profile) {
+  if (profile === "legacy-collapsed") {
+    // Reproduce the prior harness exactly, for differential diagnostics only on Windows.
+    const env = { HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, PATH: "",
+      TMPDIR: root, TEMP: root, TMP: root, XDG_DATA_HOME: home, XDG_CONFIG_HOME: home };
+    for (const name of ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT"]) if (process.env[name]) env[name] = process.env[name];
+    return { ...env, TESSERACT_SUPERVISED: "1", TESSERACT_LAUNCH_ID: launchId, TESSERACT_WEB_DIR: join(payload, "web") };
+  }
+  assert.equal(profile, "launcher-profile");
+  // Mirror main.rs's profile structure and Windows environment allowlist.
+  // Only PATH and TEMP are intentionally pointed at existing sterile dirs.
+  // The fixture cwd remains isolated for synthetic transport, not a real profile.
+  const temp = join(root, "temp"), emptyPath = join(root, "empty-path");
+  await mkdir(temp, { recursive: true, mode: 0o700 });
+  await mkdir(emptyPath, { recursive: true, mode: 0o700 });
+  const env = { PATH: emptyPath, TEMP: temp, TMP: temp, TMPDIR: temp };
+  for (const name of ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL", "TZ"]) {
+    if (process.env[name]) env[name] = process.env[name];
+  }
+  for (const [name, rel] of [
+    ["HOME", ""], ["USERPROFILE", ""], ["APPDATA", "roaming"], ["LOCALAPPDATA", "local"],
+    ["XDG_CONFIG_HOME", "config"], ["XDG_DATA_HOME", "share"], ["XDG_CACHE_HOME", "cache"], ["XDG_STATE_HOME", "state"],
+  ]) {
+    env[name] = join(home, rel);
+    await mkdir(env[name], { recursive: true, mode: 0o700 });
+  }
+  return { ...env, TESSERACT_SUPERVISED: "1", TESSERACT_LAUNCH_ID: launchId, TESSERACT_WEB_DIR: join(payload, "web") };
+}
+
+async function until(read, budget) {
   const end = performance.now() + 30000;
   while (performance.now() < end) {
+    budget?.throwIfAborted();
     const value = await read();
     if (value) return value;
-    await delay(80);
+    await delay(80, undefined, { signal: budget });
   }
   throw Error("condition-not-met");
 }
 
-async function launch(name, test) {
+async function launch(name, test, profile = defaultProfile, budget) {
+  budget?.throwIfAborted();
   step = name + " boot";
-  lastIssue = "";
+  lastIssue = null;
+  lastCallback = null;
   const home = join(root, name), workspace = join(home, "workspace"), config = join(home, ".tesseract");
   await mkdir(workspace, { recursive: true, mode: 0o700 });
   await mkdir(config, { recursive: true, mode: 0o700 });
@@ -74,10 +135,7 @@ async function launch(name, test) {
   const port = socket.address().port;
   await new Promise(resolve => socket.close(resolve));
   const origin = "http://127.0.0.1:" + port, launchId = randomUUID();
-  const env = { HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, PATH: "",
-    TMPDIR: root, TEMP: root, TMP: root, XDG_DATA_HOME: home, XDG_CONFIG_HOME: home,
-    TESSERACT_SUPERVISED: "1", TESSERACT_LAUNCH_ID: launchId, TESSERACT_WEB_DIR: join(payload, "web") };
-  for (const key of ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT"]) if (process.env[key]) env[key] = process.env[key];
+  const env = await sterileEnv(home, launchId, profile);
   const child = spawn(runtime, ["--import", transport, backend, "--desktop", "--port", String(port),
     "--data", workspace], { cwd: root, env, windowsHide: true });
   const closed = once(child, "close");
@@ -87,8 +145,9 @@ async function launch(name, test) {
     lastTail = lastTail.slice(-256) + String(bytes);
     leaked ||= sensitive.test(lastTail);
   });
+  const bounded = ms => budget ? AbortSignal.any([budget, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
   const api = async (route, { method = "GET", body, status = method === "POST" ? 201 : 200, headerOrigin = origin } = {}) => {
-    const result = await fetch(origin + "/api/" + route, { method, redirect: "error", signal: AbortSignal.timeout(6000),
+    const result = await fetch(origin + "/api/" + route, { method, redirect: "error", signal: bounded(6000),
       ...(body !== undefined ? { headers: { Origin: headerOrigin, "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
     });
     assert.equal(result.status, status, "unexpected local status");
@@ -100,10 +159,9 @@ async function launch(name, test) {
   const action = (name, body = {}) => api("drive/" + name, { method: "POST", status: 200, body });
   const settled = fn => until(async () => {
     const state = await api("drive");
-    const code = state.error?.code;
-    if (typeof code === "string" && /^[a-z-]{1,40}$/.test(code)) lastIssue = code;
+    rememberIssue(state);
     return !state.busy && fn(state) ? state : null;
-  });
+  }, budget);
   const connect = async () => {
     const { url } = await action("connect");
     const query = new URL(url).searchParams;
@@ -114,16 +172,35 @@ async function launch(name, test) {
     assert.equal(callback.hostname, "127.0.0.1");
     assert.equal(callback.pathname, "/callback");
     callback.search = new URLSearchParams({ code: "synthetic-code", state: query.get("state") });
-    const consent = await fetch(callback, { redirect: "error", signal: AbortSignal.timeout(25000) });
-    assert.equal(consent.status, 200);
-    await consent.text();
+    const before = performance.now();
+    let status = null, drained = false;
+    try {
+      const consent = await fetch(callback, { redirect: "error", signal: bounded(25000) });
+      status = consent.status;
+      await consent.text(); // never expose callback content
+      drained = true;
+    } catch { /* a browser-side network/timeout failure still gets a safe local diagnosis */ }
+    lastCallback = { status, elapsedMs: Math.round(performance.now() - before), drained };
+    if (status !== 200 || !drained) {
+      // Do not poll a UI condition for 30s on a rejected callback. A bounded
+      // status read captures the synchronously published static error code.
+      for (let i = 0; i < 3; i++) {
+        const state = await api("drive").catch(() => null);
+        if (!state) break;
+        rememberIssue(state);
+        if (lastIssue || !state.busy) break;
+        await delay(80);
+      }
+      throw Error("Synthetic OAuth callback did not complete");
+    }
     await settled(s => s.account?.email === account && !s.error);
+    return lastCallback;
   };
   try {
     const session = await until(async () => {
       assert(child.exitCode === null && child.signalCode === null);
       return api("session").catch(() => null);
-    });
+    }, budget);
     assert(session.local && session.desktop?.launchId === launchId && session.desktop.release === "1.0.2");
     assert.equal(session.desktop.build, build);
     await test({ api, action, settled, connect, home, workspace });
@@ -136,9 +213,58 @@ async function launch(name, test) {
   }
 }
 
+async function probeDpapi(profile) {
+  await freshRemote();
+  const name = "dpapi-" + profile;
+  // Bound the *whole* informational comparison (both launches) separately
+  // from the required matched gate; process shutdown stays guarded in launch.
+  const budget = AbortSignal.timeout(profile === "launcher-profile" ? 45_000 : 22_000);
+  let callback = null, ciphertext = false, refresh = false;
+  try {
+    await launch(name, async ({ connect, home, workspace }) => {
+      step = "DPAPI " + profile + " authorize";
+      callback = await connect();
+      step = "DPAPI " + profile + " ciphertext";
+      const key = createHash("sha256").update(resolve(workspace)).digest("hex");
+      const serialized = await readFile(join(home, ".tesseract", "drive", key, "drive-credential.json"), "utf8");
+      const secret = JSON.parse(serialized).secret;
+      ciphertext = typeof secret === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(secret) &&
+        Buffer.from(secret, "base64").length > 32 && Buffer.from(secret, "base64").toString("base64") === secret &&
+        !sensitive.test(serialized);
+      assert(ciphertext, "No verified DPAPI ciphertext at rest");
+    }, profile, budget);
+    const before = (await counters()).refreshes;
+    await launch(name, async ({ api }) => {
+      step = "DPAPI " + profile + " reopen";
+      const status = await api("drive");
+      rememberIssue(status);
+      assert(status.account?.email === account && !status.error, "Cannot reopen protected account");
+      await api("drive/folders");
+      refresh = (await counters()).refreshes === before + 1;
+      assert(refresh, "Reopened process did not refresh its encrypted credential");
+      assert.equal((await counters()).files.length, 0);
+    }, profile, budget);
+    return { profile, passed: true, callback, issue: null, ciphertext, refresh };
+  } catch {
+    return { profile, passed: false, step, callback: callback ?? lastCallback,
+      issue: lastIssue ?? (budget.aborted ? "probe-deadline" : null), ciphertext, refresh };
+  }
+}
+
 try {
-  await writeFile(remote, JSON.stringify({ files: [], listings: 0, downloads: 0, refreshes: 0, rejected: 0 }), { mode: 0o600 });
+  await freshRemote();
   await setMode("healthy");
+  if (preflight) {
+    // Gate the matched profile first; the previous collapsed variables are
+    // informative only and must not warm the matched fixture beforehand.
+    const label = { exercised: "windows-dpapi-preflight", transport: "synthetic",
+      liveProvider: false, installedPayloadQualification: false };
+    const matched = await probeDpapi("launcher-profile");
+    console.log(JSON.stringify({ ...label, matched }));
+    const legacy = await probeDpapi("legacy-collapsed");
+    console.log(JSON.stringify({ ...label, legacy, informational: true }));
+    assert(matched.passed, "Windows launcher-profile DPAPI preflight failed");
+  } else {
   let revision, firstSync, publishedRevision, quizRevision;
   const quizRoute = "quizzes/" + quizId + "/draft";
   const classroomRoute = "classroom/published/" + courseId + "/draft";
@@ -277,9 +403,12 @@ try {
     profiles: 2, create: true, reselect: true, syncNow: true, startup: true, unchangedPayload: 0,
     verifiedClassroomDraft: true, verifiedThaiAttachment: true, partialQuizAndLesson: true, offlineLocalWork: true, conflictRecoveryCopy: true,
     reconnect: true, expiredGrant: true, liveProvider: false, nativePicker: false }));
+  }
 } catch (error) {
   const line = String(error.stack).match(/installed-drive-smoke\.mjs:(\d+)/)?.[1];
-  throw Error("Synthetic installed Drive test failed: " + step + (line ? " (line " + line + ")" : "") + (lastIssue ? " [" + lastIssue + "]" : ""));
+  const callback = lastCallback ? " callback=" + (lastCallback.status ?? "no-response") + " elapsedMs=" + lastCallback.elapsedMs + " drained=" + lastCallback.drained : "";
+  throw Error("Synthetic installed Drive test failed: " + step + (line ? " (line " + line + ")" : "") +
+    (lastIssue ? " [" + lastIssue + "]" : "") + callback);
 } finally {
   await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
 }

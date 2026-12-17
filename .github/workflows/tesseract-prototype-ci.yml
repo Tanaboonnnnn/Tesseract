@@ -68,6 +68,17 @@ jobs:
         env:
           TESSERACT_PUBLIC_DRIVE_CONFIG: '' # This push-only qualification never reads release credentials.
         run: node prototype/tauri-sidecar/stage.mjs
+      - name: Windows Drive consent and CurrentUser DPAPI preflight
+        id: windows_drive_preflight
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.stage.outcome == 'success' }}
+        timeout-minutes: 2
+        env:
+          TESSERACT_INSTALLER_SMOKE: '1'
+        shell: pwsh
+        run: |
+          $staged = (Resolve-Path -LiteralPath 'prototype/tauri-sidecar/src-tauri/staged' -ErrorAction Stop).ProviderPath
+          & (Join-Path $staged 'node/node.exe') 'prototype/tauri-sidecar/test/desktop/installed-drive-smoke.mjs' $staged --win-dpapi-preflight
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Clean-PATH packaged backend
         if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         run: node prototype/tauri-sidecar/test/backend-smoke.mjs prototype/tauri-sidecar/src-tauri/staged
@@ -113,11 +124,11 @@ jobs:
           fi
       - name: Build native debug shell
         id: native
-        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' && (runner.os != 'Windows' || steps.windows_drive_preflight.outcome == 'success') }}
         working-directory: prototype/tauri-sidecar/src-tauri
         run: cargo build --locked
       - name: Shell unit tests
-        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' && (runner.os != 'Windows' || steps.windows_drive_preflight.outcome == 'success') }}
         working-directory: prototype/tauri-sidecar/src-tauri
         run: cargo test --locked
       - name: Ubuntu native WebKit window and crash containment
