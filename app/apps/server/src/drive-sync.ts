@@ -3,22 +3,24 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   applyDriveSnapshot, captureDriveSnapshot, checkedDriveRecoverySibling, DriveChangeConflict, DriveWorkspaceError, driveLocalPathSpelling, freshForDrive, resumeDriveApply, stageDriveSnapshot,
   type DriveSnapshot, type DriveSummary,
 } from "@tesseract/core";
-import { createDriveProvider, DriveProviderError, type DriveProvider } from "./drive-provider.ts";
+import { createDriveProvider, DriveNotDispatched, DriveProviderError, type DriveProvider } from "./drive-provider.ts";
 import {
-  assertAvailable, describeSnapshot, indexDrive, inspectRevision, InvalidDriveData, readSnapshot,
+  assertAvailable, describeSnapshot, indexDrive, inspectRevision, InvalidDriveData, readRevisionManifest, readSnapshot,
   sha256, writeSnapshot, type Revision,
 } from "./drive-protocol.ts";
 
 type Folder = {id:string;name:string};
 type Anchor = Pick<Revision, "id"|"parent"|"digest">;
 type Saved = {
-  version:1|2; owner:string; folder:Folder; baseline:Anchor|null; initialUploadPending?:boolean;
+  version:1|2|3; owner:string; folder:Folder; baseline:Anchor|null; initialUploadPending?:boolean;
+  publishing?:Anchor;
   lastSync:string|null; applying:null|{before:string;target:Anchor;backup:string};
 };
 type Index = ReturnType<typeof indexDrive>;
@@ -86,9 +88,12 @@ function readSettings(dir:string,root:string):Saved|null {
     check(folder.isDirectory() && stat.isFile() && stat.nlink===1 && stat.size<=8192);
     if(process.platform!=="win32") check(stat.uid===process.getuid?.() && !(stat.mode&0o077));
     const v:Saved=JSON.parse(readFileSync(file,"utf8"));
-    check((v?.version===1 || v?.version===2) && idOK(v.owner) && idOK(v.folder?.id) && typeof v.folder.name==="string" && v.folder.name.length<=128);
+    check((v?.version===1 || v?.version===2 || v?.version===3) && idOK(v.owner) && idOK(v.folder?.id) && typeof v.folder.name==="string" && v.folder.name.length<=128);
     check(v.baseline===null || anchorOK(v.baseline));
     check(v.initialUploadPending===undefined || typeof v.initialUploadPending==="boolean");
+    // v3 fences older builds while an attempted publication remains unverified.
+    check(v.version===3 ? !!v.publishing && anchorOK(v.publishing) && v.publishing.parent===(v.baseline?.id??null) &&
+      v.publishing.id!==v.publishing.parent && v.initialUploadPending===false && v.applying===null : v.publishing===undefined);
     check(v.lastSync===null || (typeof v.lastSync==="string" && new Date(v.lastSync).toISOString()===v.lastSync));
     if(v.applying!==null) {
       check(hashOK(v.applying.before) && anchorOK(v.applying.target) && typeof v.applying.backup==="string");
@@ -126,7 +131,7 @@ export class DriveSync {
   #transfers={lists:0,downloads:0,uploads:0};
   readonly #transport:Pick<DriveProvider,"get"|"put">={
     get:(id,maxBytes)=>{this.#transfers.downloads++;return this.#provider.get(id,maxBytes);},
-    put:(folder,name,bytes)=>{this.#transfers.uploads++;return this.#provider.put(folder,name,bytes);},
+    put:(folder,name,bytes,beforeCommit)=>{this.#transfers.uploads++;return this.#provider.put(folder,name,bytes,beforeCommit);},
   };
   readonly #calendarLinked:()=>boolean;
   #settings:Saved|null=null;
@@ -187,14 +192,15 @@ export class DriveSync {
       ...(folder && this.#checkingFolder ? {checkingFolder:true} : {}),
       ...(folder && settings && firstUploadPending(settings) && phase==="idle"
         ? {initialUploadPending:true} : {}),
-      restorePending:(!account || !mismatch) && !!settings?.applying, lastSync:mismatch ? null : settings?.lastSync??null,error,
+      restorePending:(!account || !mismatch) && !!settings?.applying,
+      publicationPending:(!account || !mismatch) && !!settings?.publishing, lastSync:mismatch ? null : settings?.lastSync??null,error,
       incoming:mismatch ? [] : this.#incoming,recovery:mismatch ? null : this.#recovery,canUse:phase==="review" && !!this.#previewDigest};
   }
   #save(v:Saved|null) {
     if(this.#storageError || this.#blockedRecovery)throw new DriveProviderError("setup");
     // Previous builds cannot serialize new study records. Make old builds
     // refuse a reused Drive profile instead of publishing a lossy rollback.
-    const current=v?{...v,version:2 as const}:null;
+    const current:Saved|null=v?{...v,version:v.publishing?3:2}:null;
     saveSettings(this.#dir,current); this.#settings=current;this.#storageError=false;
   }
   #fail(e:unknown) {
@@ -241,7 +247,7 @@ export class DriveSync {
    * verified single head only into an exact empty or bundled-seed workspace. */
   checkLinkedFolder() {
     const saved=this.#settings;
-    if(!saved || this.#job || this.#error || saved.baseline || saved.applying) return;
+    if(!saved || this.#job || this.#error || saved.baseline || saved.applying || saved.publishing) return;
     void this.#run(()=>this.#inspectLinked());
   }
   async #inspectLinked() {
@@ -291,7 +297,7 @@ export class DriveSync {
       this.#transfers={lists:0,downloads:0,uploads:0};
       // Do not discard an interrupted transaction on sign-out. Otherwise a
       // fresh link could accidentally publish a mixed workspace as a new root.
-      if(!this.#settings?.applying && !this.#storageError) {this.#save(null);this.#recovery=null;}
+      if(!this.#settings?.applying && !this.#settings?.publishing && !this.#storageError) {this.#save(null);this.#recovery=null;}
       this.#clearReview();
     });
   }
@@ -301,7 +307,7 @@ export class DriveSync {
   choose(input:{id:string}|{name:string}) {
     return this.#run(async()=>{
       const owner=this.#owner();
-      conflictUnless(!this.#settings?.applying || "id" in input);
+      conflictUnless(!(this.#settings?.applying || this.#settings?.publishing) || "id" in input);
       const folder="id" in input ? await this.#provider.folder(input.id) : await this.#provider.createFolder(input.name);
       this.#saveFolder(owner,folder);
     });
@@ -311,7 +317,7 @@ export class DriveSync {
     const prior=this.#settings;
     // Mixed restores have no safe baseline. Reconnect and retry is safe, but
     // changing the destination must never promote an interrupted restore.
-    conflictUnless(!prior?.applying || prior.folder.id===folder.id);
+    conflictUnless(!(prior?.applying || prior?.publishing) || prior.folder.id===folder.id);
     this.#save(prior?.folder.id===folder.id?{...prior,folder}:{version:1,owner,folder,baseline:null,lastSync:null,applying:null,initialUploadPending:true});
     if(prior?.folder.id!==folder.id) this.#transfers={lists:0,downloads:0,uploads:0};
     this.#clearReview();this.#resolveDurableRecovery();
@@ -324,8 +330,42 @@ export class DriveSync {
     if(saved.baseline) check(index.manifests.get(saved.baseline.id)?.parent===saved.baseline.parent);
     return index;
   }
+  // Google may acknowledge an immutable write before its next listing includes it.
+  // Only absence of the expected object in an otherwise valid list is retryable.
+  async #awaitWritten(saved:Saved,visible:(index:Index)=>boolean|Promise<boolean>,first?:Index) {
+    let listed=first??await this.#list(saved);
+    for(const wait of [250,750,1500]) {
+      if(await visible(listed)) return listed;
+      await delay(wait);
+      listed=await this.#list(saved);
+    }
+    if(await visible(listed)) return listed;
+    throw new DriveProviderError("sync-pending");
+  }
+  async #confirmPublication(saved:Saved&{publishing:Anchor},first?:Index,next?:Revision) {
+    const receipt=saved.publishing,previous=receipt.parent?[receipt.parent]:[];
+    let revision=next,expected=revision && new Set(revision.parts.flatMap(part=>part.chunks));
+    const listed=await this.#awaitWritten(saved,async checked=>{
+      const entry=checked.manifests.get(receipt.id);
+      if(entry) {
+        check(entry.parent===receipt.parent);
+        if(!revision) {
+          revision=await readRevisionManifest(this.#transport,checked,receipt.id);
+          check(revision.digest===receipt.digest);
+          expected=new Set(revision.parts.flatMap(part=>part.chunks));
+        }
+      }
+      const complete=revision && assertAvailable(checked,revision.parts,expected);
+      return entry?complete===true:!isDeepStrictEqual(checked.heads,previous);
+    },first);
+    if(listed.heads.length!==1 || listed.heads[0]!==receipt.id) return this.#review(listed);
+    const local=describeSnapshot(await captureDriveSnapshot(this.#root));
+    if(this.#owner()!==saved.owner) throw new DriveProviderError("auth");
+    this.#current(saved,receipt);
+    if(local.digest!==receipt.digest) this.#phase="idle";
+  }
   #current(saved:Saved,baseline:Anchor) {
-    this.#save({...saved,baseline,initialUploadPending:false,applying:null,lastSync:new Date().toISOString()});
+    this.#save({...saved,baseline,publishing:undefined,initialUploadPending:false,applying:null,lastSync:new Date().toISOString()});
     this.#clearReview();this.#phase="current";
   }
   async #review(index:Index,local?:DriveSnapshot) {
@@ -345,6 +385,7 @@ export class DriveSync {
     if(selected.id!==saved.folder.id) throw new DriveProviderError("folder");
     if(selected.name!==saved.folder.name){saved={...saved,folder:selected};this.#save(saved);}
     const index=await this.#list(saved);
+    if(saved.publishing) return this.#confirmPublication({...saved,publishing:saved.publishing},index);
     if(receiveOnly && !index.heads.length) return;
     let local:DriveSnapshot;
     try {
@@ -383,20 +424,35 @@ export class DriveSync {
         saved={...saved,version:2,initialUploadPending:false};this.#save(saved);
       }
       if(!head && base) throw new InvalidDriveData();
-      const next=await writeSnapshot(this.#transport,saved.folder.id,index,head,description,async()=>{
-        const checked=await this.#list(saved);
-        conflictUnless(isDeepStrictEqual(checked.heads,index.heads));
-        assertAvailable(checked,description.parts);
-        conflictUnless(describeSnapshot(await captureDriveSnapshot(this.#root)).digest===description.digest);
-      });
-      const listed=await this.#list(saved);
-      check(listed.manifests.get(next.id)?.parent===head);
-      assertAvailable(listed,next.parts);
-      if(listed.heads.length!==1 || listed.heads[0]!==next.id) return this.#review(listed);
-      // A new local edit at the very end of the upload remains a local change against this base.
-      this.#current(saved,anchor(next));
-      if(describeSnapshot(await captureDriveSnapshot(this.#root)).digest!==description.digest) this.#phase="idle";
-      return;
+      const newBlocks=new Set([...description.blocks.keys()].filter(id=>!index.blobs.has(id)));
+      const attempt:{previous?:Saved;fenced?:Saved}={};
+      let next:Revision;
+      try {
+        next=await writeSnapshot(this.#transport,saved.folder.id,index,head,description,async()=>{
+          await this.#awaitWritten(saved,checked=>{
+            conflictUnless(isDeepStrictEqual(checked.heads,index.heads));
+            return assertAvailable(checked,description.parts,newBlocks);
+          });
+          conflictUnless(describeSnapshot(await captureDriveSnapshot(this.#root)).digest===description.digest);
+        },proposal=>{
+          const previous=this.#selected();
+          conflictUnless(previous.owner===saved.owner && previous.folder.id===saved.folder.id &&
+            isDeepStrictEqual(previous.baseline,saved.baseline) && !previous.publishing);
+          this.#save({...previous,publishing:anchor(proposal)});
+          attempt.previous=previous;attempt.fenced=this.#settings??undefined;
+        });
+      } catch(error) {
+        const {previous,fenced}=attempt;
+        if(error instanceof DriveNotDispatched && previous && fenced && this.#settings===fenced) {
+          try {
+            if(isDeepStrictEqual(readSettings(this.#dir,this.#root),fenced) && this.#owner()===previous.owner) this.#save(previous);
+          } catch { /* Do not replace an uncertain, changed or inaccessible profile. */ }
+        }
+        throw error;
+      }
+      const pending=this.#selected();
+      check(pending.publishing && pending.publishing.id===next.id);
+      return this.#confirmPublication({...pending,publishing:pending.publishing},undefined,next);
     }
 
     const remote=await inspectRevision(this.#transport,index,head);

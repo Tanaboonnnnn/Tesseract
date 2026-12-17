@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DriveWorkspaceError, Store, captureDriveSnapshot } from "@tesseract/core";
 import { createApp } from "../src/app.ts";
 import { DriveSync, driveIssue } from "../src/drive-sync.ts";
-import { DriveProviderError, type DriveProvider } from "../src/drive-provider.ts";
+import { DriveNotDispatched, DriveProviderError, type DriveProvider } from "../src/drive-provider.ts";
 import { sha256 } from "../src/drive-protocol.ts";
 
 const folder={id:"folder-seven",name:"Semester 2"};
@@ -38,7 +38,7 @@ describe("safe Drive diagnostics",()=>{
 function cloud() {
   const files=new Map<string,{name:string;bytes:Buffer}>();
   const io={read:0,sent:0,listed:0};
-  const faults:{list?:()=>Promise<void>;get?:()=>void;afterPut?:(name:string)=>void;put?:(name:string)=>Promise<void>}={};
+  const faults:{list?:()=>Promise<void>;get?:()=>void;afterPut?:(name:string)=>void;beforeBody?:(name:string)=>void;put?:(name:string)=>Promise<void>}={};
   let account:typeof owner|null=owner;
   const provider:DriveProvider={
     state:()=>({configured:true,account}),
@@ -54,8 +54,8 @@ function cloud() {
       expect(id).toBe(folder.id);io.listed++;await faults.list?.();
       return [...files].map(([id,{name,bytes}])=>({id,name,size:bytes.length,sha256Checksum:sha256(bytes)}));
     },
-    async put(id,name,bytes){
-      expect(id).toBe(folder.id);await faults.put?.(name);
+    async put(id,name,bytes,beforeCommit){
+      expect(id).toBe(folder.id);await faults.put?.(name);beforeCommit?.();faults.beforeBody?.(name);
       const fid=String(++io.sent);files.set(fid,{name,bytes:Buffer.from(bytes)});faults.afterPut?.(name);return {id:fid};
     },
     async get(id){io.read++;faults.get?.();return files.get(id)!.bytes;},
@@ -70,6 +70,182 @@ function cloud() {
   return {files,provider,io,faults,device,changeAccount:(id:string)=>{account={...owner,id};}};
 }
 describe("desktop Drive synchronization",()=>{
+
+  it.each(["block","manifest","block after visible manifest"] as const)("confirms an acknowledged %s after one incomplete list without writing it again",async(kind)=>{
+    const {device,files,provider,io}=cloud(),a=device("sender");
+    a.store.createNote({id:"note",title:"First snapshot",body:"Local study data"});
+    const original=provider.list;
+    let omitted=false;
+    provider.list=async id=>{
+      const listed=await original(id);
+      const prefix=kind==="manifest"?"tesseract-v1-":"tesseract-blob-";
+      const after=kind==="block after visible manifest"?"tesseract-v1-":prefix;
+      if(!omitted && listed.some(file=>file.name.startsWith(after))){
+        omitted=true;
+        return listed.filter(file=>!file.name.startsWith(prefix));
+      }
+      return listed;
+    };
+    await a.service.choose({id:folder.id});
+    a.service.sync();await a.service.settled();
+    expect(omitted).toBe(true);
+    expect(a.service.status()).toMatchObject({phase:"current",error:null,lastSync:expect.any(String)});
+    expect(files.size).toBe(3);
+    expect(io.sent).toBe(3);
+    expect([...files.values()].filter(file=>file.name.startsWith("tesseract-v1-"))).toHaveLength(1);
+  });
+
+  it("leaves the previous verified revision intact if an acknowledged manifest stays unlisted",async()=>{
+    const {device,files,provider,io}=cloud(),a=device("sender");
+    a.store.createNote({id:"note",title:"Previous snapshot",body:"Local study data"});
+    await a.service.choose({id:folder.id});
+    a.service.sync();await a.service.settled();
+    const baseline=a.service.status().lastSync, before=io.sent, oldFiles=new Set(files.keys());
+    const pref=join(a.profile,"drive-sync.json");
+    const first=JSON.parse(readFileSync(pref,"utf8")).baseline;
+    a.store.createNote({id:"next",title:"New snapshot",body:"More local data"});
+    const original=provider.list;
+    let omitted=0;
+    provider.list=async id=>(await original(id)).filter(file=>{
+      if(!oldFiles.has(file.id) && file.name.startsWith("tesseract-v1-")){
+        omitted++;
+        return false;
+      }
+      return true;
+    });
+    a.service.sync();await a.service.settled();
+    expect(omitted).toBe(4);
+    expect(a.service.status()).toMatchObject({phase:"error",error:{code:"sync-pending"},lastSync:baseline});
+    expect(JSON.parse(readFileSync(pref,"utf8")).baseline).toEqual(first);
+    expect(io.sent-before).toBe(2);
+    expect(a.store.getNote("next").body).toBe("More local data");
+    const receipt=JSON.parse(readFileSync(pref,"utf8"));
+    expect(receipt).toMatchObject({version:3,publishing:{parent:first.id}});
+    const restarted=device("sender").service;
+    restarted.start();await restarted.settled();
+    expect(restarted.status()).toMatchObject({phase:"error",error:{code:"sync-pending"},lastSync:baseline,transfers:{uploads:0}});
+    expect(JSON.parse(readFileSync(pref,"utf8"))).toEqual(receipt);
+    expect(io.sent-before).toBe(2);
+    let lateBlock=true;
+    provider.list=async id=>{
+      const listed=await original(id);
+      if(!lateBlock)return listed;
+      lateBlock=false;
+      return listed.filter(file=>file.id===[...oldFiles][0] || !file.name.startsWith("tesseract-blob-"));
+    };
+    restarted.sync();await restarted.settled();
+    expect(restarted.status()).toMatchObject({phase:"current",error:null,lastSync:expect.any(String)});
+    const verified=JSON.parse(readFileSync(pref,"utf8"));
+    expect(verified).toMatchObject({version:2,baseline:receipt.publishing});
+    expect(verified.publishing).toBeUndefined();
+    expect(io.sent-before).toBe(2);
+  },15_000);
+
+  it.each(["size","checksum","auth","offline"] as const)("does not retry actual %s failure after manifest upload",async(kind)=>{
+    const {device,provider,io}=cloud(),a=device("sender");
+    a.store.createNote({id:"note",title:"First snapshot",body:"Local study data"});
+    const original=provider.list;
+    let checks=0;
+    provider.list=async id=>{
+      const listed=await original(id);
+      if(!listed.some(file=>file.name.startsWith("tesseract-v1-")))return listed;
+      checks++;
+      if(kind==="auth" || kind==="offline")throw new DriveProviderError(kind,"DO-NOT-REPORT private/token");
+      return listed.map(file=>file.name.startsWith("tesseract-blob-")?
+        (kind==="size"?{...file,size:file.size+1}:{...file,sha256Checksum:"0".repeat(64)}):file);
+    };
+    await a.service.choose({id:folder.id});
+    a.service.sync();await a.service.settled();
+    const status=a.service.status();
+    expect(status).toMatchObject({phase:"error",lastSync:null,error:{code:kind==="size" || kind==="checksum"?"corrupt":kind}});
+    expect(JSON.stringify(status.error)).not.toMatch(/DO-NOT-REPORT|private\/token|tesseract-blob/);
+    expect(checks).toBe(1);
+    expect(io.sent).toBe(3);
+  });
+
+  it("fences an unknown manifest PUT outcome without claiming success or resending",async()=>{
+    const {device,io,files,faults,provider}=cloud(),a=device("sender");
+    a.store.createNote({id:"note",title:"First snapshot",body:"Local study data"});
+    faults.afterPut=name=>{
+      if(name.startsWith("tesseract-v1-"))throw new DriveProviderError("offline","DO-NOT-REPORT private/token");
+    };
+    await a.service.choose({id:folder.id});
+    a.service.sync();await a.service.settled();
+    const prefs=JSON.parse(readFileSync(join(a.profile,"drive-sync.json"),"utf8"));
+    expect(a.service.status()).toMatchObject({phase:"error",lastSync:null,error:{code:"offline"}});
+    expect(JSON.stringify(a.service.status().error)).not.toMatch(/DO-NOT-REPORT|private\/token/);
+    expect(prefs).toMatchObject({version:3,baseline:null,publishing:{parent:null}});
+    expect(io.sent).toBe(3);
+    expect(files.size).toBe(3);
+    delete faults.afterPut;
+    const original=provider.list;
+    provider.list=async id=>(await original(id)).filter(file=>!file.name.startsWith("tesseract-v1-"));
+    const restarted=device("sender").service;
+    restarted.start();await restarted.settled();
+    expect(restarted.status()).toMatchObject({phase:"error",lastSync:null,error:{code:"sync-pending"},transfers:{uploads:0}});
+    expect(io.sent).toBe(3);
+    provider.list=original;
+    restarted.sync();await restarted.settled();
+    expect(restarted.status()).toMatchObject({phase:"current",error:null});
+    expect(io.sent).toBe(3);
+  },10_000);
+
+  it.each(["unchanged","changed"] as const)("does not overwrite a %s profile when canceled before dispatch",async(kind)=>{
+    const {device,files,io,faults}=cloud(),a=device("sender");
+    a.store.createNote({id:"note",title:"First snapshot",body:"Local study data"});
+    const prefs=join(a.profile,"drive-sync.json");
+    let before="",changed="";
+    faults.put=async name=>{if(name.startsWith("tesseract-v1-"))before=readFileSync(prefs,"utf8");};
+    faults.beforeBody=name=>{
+      if(!name.startsWith("tesseract-v1-"))return;
+      const pending=JSON.parse(readFileSync(prefs,"utf8"));
+      expect(pending).toMatchObject({version:3,publishing:{parent:null},baseline:null});
+      if(kind==="changed"){
+        pending.publishing.digest="a".repeat(64);
+        changed=JSON.stringify(pending);
+        writeFileSync(prefs,changed);
+      }
+      throw new DriveNotDispatched();
+    };
+    await a.service.choose({id:folder.id});
+    a.service.sync();await a.service.settled();
+    expect(a.service.status()).toMatchObject({lastSync:null,error:{code:"sync-not-dispatched"},publicationPending:kind==="changed"});
+    expect(readFileSync(prefs,"utf8")).toBe(kind==="changed"?changed:before);
+    expect(files.size).toBe(2);
+    expect(io.sent).toBe(2);
+    expect(a.store.getNote("note").body).toBe("Local study data");
+    if(kind==="unchanged"){
+      delete faults.beforeBody;
+      a.service.sync();await a.service.settled();
+      expect(a.service.status()).toMatchObject({phase:"current",publicationPending:false});
+      expect(io.sent).toBe(3);
+    }
+  });
+  it("keeps a valid competing head in conflict review when the acknowledged own manifest is not yet listed",async()=>{
+    const {device,files,provider,io}=cloud(),a=device("sender");
+    a.store.createNote({id:"note",title:"First snapshot",body:"Local study data"});
+    const original=provider.list;
+    let competing=false;
+    provider.list=async id=>{
+      const listed=await original(id);
+      const written=listed.find(file=>file.name.startsWith("tesseract-v1-root-"));
+      if(!written || competing)return listed;
+      competing=true;
+      const manifest=JSON.parse(files.get(written.id)!.bytes.toString("utf8"));
+      const bytes=Buffer.from(JSON.stringify({...manifest,createdAt:"2020-01-01T00:00:00.000Z"}));
+      const sha256Checksum=sha256(bytes),name="tesseract-v1-root-"+sha256Checksum+".json";
+      const other={id:"peer-manifest",name,size:bytes.length,sha256Checksum};
+      files.set(other.id,{name,bytes});
+      return [...listed.filter(file=>file.id!==written.id),other];
+    };
+    await a.service.choose({id:folder.id});
+    a.service.sync();await a.service.settled();
+    expect(a.service.status()).toMatchObject({phase:"conflict",error:null,lastSync:null});
+    expect(a.service.status().incoming).toHaveLength(1);
+    expect(io.sent).toBe(3);
+    expect(files.size).toBe(4);
+  });
+
   it("identifies unsupported assets, missing targets, invalid data and locks without sending a single byte",async()=>{
     const {device,io}=cloud();
     for(const [name,error] of [["secret.exe","local-asset"],["absent.pdf","local-reference"],["malformed","local-invalid"],["pending","local-busy"],["huge","local-limit"]] as const) {

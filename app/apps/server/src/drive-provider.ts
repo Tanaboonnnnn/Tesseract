@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createDriveAuth, type Account, type Consent, type DriveOptions } from "./drive-provider-auth.ts";
 import { API, DriveProviderError, bounded, json, object, type JsonObject } from "./drive-provider-http.ts";
-export { DriveProviderError } from "./drive-provider-http.ts";
+export { DriveNotDispatched, DriveProviderError } from "./drive-provider-http.ts";
 
 type Folder = { id: string; name: string };
 type Blob = Folder & { size: number; sha256Checksum: string };
@@ -16,7 +16,7 @@ export interface DriveProvider {
   folder(idOrLink: string): Promise<Folder>;
   list(folderId: string): Promise<Blob[]>;
   get(id: string, maxBytes: number): Promise<Buffer>;
-  put(folderId: string, name: string, bytes: Buffer): Promise<{ id: string }>;
+  put(folderId: string, name: string, bytes: Buffer, beforeCommit?:()=>void): Promise<{ id: string }>;
 }
 
 const FILES = "/drive/v3/files";
@@ -167,7 +167,7 @@ export function createDriveProvider(dir: string, options: DriveOptions = {}): Dr
       if (data.byteLength !== file.size || sha256(data) !== file.sha256Checksum) throw new DriveProviderError("corrupt");
       return data;
     },
-    async put(folderId, name, bytes) {
+    async put(folderId, name, bytes, beforeCommit) {
       if (!isBlobName(name) || !Buffer.isBuffer(bytes) || !bytes.byteLength || bytes.byteLength > MAX_BLOB) {
         throw new DriveProviderError("corrupt");
       }
@@ -189,7 +189,7 @@ export function createDriveProvider(dir: string, options: DriveOptions = {}): Dr
       // re-listing completed SHA-256 objects; never update or delete a remote file.
       let metadata = await json(await auth.drive(upload, {
         method: "PUT", headers: { "content-type": TYPE }, body: new Uint8Array(bytes),
-      }));
+      },beforeCommit));
       // A completed upload may return only the default file fields. Read its full
       // metadata by ID once rather than retrying a write or trusting a partial result.
       if (isID(metadata.id) && metadata.sha256Checksum === undefined) {

@@ -49,6 +49,8 @@ The private Drive folder contains version manifests and content blocks, not a do
 
 ## Problems and recovery
 
+**Pending upload confirmation.** If Drive has not confirmed an earlier upload attempt, **Check pending sync** reads the original Drive folder again without sending another copy. The app keeps your previous verified revision and your local workspace. You can continue studying offline. Keep the same account, original Drive folder and local backup; do not remove files or switch folders to force it. If Drive never confirms the attempt after an interruption, sync can remain pending indefinitely. There is no automatic reset or discard. Keep your workspace and share only the displayed error code with support, not the OAuth JSON or study files. An older build cannot safely use the Drive connection while this check is pending; reopen it with the newer build using the same profile.
+
 A **Last successful sync** time is historical if an error is shown. A selected folder alone does not mean a backup exists. RC2 sometimes showed a generic permissions/space message for data validation failures, including valid submitted quizzes and obsolete history links. That message alone cannot identify the cause. In a newer build, use the short error code below the message. Never post private logs, OAuth links, workspace files or tokens.
 
 - **local-busy**: finish editing and retry once. Never delete locks or SQLite journal files manually.

@@ -204,7 +204,7 @@ async function launch(name, test, profile = defaultProfile, budget, program) {
   step = name + " boot";
   lastIssue = null;
   lastCallback = null;
-  const installedCase=name==="v102-retained-account"&&process.env.TESSERACT_QA_STABLE_UPGRADE_ROOT;
+  const installedCase=name==="v103-retained-account"&&process.env.TESSERACT_QA_STABLE_UPGRADE_ROOT;
   const legacyState=installedCase?join(process.env.LOCALAPPDATA,"Tesseract Desktop Candidate Data"):null;
   const home = legacyState ? join(legacyState,"sidecar-profile") : join(root,name);
   const workspace= legacyState ? join(legacyState,"workspace") : join(home,"workspace");
@@ -221,7 +221,7 @@ async function launch(name, test, profile = defaultProfile, budget, program) {
   await new Promise(resolve => socket.close(resolve));
   const origin = "http://127.0.0.1:" + port, launchId = randomUUID();
   const env = await sterileEnv(home, launchId, profile);
-  const effective=program??{payload,runtime,backend,helper:nativeHelper,build,release:"1.0.3"};
+  const effective=program??{payload,runtime,backend,helper:nativeHelper,build,release:"1.0.4"};
   if(effective.helper)env.TESSERACT_DRIVE_DPAPI_EXE=effective.helper;
   env.TESSERACT_WEB_DIR=join(effective.payload,"web");
   const installedWindows=process.platform==="win32"&&!preflight&&!sourceSmoke;
@@ -360,16 +360,47 @@ async function probeDpapi(profile) {
   }
 }
 
+async function nativePublicationMatrix(){
+  for(const [mode,expected] of [["lag-one-manifest","current"],["lag-one-post-blob","current"],["wrong-present-size","corrupt"],["hide-new","sync-pending"]]){
+    await freshRemote();await setMode(mode);
+    const name="v104-"+mode;
+    await launch(name,async({api,connect,action,settled})=>{
+      await connect();await action("folder",{name:"Study on both"});
+      await api("notes",{method:"POST",body:{id:"audit-note",title:"QA only",body:"Keep the saved lesson."}});
+      await action("sync");await settled(s=>expected==="current"?s.phase==="current"&&!!s.lastSync&&!s.error:s.error?.code===expected&&!s.lastSync);
+      assert.equal(manifestCount(await counters()),expected==="corrupt"?0:1);
+      assert.equal((await api("notes/audit-note")).body,"Keep the saved lesson.");
+      if(expected==="sync-pending"){
+        const n=(await counters()).files.length;await action("sync");await settled(s=>s.error?.code==="sync-pending"&&!s.lastSync);
+        assert.equal((await counters()).files.length,n);
+      }
+    },defaultProfile,AbortSignal.timeout(75000));
+    if(expected==="sync-pending"){
+      const n=(await counters()).files.length;
+      await launch(name,async({settled})=>{await settled(s=>s.error?.code==="sync-pending"&&!s.lastSync);
+        assert.equal((await counters()).files.length,n);},defaultProfile,AbortSignal.timeout(75000));
+      await setMode("healthy");
+      await launch(name,async({settled,api})=>{await settled(s=>s.phase==="current"&&!!s.lastSync&&!s.error);
+        assert.equal((await api("notes/audit-note")).body,"Keep the saved lesson.");},defaultProfile,AbortSignal.timeout(75000));
+      assert.equal((await counters()).files.length,n);
+      assert.equal(manifestCount(await counters()),1);
+    }
+    assert.equal((await counters()).grantCodes,1);
+  }
+  console.log(JSON.stringify({exercised:"installed-drive-v104-visibility",wrongSizeRejected:true,oneReadLagRecovered:true,
+    pendingSurvivedRestart:true,oneManifest:true,liveProvider:false}));
+}
+
 async function hotfixInstalledUpgrade() {
   assert(process.platform==="win32"&&nativeAllowed&&!preflight&&!sourceSmoke);
   const instrumented=process.env.TESSERACT_QA_STABLE_UPGRADE_ROOT;
   assert(instrumented&&isAbsolute(instrumented));
   const ownTemp=await realpath(process.env.RUNNER_TEMP);
   const owned=await realpath(instrumented);
-  assert.equal(relative(ownTemp,owned),"tesseract-v103-upgrade");
+  assert.equal(relative(ownTemp,owned),"tesseract-v104-upgrade");
   const manifest=JSON.parse(await readFile(join(owned,"previous-install-receipt.json"),"utf8"));
   assert.deepEqual([manifest.version,manifest.installerBytes,manifest.installerSha256],
-    ["1.0.2",27896794,"8fdd17c971d5b871cf28ab9e7bd0f1a9b7fd37b3e8dbb479eebe93a5ea261212"]);
+    ["1.0.3",27893912,"c73f6e367f3c3c46fae380650f30a1a2cbacc750cfe0b87bfa003318453863d9"]);
   const expectedPayload=join(process.env.LOCALAPPDATA,"Tesseract Desktop Candidate","p5");
   assert.equal((await realpath(payload)).toLowerCase(),(await realpath(expectedPayload)).toLowerCase());
   const preferred=expectedPayload;
@@ -382,7 +413,7 @@ async function hotfixInstalledUpgrade() {
     assert(stat.isFile()&&!stat.isSymbolicLink()&&stat.nlink===1);
     assert.equal(digest(await readFile(p)),h);
   };
-  const setup=join(owned,"Tesseract-1.0.2-Windows-x64-Setup.exe");
+  const setup=join(owned,"Tesseract-1.0.3-Windows-x64-Setup.exe");
   await verify(setup,manifest.installerSha256);
   assert.equal((await lstat(setup)).size,manifest.installerBytes);
   const update=JSON.parse(await readFile(join(owned,"qualified-new-windows-setup.json"),"utf8"));
@@ -418,20 +449,20 @@ async function hotfixInstalledUpgrade() {
   for(const rel of ["backend/server.mjs","web/index.html"]){
     const bytes=await readFile(join(preferred,rel));priorBuild.update(String(bytes.length)+":").update(bytes);
   }
-  const prior={payload:preferred,runtime:priorNode,backend:priorEntry,helper,build:priorBuild.digest("hex"),release:"1.0.2"};
+  const prior={payload:preferred,runtime:priorNode,backend:priorEntry,helper,build:priorBuild.digest("hex"),release:"1.0.3"};
   let oldLink, oldCipher, authBefore, oldKey, profileRoot;
-  const runName="v102-retained-account";
+  const runName="v103-retained-account";
   await launch(runName,async({connect,action,api,settled,home,workspace})=>{
-    step="prior exact 1.0.2 opens installed namespace, previously linked fixture";
+    step="prior exact 1.0.3 opens installed namespace, previously linked fixture";
     await connect();
     await action("folder",{name:"Study on both"});
-    await api("notes",{method:"POST",body:{id:"legacy-namespace",title:"Existing 1.0.2 content",
+    await api("notes",{method:"POST",body:{id:"legacy-namespace",title:"Existing 1.0.3 content",
       body:"Synthetic old Workspace annotation; keep after upgrade."}});
     await settled(s=>s.folder?.id==="folder_A");
-    await action("sync");
-    const broken=await settled(s=>s.error?.code==="local-path");
+    await setMode("lag-one-manifest");await action("sync");
+    const broken=await settled(s=>s.error?.code==="corrupt"&&!s.lastSync);
     assert.equal(broken.account?.email,account);
-    assert.equal(manifestCount(await counters()),0);
+    assert.equal(manifestCount(await counters()),1);await setMode("healthy");
     oldKey=digest(launchWorkspace(await realpath(workspace)));
     profileRoot=join(home,".tesseract","drive",oldKey);
     oldLink=await readFile(join(profileRoot,"drive-sync.json"));
@@ -441,8 +472,8 @@ async function hotfixInstalledUpgrade() {
     authBefore=(await counters()).grantCodes;
     assert.equal(authBefore,1);
   },defaultProfile,AbortSignal.timeout(75000),prior);
-  step="binary-only v1.0.2-to-v1.0.3 NSIS replacement, never removing AppData";
-  const newSetup=join(owned,"Tesseract-1.0.3-Windows-x64-Setup.exe");
+  step="binary-only v1.0.3-to-v1.0.4 NSIS replacement, never removing AppData";
+  const newSetup=join(owned,"Tesseract-1.0.4-Windows-x64-Setup.exe");
   await replaceOwnedInstallation(newSetup,update.setupSha256,update.setupBytes);
   step="same AppData profile and ciphertext verified before new installed launcher";
   await verify(helper,update.helperSha256);
@@ -461,7 +492,7 @@ async function hotfixInstalledUpgrade() {
     await action("sync");
     const repaired=await settled(s=>s.phase==="current"&&s.lastSync&&!s.error);
     assert.equal(repaired.recovery,null);
-    assert.equal((await api("notes/legacy-namespace")).title,"Existing 1.0.2 content");
+    assert.equal((await api("notes/legacy-namespace")).title,"Existing 1.0.3 content");
     const after=await counters();
     assert.equal(manifestCount(after),1);
     // Only the old callback authorized. New runtime reuses the old ciphertext
@@ -474,12 +505,35 @@ async function hotfixInstalledUpgrade() {
     await settled(s=>s.phase==="current"&&s.lastSync&&!s.error);
     assert.equal(manifestCount(await counters()),1);
     assert.equal((await counters()).grantCodes,authBefore);
-    assert.equal((await api("notes/legacy-namespace")).title,"Existing 1.0.2 content");
+    assert.equal((await api("notes/legacy-namespace")).title,"Existing 1.0.3 content");
   },defaultProfile,AbortSignal.timeout(75000));
+  // Published second revision is acknowledged by the fake provider but omitted from the list.
+  await setMode("hide-new");
+  await launch(runName,async({api,settled,action})=>{
+    await settled(s=>s.phase==="current");
+    await api("notes",{method:"POST",body:{id:"pending-change",title:"Pending change",body:"Do not lose me."}});
+    await action("sync");await settled(s=>s.error?.code==="sync-pending");
+  },defaultProfile,AbortSignal.timeout(75000));
+  const beforePending=await counters(), publishPrefs=join(profileRoot,"drive-sync.json"),
+    hold=await readFile(publishPrefs);
+  assert.equal(manifestCount(beforePending),2);
+  await replaceOwnedInstallation(setup,manifest.installerSha256,manifest.installerBytes);
+  await launch(runName,async({api,settled,action})=>{
+    await settled(s=>s.error?.code==="setup");await action("sync");await settled(s=>s.error?.code==="setup");
+    assert.equal((await api("notes/pending-change")).body,"Do not lose me.");
+  },defaultProfile,AbortSignal.timeout(75000),prior);
+  assert.deepEqual(await readFile(publishPrefs),hold);
+  assert.equal((await counters()).files.length,beforePending.files.length);
+  await replaceOwnedInstallation(newSetup,update.setupSha256,update.setupBytes);
+  await setMode("healthy");
+  await launch(runName,async({api,settled})=>{
+    await settled(s=>s.phase==="current"&&!s.error);assert.equal((await api("notes/pending-change")).body,"Do not lose me.");
+  },defaultProfile,AbortSignal.timeout(75000));
+  assert.equal((await counters()).files.length,beforePending.files.length);
   // Check rollback can safely reopen rather than re-authenticate or silently
   // publish a second copy. The old release's known Sync Now flaw still exists;
   // preserve its retained data and inspect status/notes without invoking it.
-  step="binary-only rollback to pinned v1.0.2 with retained profile";
+  step="binary-only rollback to pinned v1.0.3 with retained profile";
   const newLink=await readFile(join(profileRoot,"drive-sync.json"));
   const newCipher=await readFile(join(profileRoot,"drive-credential.json"));
   // Seed just the disposable fixture settings with an interrupted restore;
@@ -510,19 +564,21 @@ async function hotfixInstalledUpgrade() {
   await assert.rejects(lstat(missing),{code:"ENOENT"});
   // Reset only this test-injected record after asserting it survived byte for byte.
   await writeFile(prefs,newLink);
-  step="binary-only rollback to pinned v1.0.2 with retained profile";
+  step="binary-only rollback to pinned v1.0.3 with retained profile";
   await replaceOwnedInstallation(setup,manifest.installerSha256,manifest.installerBytes);
   assert.deepEqual(await readFile(join(profileRoot,"drive-sync.json")),newLink);
   assert.deepEqual(await readFile(join(profileRoot,"drive-credential.json")),newCipher);
   await launch(runName,async({api})=>{
     step="rollback opens original installed runtime and preserved study entry";
     assert.equal((await api("drive")).account?.email,account);
-    assert.equal((await api("notes/legacy-namespace")).title,"Existing 1.0.2 content");
+    assert.equal((await api("notes/legacy-namespace")).title,"Existing 1.0.3 content");
     assert.equal((await counters()).grantCodes,authBefore);
-    assert.equal(manifestCount(await counters()),1);
+    assert.equal(manifestCount(await counters()),2);
   },defaultProfile,AbortSignal.timeout(75000),prior);
-  console.log(JSON.stringify({exercised:"stable-dos-path-installed-native-upgrade",prior:"1.0.2",new:"1.0.3",
-    oldFailure:"local-path",newSync:"current",oldProfileKeyPreserved:true,priorCiphertextAndSettingsRetained:true,
+  await replaceOwnedInstallation(newSetup,update.setupSha256,update.setupBytes);
+  await nativePublicationMatrix();
+  console.log(JSON.stringify({exercised:"stable-dos-path-installed-native-upgrade",prior:"1.0.3",new:"1.0.4",
+    pendingRollbackFenced:true,matrixPassed:true,oldFailure:"corrupt",newSync:"current",oldProfileKeyPreserved:true,priorCiphertextAndSettingsRetained:true,
     reauthorized:false,duplicateUpload:false,interruptedPreservedWithoutUpload:true,rollbackPreserved:true,liveProvider:false}));
 }
 
@@ -678,6 +734,7 @@ try {
     await settled(s => s.phase === "conflict");
     assert.equal(manifestCount(await counters()), 2);
   });
+  await nativePublicationMatrix();
   console.log(JSON.stringify({ exercised: sourceSmoke ? "compiled-source" : "installed-payload", transport: "synthetic",
     profiles: 2, create: true, reselect: true, syncNow: true, startup: true, unchangedPayload: 0,
     verifiedClassroomDraft: true, verifiedThaiAttachment: true, partialQuizAndLesson: true, offlineLocalWork: true, conflictRecoveryCopy: true,

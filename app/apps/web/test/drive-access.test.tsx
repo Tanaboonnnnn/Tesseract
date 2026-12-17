@@ -24,6 +24,24 @@ function render(changes: Partial<DriveState> = {}, local = true, desktop = true)
   return renderToStaticMarkup(<QueryClientProvider client={client}><DriveAccess /></QueryClientProvider>);
 }
 describe("Google Drive in Settings", () => {
+
+  it("explains an unconfirmed upload without calling the copy corrupt",()=>{
+    const html=render({phase:"error",error:{code:"sync-pending",message:"DO-NOT-REPORT private/token"}});
+    expect(html).toContain("Drive has not confirmed this copy yet.");
+    expect(html).toContain("sync-pending");
+    expect(html).not.toMatch(/DO-NOT-REPORT|private\/token|Could not verify the Drive copy/);
+  });
+
+  it("keeps a pending upload visibly read-only while leaving offline study available",()=>{
+    const html=render({publicationPending:true,phase:"conflict"});
+    expect(html).toContain("You can keep studying offline in this workspace.");
+    expect(html).toContain("Check pending sync");
+    expect(html).not.toContain("Change folder");
+    expect(html).not.toContain("Choose a new folder to sync independently");
+    const disconnected=render({account:null,folder:null,publicationPending:true,phase:"error",error:{code:"setup",message:""}});
+    expect(disconnected).toContain("You can keep studying offline in this workspace.");
+    expect(disconnected).not.toContain("Reset device link");
+  });
   it("does not render cached account data to paired or non-desktop clients", () => {
     expect(render({}, false)).toBe("");
     expect(render({}, true, false)).toBe("");

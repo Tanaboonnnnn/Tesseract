@@ -91,17 +91,23 @@ export function indexDrive(files:Listed[]):Index {
   valid(heads.size<=16);
   return {manifests,blobs,heads:[...heads].sort()};
 }
-export function assertAvailable(index:Index,parts:Part[]) {
+export function assertAvailable(index:Index,parts:Part[],acknowledged?:ReadonlySet<string>) {
+  let available=true;
   for(const part of parts) {
-    part.chunks.forEach((id,i)=>valid(index.blobs.get(id)?.size===Math.min(CHUNK,part.size-i*CHUNK)));
+    part.chunks.forEach((id,i)=>{
+      const file=index.blobs.get(id);
+      if(!file && acknowledged?.has(id)) available=false;
+      else valid(file?.size===Math.min(CHUNK,part.size-i*CHUNK));
+    });
   }
+  return available;
 }
 async function readFile(client:Transport,file:Listed) {
   const bytes=await client.get(file.id,file.size);
   valid(bytes.byteLength===file.size && sha256(bytes)===file.sha256Checksum);
   return bytes;
 }
-export async function inspectRevision(client:Transport,index:Index,id:string):Promise<Revision> {
+export async function readRevisionManifest(client:Transport,index:Index,id:string):Promise<Revision> {
   const entry=index.manifests.get(id); valid(entry);
   const bytes=await readFile(client,entry.file); valid(isUtf8(bytes));
   let raw;
@@ -110,8 +116,12 @@ export async function inspectRevision(client:Transport,index:Index,id:string):Pr
   const {createdAt}=raw;
   valid(typeof createdAt==="string" && Number.isFinite(Date.parse(createdAt)) && new Date(createdAt).toISOString()===createdAt);
   const summary=summaryOf(raw.summary),parts=checkedParts(raw.parts);
-  assertAvailable(index,parts);
   return {id,parent:entry.parent,createdAt,summary,parts,digest:sha256(JSON.stringify(parts))};
+}
+export async function inspectRevision(client:Transport,index:Index,id:string):Promise<Revision> {
+  const revision=await readRevisionManifest(client,index,id);
+  assertAvailable(index,revision.parts);
+  return revision;
 }
 export async function readSnapshot(client:Transport,index:Index,revision:Revision,local?:Description):Promise<DriveSnapshot> {
   assertAvailable(index,revision.parts);
@@ -124,7 +134,7 @@ export async function readSnapshot(client:Transport,index:Index,revision:Revisio
   return {parts,summary:revision.summary};
 }
 export async function writeSnapshot(client:Transport,folder:string,index:Index,parent:string|null,local:Description,
-    beforePublish?:()=>Promise<void>):Promise<Revision> {
+    beforePublish?:()=>Promise<void>,beforeCommit?:(revision:Revision)=>void):Promise<Revision> {
   valid(parent===null ? index.heads.length===0 : index.heads.length===1 && index.heads[0]===parent);
   const createdAt=new Date().toISOString(), {parts,summary,digest}=local;
   const bytes=Buffer.from(JSON.stringify({format:"tesseract-drive-v1",parent,createdAt,summary,parts}));
@@ -137,7 +147,7 @@ export async function writeSnapshot(client:Transport,folder:string,index:Index,p
   // Re-check the listing and local state after potentially slow uploads. Stray complete
   // blocks from interrupted uploads are safely reusable, never partial revisions.
   await beforePublish?.();
-  const id=sha256(bytes);
-  await client.put(folder,"tesseract-v1-"+(parent??"root")+"-"+id+".json",bytes);
-  return {id,parent,createdAt,digest,summary,parts};
+  const id=sha256(bytes),revision={id,parent,createdAt,digest,summary,parts};
+  await client.put(folder,"tesseract-v1-"+(parent??"root")+"-"+id+".json",bytes,beforeCommit?()=>beforeCommit(revision):undefined);
+  return revision;
 }

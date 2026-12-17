@@ -23,7 +23,7 @@ const validText = (s: unknown): s is string => typeof s === "string" && /^[\x21-
 
 export type Account = { id: string; email: string };
 export type Consent<T = void> = { url: string; done: Promise<T>; cancel(): void };
-type DriveRequest = (url: URL, init?: RequestInit) => Promise<Response>;
+type DriveRequest = (url: URL, init?: RequestInit, beforeDispatch?:()=>void) => Promise<Response>;
 type Pick<T> = { mimeType: string; validate(id: string, drive: DriveRequest): Promise<T> };
 export type DriveOptions = {
   /** The issuer must be a dedicated Drive desktop client. No Calendar fallback. */
@@ -252,10 +252,10 @@ export function createDriveAuth(dir: string, options: DriveOptions) {
   }
 
   function driveWithToken(token: string, signal: AbortSignal): DriveRequest {
-    return (url, init = {}) => {
+    return (url, init = {}, beforeDispatch) => {
       const headers = new Headers(init.headers);
       headers.set("Authorization", "Bearer " + token);
-      return request(fetchFn, url, { ...init, headers }, signal);
+      return request(fetchFn, url, { ...init, headers }, signal,beforeDispatch);
     };
   }
 
@@ -400,10 +400,10 @@ export function createDriveAuth(dir: string, options: DriveOptions) {
       if (active) await active.then(auth => auth.cancel(), () => {});
       store.remove();
     },
-    async drive(url: URL, init: RequestInit = {}) {
+    async drive(url: URL, init: RequestInit = {}, beforeDispatch?:()=>void) {
       const signal = lifetime.signal;
       try {
-        return await driveWithToken(await access(signal), signal)(url, init);
+        return await driveWithToken(await access(signal), signal)(url, init, beforeDispatch);
       } catch (error) {
         if (error instanceof DriveProviderError && error.code === "auth") session = undefined;
         throw error;

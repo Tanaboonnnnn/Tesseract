@@ -1,5 +1,5 @@
 /** Host-only transport. Never surface remote response text, URLs, request bodies or native errors. */
-export type DriveErrorCode = "setup" | "auth" | "auth-cancelled" | "picker" | "offline" | "folder" | "quota" | "corrupt" | "unavailable";
+export type DriveErrorCode = "setup" | "auth" | "auth-cancelled" | "picker" | "offline" | "folder" | "quota" | "corrupt" | "sync-pending" | "sync-not-dispatched" | "unavailable";
 
 const guidance: Record<DriveErrorCode, string> = {
   setup: "Check the dedicated Google Drive desktop client file and enable the Drive API for its project.",
@@ -10,6 +10,8 @@ const guidance: Record<DriveErrorCode, string> = {
   folder: "Select a private writable My Drive folder already authorized for this app, or create one.",
   quota: "Check available Google Drive storage and try again later.",
   corrupt: "Drive data could not be verified. Check the selected folder and retry.",
+  "sync-pending": "Drive has not confirmed this copy yet. Keep your local workspace.",
+  "sync-not-dispatched": "The request to finish this Drive copy was canceled before it was sent.",
   unavailable: "Google Drive is unavailable. Try Sync now again later.",
 };
 
@@ -20,6 +22,10 @@ export class DriveProviderError extends Error {
     this.name = "DriveProviderError";
     this.code = code;
   }
+}
+
+export class DriveNotDispatched extends DriveProviderError {
+  constructor() { super("sync-not-dispatched"); }
 }
 
 export type JsonObject = Record<string, unknown>;
@@ -83,16 +89,24 @@ async function failure(response: Response, isAuth: boolean): Promise<DriveProvid
   return new DriveProviderError("unavailable");
 }
 
-export async function request(fetchFn: typeof fetch, url: URL, init: RequestInit, signal: AbortSignal): Promise<Response> {
+export async function request(fetchFn: typeof fetch, url: URL, init: RequestInit, signal: AbortSignal,
+  beforeDispatch?:()=>void): Promise<Response> {
   const token = url.href === TOKEN;
   if ((!token && url.origin !== API) || url.username || url.password || url.hash) throw new DriveProviderError("unavailable");
   if (signal.aborted) throw new DriveProviderError("auth");
+  const timeout = init.method === "PUT" || url.searchParams.get("alt") === "media" ? 90_000 : 20_000;
+  const options:RequestInit={
+    ...init, redirect: "error", cache: "no-store", credentials: "omit",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+  };
+  // Persist the exact publish fence after authorization, before fetch sees the body.
+  beforeDispatch?.();
+  if (options.signal?.aborted) {
+    if (beforeDispatch) throw new DriveNotDispatched();
+    throw new DriveProviderError("auth");
+  }
   try {
-    const timeout = init.method === "PUT" || url.searchParams.get("alt") === "media" ? 90_000 : 20_000;
-    const response = await fetchFn(url.href, {
-      ...init, redirect: "error", cache: "no-store", credentials: "omit",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
-    });
+    const response = await fetchFn(url.href,options);
     if (!response.ok) throw await failure(response, token);
     return response;
   } catch (error) {

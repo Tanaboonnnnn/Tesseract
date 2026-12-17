@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { afterEach, describe, expect, it } from "vitest";
 import { createDriveProvider, DriveProviderError, type DriveProvider } from "../src/drive-provider.ts";
+import { request } from "../src/drive-provider-http.ts";
 import { parseReleaseDriveConfig, type DriveReleaseConfig } from "../src/drive-release-config.ts";
 
 const scope = "https://www.googleapis.com/auth/drive.file";
@@ -285,6 +286,38 @@ describe("Private, append-only Drive transport", () => {
     await expect(p.put(folder.id, file.name, binary)).rejects.toMatchObject({ code: "folder" });
     expect(calls.at(-1)!.url.pathname).toBe(api + "/" + folder.id);
   }, 30_000);
+  it("fences final request only after validating the upload session and before dispatching its body",async()=>{
+    const {p,calls,overrides}=fixture();
+    await authorize(p);
+    let prepared=0;
+    const mark=()=>{
+      prepared++;
+      expect(calls.filter(call=>call.req.method==="PUT")).toHaveLength(0);
+    };
+    overrides.respond=u=>u.pathname.startsWith("/upload/")?new Response(null,{headers:{Location:"https://evil.invalid/upload"}}):undefined;
+    await expect(p.put(folder.id,file.name,binary,mark)).rejects.toMatchObject({code:"unavailable"});
+    expect(prepared).toBe(0);
+    delete overrides.respond;
+    await expect(p.put(folder.id,file.name,binary,()=>{
+      mark();throw new DriveProviderError("setup");
+    })).rejects.toMatchObject({code:"setup"});
+    expect(prepared).toBe(1);
+    expect(calls.filter(call=>call.req.method==="PUT")).toHaveLength(0);
+    await expect(p.put(folder.id,file.name,binary,mark)).resolves.toEqual({id:file.id});
+    expect(prepared).toBe(2);
+    expect(calls.filter(call=>call.req.method==="PUT")).toHaveLength(1);
+  },30_000);
+  it("does not invoke the network if canceled after preparing the publication fence",async()=>{
+    const controller=new AbortController();
+    let dispatched=0,prepared=0;
+    const network:typeof fetch=async()=>{dispatched++;return new Response(null);};
+    await expect(request(network,new URL(session),{method:"PUT",body:new Uint8Array(binary)},controller.signal,()=>{
+      prepared++;
+      controller.abort();
+    })).rejects.toMatchObject({code:"sync-not-dispatched"});
+    expect(prepared).toBe(1);
+    expect(dispatched).toBe(0);
+  });
   it("verifies a partial upload response with a metadata read instead of uploading twice", async () => {
     const { p, calls, overrides } = fixture();
     await authorize(p);

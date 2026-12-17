@@ -89,6 +89,7 @@ export type DriveState = {
   initialUploadPending?: boolean;
   pendingAuth: boolean;
   restorePending: boolean;
+  publicationPending?: boolean;
   phase: "disconnected" | "choose-folder" | "idle" | "syncing" | "current" | "review" | "conflict" | "error";
   lastSync: string | null;
   error: { code: string; message: string } | null;

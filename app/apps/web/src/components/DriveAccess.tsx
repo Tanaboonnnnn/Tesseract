@@ -18,6 +18,8 @@ const driveIssues = {
   conflict: "Review the copies below or run Sync now to check for changes.",
   quota: "Google Drive reported a storage or request limit. Check your Drive storage, then try again later.",
   corrupt: "Could not verify the Drive copy. Keep your local workspace and check the source device.",
+  "sync-pending": "Drive has not confirmed this copy yet. Keep your local workspace.",
+  "sync-not-dispatched": "The request to finish this Drive copy was canceled before it was sent.",
   "local-permission": "Sync could not get access to the workspace on this computer. Check that your account can read and write it.",
   "local-space": "There is not enough writable space on this computer for this sync. Free up space without removing your study files or backup.",
   "local-busy": "Another program may be using a workspace file. Close the other program if safe, then retry.",
@@ -115,7 +117,7 @@ function DriveControls({ state, checking, check }: { state: DriveState; checking
   };
   const failed = change.error instanceof ApiError ? change.error.code : change.error ? "unavailable" : state.error?.code;
   const reconnect = configured && (failed === "auth" || state.error?.code === "auth");
-  const choosing = account && !state.restorePending && (!folder || editing);
+  const choosing = account && !state.restorePending && !state.publicationPending && (!folder || editing);
   const checkingFolder = !!state.checkingFolder;
   const syncing = !checkingFolder && (state.phase === "syncing" || (change.isPending && change.variables.action === "sync"));
 
@@ -123,6 +125,11 @@ function DriveControls({ state, checking, check }: { state: DriveState; checking
     <div className="space-y-3">
       <p>When connected, Tesseract checks for changes each time it opens. Sync manually before switching computers. You can keep working offline.</p>
       {failed && <DriveIssueNote code={failed} />}
+      {state.publicationPending && !busy && (
+        <p role="status" className="text-xs muted">
+          Drive has not confirmed the earlier attempt. Checking again only verifies that attempt. You can keep studying offline in this workspace.
+        </p>
+      )}
       {folder && unsavedDrafts && (
         <p role="status" className="text-xs muted">
           {drafts.unsaved ? "An unfinished quiz has unsaved changes. Only saved work will sync. Return to the quiz to retry saving.": "Saving an unfinished quiz on this computer. Sync now will be available when it’s saved."}
@@ -171,9 +178,9 @@ function DriveControls({ state, checking, check }: { state: DriveState; checking
                 <>
                   <Button disabled={locked || !configured || !!drafts.saving} onClick={() => run({ action: "sync" })}>
                     <RefreshCw size={15} aria-hidden className={syncing ? "motion-safe:animate-spin" : ""} />
-                    {syncing ? "Syncing…" : checkingFolder ? "Checking folder…" : "Sync now"}
+                    {syncing ? "Syncing…" : checkingFolder ? "Checking folder…" : state.publicationPending ? "Check pending sync" : "Sync now"}
                   </Button>
-                  {!state.restorePending && <Button variant="ghost" disabled={locked || !configured} onClick={() => setEditing(true)}>Change folder</Button>}
+                  {!state.restorePending && !state.publicationPending && <Button variant="ghost" disabled={locked || !configured} onClick={() => setEditing(true)}>Change folder</Button>}
                 </>
               )}
               <Button variant="ghost" disabled={locked} onClick={() => run({ action: "disconnect" })}>Disconnect</Button>
@@ -204,7 +211,7 @@ function DriveControls({ state, checking, check }: { state: DriveState; checking
           {state.recovery && <p role="status">Separate copy saved on this computer: <code className="select-all">{state.recovery}</code></p>}
         </>
       )}
-      {!account && !pendingAuth && state.error?.code === "setup" && (
+      {!account && !pendingAuth && !state.publicationPending && state.error?.code === "setup" && (
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="ghost" disabled={locked} onClick={() => run({ action: "disconnect" })}>Reset device link</Button>
           <span className="text-xs muted">Removes the connection on this PC, not your study data.</span>
@@ -311,7 +318,7 @@ function DrivePreview({ state, locked, run }: { state: DriveState; locked: boole
       <h3 className="font-medium">{state.phase === "conflict" ? "Copies have diverged" : "Review before restoring"}</h3>
       <p>{canUse
         ? "This workspace is empty. Use the Drive copy here or save it separately."
-        : <>Save a separate workspace without replacing your data.{!state.restorePending && " Choose a new folder to sync independently."}</>}</p>
+        : <>Save a separate workspace without replacing your data.{!state.restorePending && !state.publicationPending && " Choose a new folder to sync independently."}</>}</p>
       {state.phase === "conflict" && <Button disabled={locked} variant="ghost" onClick={() => run({ action: "recover", id: "local" })}>Save local copy</Button>}
       <ul className="divide-y divide-[var(--line)]">
         {state.incoming.map(({ id, createdAt, summary: s }) => (
