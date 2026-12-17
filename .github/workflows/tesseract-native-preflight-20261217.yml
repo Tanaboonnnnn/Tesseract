@@ -14,7 +14,7 @@ jobs:
       github.event_name == 'push' &&
       github.run_attempt == 1 &&
       github.ref == 'refs/heads/qa/windows-inert-workspace-parented-20261217' &&
-      github.event.before == 'fbb7550c89faf26a21c5a602e2ff128e2b966c10' &&
+      github.event.before == '39057281cc60e870ee33d558f08d99d755250251' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
@@ -34,14 +34,14 @@ jobs:
           if($env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:ImageOS -cne 'win25-vs2026'){throw 'Unreviewed runner family or commit'}
           if((Get-Volume -DriveLetter C).FileSystem -cne 'NTFS'){throw 'Expected disposable NTFS volume'}
           Write-Output ('Reviewed unit-only nonce f3386184e530eb43048429bc309a242b ' + $env:GITHUB_SHA)
-          $parent='fbb7550c89faf26a21c5a602e2ff128e2b966c10'
+          $parent='39057281cc60e870ee33d558f08d99d755250251'
           $env:GIT_CONFIG_GLOBAL = 'NUL'
           git init --quiet
           git -c credential.helper= fetch --no-tags --depth=2 'https://github.com/Tanaboonnnnn/Tesseract.git' $env:GITHUB_SHA
-          if((git rev-parse FETCH_HEAD) -cne $env:GITHUB_SHA -or (git rev-list --parents -n 1 FETCH_HEAD) -cne ($env:GITHUB_SHA+' '+$parent) -or (git show -s --format=%T $parent) -cne 'eaaeb600c5ac6ad4f320345d1a5ed47463aab3a1'){throw 'Wrong exact QA transition'}
+          if((git rev-parse FETCH_HEAD) -cne $env:GITHUB_SHA -or (git rev-list --parents -n 1 FETCH_HEAD) -cne ($env:GITHUB_SHA+' '+$parent) -or (git show -s --format=%T $parent) -cne '8eccf15cae0a6a81aa2f4f8d672b0c7136ee3407'){throw 'Wrong exact QA transition'}
           $sealed = [ordered]@{
             'qa-native-compile-20261217/hosted-inventory-50113349301-observed-only.json' = 'c13b655fb73d0a9e8c80d67043ff8e02d6dee6e86e7ec11f980f79342d17f8f2'
-            'qa-native-compile-20261217/launcher-input.sha256' = '71f3bc35ff76d46daed340f3b5142d9fd1171d5a942cdef3338610b89c53757d'
+            'qa-native-compile-20261217/launcher-input.sha256' = '4e21e00b75b13751bc255950f822b3fb7b273dc14b092e51e0abb875ff30c831'
             'qa-native-compile-20261217/launcher/Cargo.lock' = '5395f1f47ed5303504b588db8bca0e041454c299de24035543c17689e6330a02'
             'qa-native-compile-20261217/launcher/Cargo.toml' = '63b90df5ebf5bf395631079a5a946e29a4dd7a4df35340b12d4e4d21aa2646c5'
             'qa-native-compile-20261217/launcher/src/drive_dpapi.rs' = 'ec2d7192b5fa67337055816996b1c2773abaeb862a7862ee10e0bf9590a4f6e4'
@@ -53,15 +53,20 @@ jobs:
             'qa-native-compile-20261217/launcher/src/workspace_drain.rs' = 'ce4af2bcb4a626e0f90e56c98bea681612dba08f3279e00d27236fe32d87613b'
             'qa-native-compile-20261217/launcher/src/workspace_drain_tests.rs' = 'b20eb536b8dea895a2bb3ef4d311b2fc2c2872aedc890f8eb9feac5bce8d23fd'
             'qa-native-compile-20261217/launcher/src/workspace_drain_windows.rs' = '7f4e8b3130a51f539ebb722fa7d1377b405903c6a3d3d4fa17fcdb05eaff5e81'
-            'qa-native-compile-20261217/launcher/src/workspace_gate.rs' = '52220a5f8ac8be62d65475ebd7b510e776f35f17d5523ad25cbd6472d193734a'
+            'qa-native-compile-20261217/launcher/src/workspace_gate.rs' = 'f9d6ef40f9ec3092016bb081acbeccf59f6505bfeb04f9effaf8ecf59d7710ea'
             'qa-native-compile-20261217/launcher/src/workspace_gate_tests.rs' = '42880f78813bef251774747b4b15d3baabd0160d9723d464dee409cb7faab52e'
             'qa-native-compile-20261217/launcher/src/workspace_native_location.rs' = '683135f9877b2604959a6e8769ed9f8a729836e16c5d9b5c589032d2479cc5a7'
             'qa-native-compile-20261217/launcher/src/workspace_private_drain.rs' = '59a543c32593c3f3a9a7e3ca877e737e92115436a34d8900c24f149753232481'
-            'qa-native-compile-20261217/native-unit-only-v1.mjs' = '414026e88f6caef734651bd530b00c9e24332b22a04b36d523e34ede93b6ac26'
+            'qa-native-compile-20261217/native-unit-only-v1.mjs' = 'f4f1f6b19c46c23e3ebcff57bfc56ef0a9a946b35749181c59c65683d7a515b1'
           }
           $changed=@(git diff-tree --no-commit-id -r --no-renames --name-status $parent FETCH_HEAD)
-          $allowed=@(('M'+[char]9+'.github/workflows/tesseract-native-preflight-20261217.yml')) + @($sealed.Keys | ForEach-Object { 'A'+[char]9+$_ })
-          if($changed.Count -ne 19 -or (Compare-Object -ReferenceObject $allowed -DifferenceObject $changed -CaseSensitive)){throw 'Unexpected QA diff'}
+          $allowed=@(
+            ('M'+[char]9+'.github/workflows/tesseract-native-preflight-20261217.yml'),
+            ('M'+[char]9+'qa-native-compile-20261217/native-unit-only-v1.mjs'),
+            ('M'+[char]9+'qa-native-compile-20261217/launcher-input.sha256'),
+            ('M'+[char]9+'qa-native-compile-20261217/launcher/src/workspace_gate.rs')
+          )
+          if($changed.Count -ne 4 -or (Compare-Object -ReferenceObject $allowed -DifferenceObject $changed -CaseSensitive)){throw 'Unexpected QA corrective diff'}
           $paths = @($sealed.Keys)
           git -c core.autocrlf=false checkout FETCH_HEAD -- @paths
           foreach($key in $sealed.Keys){

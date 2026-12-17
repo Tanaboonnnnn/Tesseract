@@ -6,9 +6,9 @@ import {createReadStream} from "node:fs";
 import {lstat,mkdtemp,mkdir,readFile,readdir,realpath,rm} from "node:fs/promises";
 import {spawnSync} from "node:child_process";
 import {basename,dirname,isAbsolute,join,resolve,win32} from "node:path";
-import {pathToFileURL} from "node:url";
+import {fileURLToPath,pathToFileURL} from "node:url";
 
-const sourceManifestPin="71f3bc35ff76d46daed340f3b5142d9fd1171d5a942cdef3338610b89c53757d";
+const sourceManifestPin="4e21e00b75b13751bc255950f822b3fb7b273dc14b092e51e0abb875ff30c831";
 const observedManifestPin="c13b655fb73d0a9e8c80d67043ff8e02d6dee6e86e7ec11f980f79342d17f8f2";
 const approvedSdkDir=String.raw`C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0`;
 const approvedMsvcDir=String.raw`C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025`;
@@ -137,6 +137,47 @@ async function auditLink(path,{known,dirs,target,tmp,rustTarget,rustStd}){
  assert(hasKernel&&hasRust,"did not see actual pinned kernel32 and Rust standard library in link response");
  return groups;
 }
+export function cargoTestArtifact(messages,source,target){
+ // Cargo Book compiler-artifact schema is the authority, not a guessed
+ // target/debug/deps layout. This dependency-free sealed crate emits only
+ // one fresh executable for the test profile.
+ assert(Array.isArray(messages));
+ const built=messages.filter(x=>x.reason==="build-finished");
+ assert.equal(built.length,1,"Cargo did not report an exact build finish");
+ assert.equal(built[0].success,true,"Cargo did not report successful compile/link");
+ const executable=messages.filter(x=>x.reason==="compiler-artifact"&&x.executable);
+ assert.equal(executable.length,1,"expected sole executable compiler artifact");
+ const a=executable[0], unit=a.target;
+ assert(a.profile?.test===true&&a.fresh===false,"not a fresh Cargo test profile");
+ assert.equal(unit?.name,"tesseract-sidecar");
+ assert.deepEqual(unit.kind,["bin"]);assert.deepEqual(unit.crate_types,["bin"]);
+ assert.equal(unit.test,true,"Cargo declared a non-test target");
+ assert(Array.isArray(a.features));
+ assert.deepEqual([...a.features].sort(),["workspace-enrolled-launcher","workspace-relocation-integration"].sort());
+ assert(isAbsolute(unit.src_path)&&normalize(unit.src_path)===normalize(join(source,"src","main.rs")),
+   "Cargo artifact has different sealed target source");
+ assert(isAbsolute(a.manifest_path)&&normalize(a.manifest_path)===normalize(join(source,"Cargo.toml")),
+   "Cargo artifact manifest differs from sealed crate");
+ assert(typeof a.package_id==="string"&&/^(?:path\+)?file:/.test(a.package_id),"not a local sealed Cargo package");
+ const pkg=new URL(a.package_id.replace(/^path\+/,""));
+ assert(pkg.protocol==="file:"&&!pkg.hostname&&!pkg.search,"unexpected package directory source");
+ assert(pkg.hash==="#tesseract-sidecar@0.1.0"||pkg.hash==="#0.1.0","unexpected Cargo package identity");
+ pkg.hash="";
+ assert.equal(normalize(fileURLToPath(pkg)),normalize(source),"Cargo package is not sealed launcher directory");
+ assert(Array.isArray(a.filenames)&&a.filenames.some(f=>typeof f==="string"&&normalize(f)===normalize(a.executable)),
+   "emitted executable not among Cargo's artifact outputs");
+ assert(isAbsolute(a.executable)&&contains(target,a.executable),"test artifact outside disposable owned target");
+ // No diagnostic prints an untrusted absolute path. A logged relative path
+ // is made only from bounded Cargo generated directory/name syntax.
+ const rawRel=process.platform==="win32"?win32.relative(target,a.executable):a.executable.slice(target.length+1);
+ const rel=rawRel.replaceAll("\\","/");
+ assert.equal(normalize(join(target,rawRel)),normalize(a.executable),"Cargo local path discrepancy");
+ assert(/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/.test(rel)&&rel.length<=180&&
+   rel.split("/").every(n=>n!=="."&&n!==".."),"unexpected relative Cargo output path");
+ console.log("Cargo selected fresh test executable under owned target: "+rel);
+ assert(/^tesseract[-_]sidecar(?:-[a-f0-9]{16})?\.exe$/i.test(basename(a.executable)),"unexpected executable target name");
+ return a.executable;
+}
 async function run(source,sourceManifest,evidencePath){
  assert(process.platform==="win32"&&process.arch==="x64"&&process.env.RUNNER_ENVIRONMENT==="github-hosted"&&
         process.env.ImageOS==="win25-vs2026","unreviewed Windows runner family");
@@ -189,16 +230,17 @@ async function run(source,sourceManifest,evidencePath){
    for(const message of messages.filter(x=>x.reason==="compiler-message")){
       if(message.message?.rendered)console.error(message.message.rendered);
    }
-   const exactTest=messages.filter(x=>x.reason==="compiler-artifact"&&x.profile?.test===true&&x.executable&&x.target?.name==="tesseract-sidecar");
-   assert.equal(exactTest.length,1,"expected single executable created for the test profile");
-   const binary=await plain(exactTest[0].executable);
-   assert(contains(join(target,"x86_64-pc-windows-msvc","debug","deps"),binary)&&
-     /^tesseract_sidecar-[a-f0-9]+\.exe$/.test(basename(binary)),"not the reviewed test harness shape");
+   const binary=await plain(cargoTestArtifact(messages,source,target));
+   const binaryStats=await lstat(binary);
+   assert(binaryStats.size>0&&binaryStats.size<=64*1024*1024,"unusable test executable");
+   const binaryTag=await readFile(binary);
+   assert(binaryTag[0]===0x4d&&binaryTag[1]===0x5a,"test artifact is not a Windows PE candidate");
+   const unitBinarySha256=await sha(binary);
    const audit=await auditLink(rsp,{known,dirs,target,tmp,rustTarget,rustStd});
    console.log("Actual linker input scope (unmeasured vendor libraries are path-qualified only): "+JSON.stringify(audit));
    await verifySources(source,sourceManifest);
    for(const item of critical)await verifyEntry(item);
-   const unitBinarySha256=await sha(binary);
+   assert.equal(await sha(binary),unitBinarySha256,"test executable changed between Cargo and audit");
    // Only the single reviewed disposable test harness, with the known two-child
    // fixture, is executed; no product entrypoint, build --release, or installer.
    const logs=call(binary,["--test-threads=1"],120000);

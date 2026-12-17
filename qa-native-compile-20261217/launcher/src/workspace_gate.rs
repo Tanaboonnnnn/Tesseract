@@ -88,7 +88,7 @@ extern "system" {
 #[link(name = "advapi32")]
 extern "system" {
     fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
-    fn GetTokenInformation(token: *mut c_void, class: u32, data: *mut c_void, bytes: u32, actual: *mut u32) -> i32;
+    fn GetTokenInformation(token: *mut c_void, class: i32, data: *mut c_void, bytes: u32, actual: *mut u32) -> i32;
     fn IsValidSid(sid: *mut c_void) -> i32;
     fn EqualSid(a: *mut c_void, b: *mut c_void) -> i32;
     fn GetSecurityInfo(
