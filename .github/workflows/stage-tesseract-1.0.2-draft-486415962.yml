@@ -1,0 +1,425 @@
+name: Stage verified Tesseract 1.0.2 assets on unpublished draft 486415962
+on:
+  push:
+    branches: ['ops/stage-tesseract-1.0.2-draft-486415962']
+permissions: {}
+concurrency:
+  group: tesseract-draft-assets-486415962
+  cancel-in-progress: false
+jobs:
+  stage:
+    if: ${{ github.repository_id == '1471748703' && github.repository == 'Tanaboonnnnn/Tesseract' && github.ref == 'refs/heads/ops/stage-tesseract-1.0.2-draft-486415962' && github.event.created == false && github.event.deleted == false && github.event.forced == false && github.event.before == '77bfefd92e28b65c69d4bcd4ce3a9dd6b8961d6c' && github.actor == 'Tanaboonnnnn' && github.actor_id == '160036858' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Verify one frozen native QA artifact and attach its three files to an authorized empty draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_HOST: github.com
+          GH_PROMPT_DISABLED: '1'
+          GH_NO_UPDATE_NOTIFIER: '1'
+          GH_DEBUG: ''
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY_STAGE'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import stat
+          import subprocess
+          import tempfile
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import zipfile
+
+          REPO = 'Tanaboonnnnn/Tesseract'
+          REPO_ID = 1471748703
+          OWNER = 'Tanaboonnnnn'
+          OWNER_ID = 160036858
+          SOURCE = 'd3e05b2896c6a161dc73b32fa5923ca8195ff50b'
+          TREE = 'ea4ac12d51e8c322a45a7bc13bd462ee4a92d771'
+          QA_V8 = 'c992896290c1f4c9caf10ef004c6ba944a319b00'
+          QA_V8_TREE = 'f2d2754230f728c33e2250267a61ac8b3415a602'
+          QA_V7 = '04cdfd337fa75698d25a65c99c09d204b948d8d4'
+          QA_V7_TREE = '15c4b716930b7f4f23f2a462b76ee8cd647398b0'
+          QA_V6 = '0b0ccc3954b3152b02f68861b98321524874ad8d'
+          QA_V6_TREE = 'bc5acaf76f60604fc1b6a62ada9849bfda46e96b'
+          QA_V5 = '03ce1747b316ed75e09d10eb1c7929fb563965fe'
+          QA_V5_TREE = '0c52d7ccc9a51fa238aa7bb7de9471e1eb63c091'
+          QA_V4 = '37b5f80647e69bc3b0b8cc1824bb8c3cff77dc73'
+          QA_V4_TREE = 'd8849339680af966516c9b1b79b42a921e4ee187'
+          QA_PARENT = '6641e8a0851586298c2372b66df822bbc9a9ad10'
+          QA_PARENT_TREE = '9d6ff8d37c459e620e11ecd345fd98825317ceeb'
+          QA_FIRST = 'abde6bb0efcdb0289705a82577b0d3445fad3651'
+          QA_FIRST_TREE = 'e66a7fd1294deb7cadcc6733c8ee12e13e628c8b'
+          VERIFIED_RC2 = '9930d2e7909185ad0ec91b03be5c0c0faafbbd1f'
+          VERIFIED_RC2_TREE = 'cb8d4cfb33a3b436bfbf12d90b54a89e6c206326'
+          VERIFIED_RC2_PARENT = '04b24db2af3a999d9650bfa396aabf9c2e26e1b9'
+          STABLE = '77bfefd92e28b65c69d4bcd4ce3a9dd6b8961d6c'
+          MAIN = 'cd6067b53375005dcf259490d2b1278a6bcb3a59'
+          QA_BRANCH = 'fix/drive-stable'
+          VERSION = '1.0.2'
+          TAG = 'v' + VERSION
+          QA_RUN = 50049912730
+          QA_WORKFLOW = 446883735
+          QA_PATH = '.github/workflows/tesseract-prototype-ci.yml'
+          QA_JOBS = {
+              154293407308: 'Compiled Studio authoring, camera and data round-trip',
+              154293407825: 'ubuntu-24.04 prototype',
+              154293407851: 'windows-2025 prototype',
+              154303210604: 'Windows Candidate fresh installed lifecycle',
+              154303210667: 'Ubuntu 24.04 Candidate installed lifecycle',
+              154304391108: 'Exact 1.0.2 native qualification (not release authorization)',
+          }
+          QA_ARTIFACTS = {
+              17117005080: ('tesseract-candidate-windows-x64', 27900262, 'sha256:c2b17d5746b0cc4580ca82d238f4a7cef4fedc4678c1ace94d6a18e1c4d7dfc2', '2026-12-18T12:28:54Z'),
+              17116413893: ('Tesseract-1.0.2-native-qualification', 79997679, 'sha256:5fcfe10bc4c90230771f138ea9f1a5d57e945f8e9e96259e2bdf6d0e51aa8c15', '2026-12-18T12:30:10Z'),
+              17116327840: ('tesseract-candidate-ubuntu-24.04-amd64', 52099672, 'sha256:9fb3be37ef7b6161dfcbbf6e2a9d867b2078f549e781fbccd5263cfb86920abf', '2026-12-18T12:29:44Z'),
+              17116046828: ('tesseract-candidate-ubuntu-24.04-amd64-untested', 52098617, 'sha256:34b67d98108bcbea01ea046e29ce0baea15e6a6e063660477b5c68a40cbf5a56', '2026-12-18T12:19:09Z'),
+              17115371225: ('studio-browser-evidence', 758616, 'sha256:4471c7134bb4b988c424647233f3407d17a9deea8d84438d2bb0887e6facc78f', '2026-12-18T12:13:34Z'),
+              17114107174: ('qa-pinned-rc3-import-comparator', 440047, 'sha256:ffb6b31fa1988e4ad03e658d2dfbfb746f3592b3338de5833957dbb2d625ad8e', '2026-12-18T12:13:51Z'),
+              17113909623: ('tesseract-candidate-windows-x64-migration-handoff-5caf2c2030ddb6512418b6b5f7055d52825e170fa632c673a4e10b138ca44110', 27899460, 'sha256:0f51a76dbd528d12f7b1d616ca2d38c752c7c4dde6dae49758e590982d034341', '2026-12-18T12:27:48Z'),
+          }
+          ARCHIVE = 17116413893
+          ARCHIVE_NAME = 'Tesseract-1.0.2-native-qualification'
+          ARCHIVE_SIZE = 79997679
+          ARCHIVE_HASH = '5fcfe10bc4c90230771f138ea9f1a5d57e945f8e9e96259e2bdf6d0e51aa8c15'
+          # Frozen owner-verified empty draft; no workflow inputs or tag operations.
+          DRAFT_ID = '486415962'
+          DRAFT_TITLE = 'v1.0.2'
+          BODY_LF_BYTES = 2596
+          BODY_LF_HASH = '14490bc7a1c9abe854c49952caf6af3c5a5a2c6054609626009939abc795da6d'
+          OPS = 'ops/stage-tesseract-1.0.2-draft-' + DRAFT_ID
+          OPS_FILE = '.github/workflows/stage-tesseract-1.0.2-draft-' + DRAFT_ID + '.yml'
+          API = 'https://api.github.com/repos/' + REPO
+          UPLOAD = 'https://uploads.github.com/repos/' + REPO + '/releases/' + DRAFT_ID + '/assets'
+          ASSETS = {
+              'Tesseract-1.0.2-Windows-x64-Setup.exe': (27896794, '8fdd17c971d5b871cf28ab9e7bd0f1a9b7fd37b3e8dbb479eebe93a5ea261212'),
+              'Tesseract-1.0.2-Ubuntu-24.04-amd64.deb': (52098156, '58c1d3ab86677cfb84a517b5b35883c6eb93ce8a00106d272c06253190ed071b'),
+              'SHA256SUMS.txt': (209, '353f8072ca79de4c2e87ffde5f928fd4ca25d2546916dbccd5ac18ddd4310a50'),
+          }
+          OLD_HASH = {
+              'windows': ('424767b2a2d920651855a378fd6eb9398721f2cfa330fcc7092c98805e4c8eee',
+                          '461a81569d1b1033016172d2c83f2d15a0c23051da0a656b7f22d73dd99f2a09'),
+              'ubuntu': ('7343b9b7e1ac9add1c8b0e67031c184b26a40a22c3cde8bb0581e247bf1d86b9',
+                         'eed6d50e6dad585dba18e7288d2cf7030a267c1aaefb7a962561ac445de5a092'),
+          }
+          STABLE_ASSETS = {
+              868682020: ('SHA256SUMS.txt', 209, 'sha256:15ebb3d58d284096b222915d993aeba7c44375d43fb423d6d7f78f52e3651485'),
+              868681897: ('Tesseract-1.0.1-Ubuntu-24.04-amd64.deb', 52030394, 'sha256:7343b9b7e1ac9add1c8b0e67031c184b26a40a22c3cde8bb0581e247bf1d86b9'),
+              868681776: ('Tesseract-1.0.1-Windows-x64-Setup.exe', 27851474, 'sha256:424767b2a2d920651855a378fd6eb9398721f2cfa330fcc7092c98805e4c8eee'),
+          }
+          PROOFS = ('retainedWorkspace', 'retainedProfile', 'installedNewModelPreview', 'installedStdioReopen', 'installedDriveDisconnected', 'installedDrivePayloadSynthetic')
+          RECEIPT_HASH = {'windows-upgrade.json': 'from_pinned_archive', 'ubuntu-upgrade.json': 'from_pinned_archive'}
+          RECEIPTS = set(RECEIPT_HASH)
+          HEADERS = {
+              'Accept': 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+              'User-Agent': 'Tesseract-verified-draft-assets',
+          }
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          http = urllib.request.build_opener(NoRedirect())
+
+          def get(path, missing=False):
+              req = urllib.request.Request(API + path, headers=HEADERS, method='GET')
+              req.add_unredirected_header('Authorization', 'Bearer ' + os.environ['GH_TOKEN'])
+              try:
+                  with http.open(req, timeout=30) as response:
+                      assert response.status == 200
+                      data = response.read(3_000_001)
+              except urllib.error.HTTPError as error:
+                  if missing and error.code == 404:
+                      return None
+                  raise
+              assert len(data) <= 3_000_000
+              return json.loads(data)
+
+          def verify_origin():
+              assert re.fullmatch(r'[1-9][0-9]{1,11}', DRAFT_ID), 'Refusing an unbound draft ID'
+              assert os.environ['GITHUB_REPOSITORY'] == REPO and os.environ['GITHUB_REPOSITORY_ID'] == str(REPO_ID)
+              assert os.environ['RUNNER_ENVIRONMENT'] == 'github-hosted' and os.environ['GITHUB_ACTIONS'] == 'true'
+              assert os.environ['GITHUB_EVENT_NAME'] == 'push' and os.environ['GITHUB_RUN_ATTEMPT'] == '1'
+              assert os.environ['GITHUB_ACTOR'] == OWNER and os.environ['GITHUB_ACTOR_ID'] == str(OWNER_ID)
+              ref = 'refs/heads/' + OPS
+              assert os.environ['GITHUB_REF'] == ref
+              head = os.environ['GITHUB_SHA']
+              assert re.fullmatch(r'[0-9a-f]{40}', head)
+              payload_file = pathlib.Path(os.environ['GITHUB_EVENT_PATH'])
+              assert payload_file.stat().st_size <= 2_000_000
+              push = json.loads(payload_file.read_text(encoding='utf8'))
+              assert push['repository']['id'] == REPO_ID and push['ref'] == ref
+              assert push['before'] == STABLE and push['after'] == head
+              assert push['sender']['login'] == OWNER and push['sender']['id'] == OWNER_ID
+              assert all(push[key] is False for key in ('created', 'deleted', 'forced'))
+              live = get('/git/ref/heads/' + OPS)
+              assert live['ref'] == ref and live['object']['type'] == 'commit' and live['object']['sha'] == head
+              ops_commit = get('/git/commits/' + head)
+              assert ops_commit['sha'] == head and [x['sha'] for x in ops_commit['parents']] == [STABLE]
+              comparison = get('/compare/' + STABLE + '...' + head)
+              assert comparison['status'] == 'ahead' and comparison['ahead_by'] == 1 and comparison['behind_by'] == 0
+              assert comparison['base_commit']['sha'] == STABLE
+              assert [(x['filename'], x['status']) for x in comparison['files']] == [(OPS_FILE, 'added')]
+
+          def preserve_refs():
+              live = get('/git/ref/heads/' + OPS)
+              assert live['ref'] == os.environ['GITHUB_REF']
+              assert live['object']['type'] == 'commit' and live['object']['sha'] == os.environ['GITHUB_SHA']
+              latest = get('/releases/latest')
+              assert latest['id'] == 479177842 and latest['tag_name'] == 'v1.0.1'
+              assert latest['target_commitish'] == STABLE and latest['draft'] is False and latest['prerelease'] is False
+              stable_assets = latest['assets']
+              assert len(stable_assets) == len(STABLE_ASSETS)
+              assert all(x['state'] == 'uploaded' for x in stable_assets)
+              assert {x['id']: (x['name'],x['size'],x['digest']) for x in stable_assets} == STABLE_ASSETS
+              main = get('/git/ref/heads/main')
+              assert main['object']['sha'] == MAIN and main['object']['type'] == 'commit'
+              baseline = get('/git/ref/tags/v1.0.1')
+              assert baseline['object']['sha'] == STABLE and baseline['object']['type'] == 'commit'
+              rc2 = get('/git/ref/tags/v1.0.2-rc.2')
+              assert rc2['object']['sha'] == VERIFIED_RC2 and rc2['object']['type'] == 'commit'
+              candidate = get('/git/ref/heads/' + QA_BRANCH)
+              assert candidate['object']['sha'] == SOURCE and candidate['object']['type'] == 'commit'
+              assert get('/git/ref/tags/' + TAG, missing=True) is None, 'Refusing to stage alongside an existing 1.0.2 tag'
+
+          def verify_qa():
+              # Pin every correction and the exact released RC2 source, not just the tip.
+              for commit, tree, sole_parent in (
+                  (SOURCE, TREE, QA_V8),
+                  (QA_V8, QA_V8_TREE, QA_V7),
+                  (QA_V7, QA_V7_TREE, QA_V6),
+                  (QA_V6, QA_V6_TREE, QA_V5),
+                  (QA_V5, QA_V5_TREE, QA_V4),
+                  (QA_V4, QA_V4_TREE, QA_PARENT),
+                  (QA_PARENT, QA_PARENT_TREE, QA_FIRST),
+                  (QA_FIRST, QA_FIRST_TREE, VERIFIED_RC2),
+                  (VERIFIED_RC2, VERIFIED_RC2_TREE, VERIFIED_RC2_PARENT),
+              ):
+                  proof = get('/git/commits/' + commit)
+                  assert proof['sha'] == commit and proof['tree']['sha'] == tree
+                  assert [x['sha'] for x in proof['parents']] == [sole_parent]
+              # Direct V9 is one review-locked test change; V8 is the audited
+              # hosted split. Their exact V5 product and prior fixtures remain bound.
+              split = {
+                  ('.github/workflows/tesseract-prototype-ci.yml','modified','b08ad1899b0f5615f037984cfb4c98cfef21ff5c'),
+                  ('prototype/tauri-sidecar/test/desktop/test-stable-gate.py','modified','0c832486314150fa58ace96ff96278c5765abee8'),
+                  ('prototype/tauri-sidecar/test/desktop/test-windows-split.py','added','aad122a4cb55e9efac44a1d855bf19aea39c9b89'),
+                  ('prototype/tauri-sidecar/test/desktop/verify-windows-split.py','added','a30c1c5a8ac8f48f0521cd3c47a5fd67467e8d33'),
+                  ('prototype/tauri-sidecar/test/desktop/windows-installer-smoke.mjs','modified','55b6674ef879348eb54d25fd7d15874d0114ccbe'),
+              }
+              v9 = {('app/packages/core/test/drive-snapshot.test.ts','modified','1d775942a6bbd5d2312e377933422d6bd1d0aa79')}
+              obs = {
+                  ('prototype/tauri-sidecar/test/desktop/profile-processes.mjs', 'modified', '43d8f1eebcbf80acceb3452e8651628c116f5ca9'),
+                  ('prototype/tauri-sidecar/test/desktop/profile-processes.test.mjs', 'added', 'e1cd26d083396b7214ecbd2b08d81b978411d6ae'),
+                  ('prototype/tauri-sidecar/test/desktop/profile-runtime.mjs', 'modified', '644a86ac437711deb29137126ad52f98fda14ff1'),
+              }
+              paste = {('prototype/tauri-sidecar/test/desktop/windows-import-wizard.ps1', 'modified', '780764dfb2ec794f183924fe8200c609b5a2ef9e')}
+              for prior, ahead, expected in ((QA_V8, 1, v9), (QA_V7, 2, v9 | split),
+                                                   (QA_V6, 3, v9 | split | obs), (QA_V5, 4, v9 | split | obs | paste)):
+                  compare = get('/compare/' + prior + '...' + SOURCE)
+                  assert compare['status'] == 'ahead' and compare['ahead_by'] == ahead and compare['behind_by'] == 0
+                  assert compare['base_commit']['sha'] == prior
+                  changed = [(f['filename'], f['status'], f['sha']) for f in compare['files']]
+                  assert len(changed) == len(expected) and set(changed) == expected
+              run = get('/actions/runs/' + str(QA_RUN))
+              assert run['id'] == QA_RUN and run['workflow_id'] == QA_WORKFLOW and run['path'] == QA_PATH
+              assert run['head_sha'] == SOURCE and run['head_branch'] == QA_BRANCH and run['event'] == 'push'
+              assert run['repository']['id'] == REPO_ID == run['head_repository']['id']
+              assert run['actor']['login'] == run['triggering_actor']['login'] == OWNER
+              assert run['actor']['id'] == run['triggering_actor']['id'] == OWNER_ID
+              assert run['run_attempt'] == 1 and run['status'] == 'completed' and run['conclusion'] == 'success'
+              jobs = get('/actions/runs/' + str(QA_RUN) + '/attempts/1/jobs?per_page=20')
+              assert jobs['total_count'] == len(QA_JOBS) and len(jobs['jobs']) == len(QA_JOBS)
+              assert {x['id']: x['name'] for x in jobs['jobs']} == QA_JOBS
+              for job in jobs['jobs']:
+                  assert job['run_id'] == QA_RUN and job['head_sha'] == SOURCE and job['run_attempt'] == 1
+                  assert job['status'] == 'completed' and job['conclusion'] == 'success'
+                  required_steps = {
+                      'windows-2025 prototype': (
+                          'Workspace tests',
+                          'Windows Drive consent and CurrentUser DPAPI preflight',
+                          'Owned-process cleanup and stdio',
+                          'Measure normal prototype startup, staged size and memory',
+                          'Windows native WebView2 Classroom visual and lifecycle fixture',
+                          'Fetch exact shipped Windows 1.0.1 and RC2',
+                          'Build and qualify exact Windows Candidate migration and rollback',
+                          'Transfer migrated Windows Candidate and exact test receipts, not a release asset',
+                      ),
+                      'Windows Candidate fresh installed lifecycle': (
+                          'Resolve the one immutable migration handoff in this exact run',
+                          'Verify migrated bytes and prove fresh no-args Windows lifecycle',
+                          'Upload one Windows Candidate tested in both independent phases',
+                      ),
+                      'Ubuntu 24.04 Candidate installed lifecycle': (
+                          'Install, launch, restart and remove the exact Ubuntu Candidate',
+                      ),
+                      'Exact 1.0.2 native qualification (not release authorization)': (
+                          'Reject failed, cancelled, or skipped required jobs',
+                          'Bind both Windows receipts to official handoff and normalize exact release inputs',
+                          'Prove the aggregator rejects incomplete or mismatched receipts',
+                          'Check evidence and exact bytes of both native packages',
+                      ),
+                  }.get(job['name'], ())
+                  for label in required_steps:
+                      matches = [s for s in job['steps'] if s['name'] == label]
+                      assert len(matches) == 1 and matches[0]['status'] == 'completed' and matches[0]['conclusion'] == 'success'
+              listed = get('/actions/runs/' + str(QA_RUN) + '/artifacts?per_page=100')
+              assert listed['total_count'] == len(listed['artifacts']) == len(QA_ARTIFACTS)
+              assert {x['id'] for x in listed['artifacts']} == set(QA_ARTIFACTS)
+              for meta in listed['artifacts']:
+                  assert meta['expired'] is False
+                  assert (meta['name'], meta['size_in_bytes'], meta['digest'], meta['expires_at']) == QA_ARTIFACTS[meta['id']]
+                  a = meta['workflow_run']
+                  assert a['id'] == QA_RUN and a['repository_id'] == a['head_repository_id'] == REPO_ID
+                  assert a['head_sha'] == SOURCE and a['head_branch'] == QA_BRANCH
+              meta = get('/actions/artifacts/' + str(ARCHIVE))
+              assert meta['id'] == ARCHIVE and meta['name'] == ARCHIVE_NAME and meta['expired'] is False
+              assert meta['size_in_bytes'] == ARCHIVE_SIZE and meta['digest'] == 'sha256:' + ARCHIVE_HASH
+              assert meta['expires_at'] == QA_ARTIFACTS[ARCHIVE][3]
+              assert meta['workflow_run']['id'] == QA_RUN and meta['workflow_run']['head_sha'] == SOURCE
+
+          def check_asset(asset):
+              name = asset['name']
+              size, digest = ASSETS[name]
+              assert isinstance(asset['id'], int) and asset['id'] > 0 and asset['state'] == 'uploaded'
+              assert asset['digest'] == 'sha256:' + digest and asset['size'] == size
+              return name
+
+          def verified_draft():
+              draft = get('/releases/' + DRAFT_ID)
+              assert draft['id'] == int(DRAFT_ID) and draft['tag_name'] == TAG and draft['name'] == DRAFT_TITLE
+              assert draft['draft'] is True and draft['prerelease'] is False and draft['published_at'] is None
+
+              assert draft['target_commitish'] == SOURCE
+              assert 'Live Google Drive was not tested.' in draft['body'], 'Draft must disclose the live Google limitation'
+              body = draft['body'].replace('\r\n', '\n').encode('utf8')
+              assert len(body) == BODY_LF_BYTES and hashlib.sha256(body).hexdigest() == BODY_LF_HASH
+              assert draft['upload_url'] == UPLOAD + '{?name,label}'
+              visible = get('/releases?per_page=50&page=1')
+              matches = [(x['id'], x['draft'], x['prerelease']) for x in visible if x['tag_name'] == TAG]
+              assert matches == [(int(DRAFT_ID), True, False)]
+              names = [check_asset(x) for x in draft['assets']]
+              assert len(names) == len(set(names))
+              return set(names)
+
+          def verify_receipt(receipt, platform, digest):
+              assert set(receipt) == {*PROOFS, 'platform', 'to', 'commit', 'mode', 'baselines',
+                                      'newBuild', 'sha256', 'directOverwrite' if platform == 'windows' else 'debVersion'}
+              assert receipt['platform'] == platform and receipt['to'] == VERSION
+              assert receipt['commit'] == SOURCE and receipt['sha256'] == digest
+              assert digest not in OLD_HASH[platform]
+              assert all(receipt[k] is True for k in PROOFS)
+              assert re.fullmatch(r'[0-9a-f]{64}', receipt['newBuild'])
+              assert set(receipt['baselines']) == {'1.0.1', '1.0.2-rc.2'}
+              builds = {receipt['newBuild']}
+              for version, digest in zip(('1.0.1', '1.0.2-rc.2'), OLD_HASH[platform], strict=True):
+                  baseline = receipt['baselines'][version]
+                  assert set(baseline) == {'sha256', 'build', 'rollback'}
+                  assert baseline['sha256'] == digest and baseline['rollback'] is True
+                  assert re.fullmatch(r'[0-9a-f]{64}', baseline['build']) and baseline['build'] not in builds
+                  builds.add(baseline['build'])
+              if platform == 'windows':
+                  assert receipt['mode'] == 'binary-only uninstall then same-state install'
+                  assert receipt['directOverwrite'] == 'refused exit 4'
+              else:
+                  assert receipt['mode'] == 'same-package apt upgrade no purge'
+                  assert receipt['debVersion'] == VERSION
+
+          def verified_files(archive, folder):
+              assert archive.stat().st_size == ARCHIVE_SIZE
+              with archive.open('rb') as stream:
+                  assert hashlib.file_digest(stream, 'sha256').hexdigest() == ARCHIVE_HASH
+              with zipfile.ZipFile(archive) as zipped:
+                  members = zipped.infolist()
+                  assert len(members) == 5 and {m.filename for m in members} == set(ASSETS) | RECEIPTS
+                  for item in members:
+                      assert not item.is_dir() and not (item.flag_bits & 1)
+                      assert stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG)
+                      if item.filename in ASSETS:
+                          assert item.file_size == ASSETS[item.filename][0]
+                      else:
+                          assert 0 < item.file_size <= 8192
+                  expected_list = ''.join(
+                      digest + '  ' + name + '\n' for name, (_size, digest) in ASSETS.items() if name != 'SHA256SUMS.txt'
+                  ).encode('ascii')
+                  assert zipped.read('SHA256SUMS.txt') == expected_list
+                  for platform, (name, (_size, digest)) in zip(('windows', 'ubuntu'), ASSETS.items()):
+                      receipt_name = platform + '-upgrade.json'
+                      blob = zipped.read(receipt_name)
+                      received = hashlib.sha256(blob).hexdigest()
+                      expected = RECEIPT_HASH[receipt_name]
+                      # Full ZIP bytes are already pinned to GitHub's independently
+                      # verified exact archive. An optional additional receipt pin
+                      # is enforceable if it was obtained from those same bytes.
+                      assert expected == 'from_pinned_archive' or received == expected
+                      verify_receipt(json.loads(blob), platform, digest)
+                      print('Verified retained receipt SHA-256 ' + received + '  ' + receipt_name, flush=True)
+                  # No zip extraction to filesystem paths from the archive. Only the three exact names.
+                  for name, (size, digest) in ASSETS.items():
+                      hashed = hashlib.sha256()
+                      n = 0
+                      with zipped.open(name) as reader, (folder / name).open('xb') as writer:
+                          while chunk := reader.read(1024 * 1024):
+                              n += len(chunk)
+                              assert n <= size
+                              writer.write(chunk)
+                              hashed.update(chunk)
+                      assert n == size and hashed.hexdigest() == digest
+
+          def upload_one(folder, name):
+              size, digest = ASSETS[name]
+              data = (folder / name).read_bytes()
+              assert len(data) == size and hashlib.sha256(data).hexdigest() == digest
+              headers = {**HEADERS, 'Content-Type': 'text/plain' if name == 'SHA256SUMS.txt' else 'application/octet-stream'}
+              req = urllib.request.Request(UPLOAD + '?' + urllib.parse.urlencode({'name': name}), data=data, headers=headers, method='POST')
+              req.add_unredirected_header('Authorization', 'Bearer ' + os.environ['GH_TOKEN'])
+              with http.open(req, timeout=150) as response:
+                  assert response.status == 201
+                  asset = json.loads(response.read(100_001))
+              assert check_asset(asset) == name
+              print('::notice title=Verified draft asset::' + digest + '  ' + name, flush=True)
+
+          def stage():
+              verify_origin()
+              preserve_refs()
+              existing = verified_draft()
+              assert not existing, 'Expected the authorized empty draft; no recovery or overwrite in this workflow'
+              verify_qa()
+              print('Verified the existing draft, V9 commit, six native jobs and seven exact artifact metadata records.', flush=True)
+              with tempfile.TemporaryDirectory(prefix='tesseract-draft-assets-') as tmp:
+                  root = pathlib.Path(tmp)
+                  archive = root / 'source.zip'
+                  # Official GitHub CLI follows the short-lived signed Actions download redirect.
+                  # Its token is scoped to this job; no user secret or connector token is used.
+                  with archive.open('xb') as out:
+                      subprocess.run(['gh', 'api', '--hostname', 'github.com', '--method', 'GET',
+                                      'repos/' + REPO + '/actions/artifacts/' + str(ARCHIVE) + '/zip'],
+                                     stdout=out, check=True, timeout=160)
+                  verified_files(archive, root)
+                  print('Verified archive SHA-256, both upgrade receipts, and all three exact file bytes.', flush=True)
+                  try:
+                      for name in ASSETS:
+                          preserve_refs()
+                          assert verified_draft() == existing, 'Draft changed while staging'
+                          upload_one(root, name)
+                          existing = existing | {name}
+                      assert verified_draft() == set(ASSETS)
+                  except Exception:
+                      print('Stopped without retry or overwrite. Inspect this unpublished draft for partial attachment.', flush=True)
+                      raise
+              preserve_refs()
+              print('The existing 1.0.2 release remains an unpublished draft with exactly three verified assets. No live Google qualification, publication, or tag operation.', flush=True)
+
+          if __name__ == '__main__':
+              stage()
+          PY_STAGE
