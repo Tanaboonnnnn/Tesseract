@@ -6,10 +6,39 @@ import * as fs from 'node:fs/promises';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 
 const pin='e88e38e4c77f91ced04751760a09fcb0b5fa51d8';
 const repo=path.resolve(import.meta.dirname,'../../../..');
 const win=process.platform==='win32';
+
+// The current checkout uses these reviewed non-lifecycle commands. The
+// comparator runs neither command and serves only the pinned RC3 source.
+const approvedCommands = {
+  "build:server": "node scripts/build-server.mjs",
+  test: "node --test scripts/setup-data.test.ts scripts/drive-build.test.ts && npm run test --workspaces --if-present",
+};
+export function assertLegacyDependencyInputs(pinnedManifest, currentManifest, pinnedLock, currentLock) {
+  assert(Buffer.isBuffer(pinnedLock) && Buffer.isBuffer(currentLock) && pinnedLock.equals(currentLock),
+    "Legacy comparator requires the exact pinned lockfile");
+  const read = bytes => {
+    const manifest = JSON.parse(bytes);
+    assert(manifest && typeof manifest === "object" && !Array.isArray(manifest) &&
+      manifest.scripts && typeof manifest.scripts === "object" && !Array.isArray(manifest.scripts),
+      "Missing dependency manifest contract");
+    return manifest;
+  };
+  const pinned = read(pinnedManifest), current = read(currentManifest);
+  for (const [key, change] of Object.entries(approvedCommands)) {
+    const original = pinned.scripts[key], actual = current.scripts[key];
+    assert(typeof original === "string" && (actual === original || actual === change),
+      "Legacy comparator found an unreviewed build or test command");
+    current.scripts[key] = original;
+  }
+  // Preserve every other input, including workspaces, dependencies, overrides,
+  // package-manager settings and install lifecycle hooks.
+  assert(isDeepStrictEqual(pinned, current), "Legacy comparator dependency or lifecycle inputs differ");
+}
 
 export async function buildLegacyProbe(root) {
   // The tag is pinned by commit, so a moved tag cannot silently change the baseline.
@@ -24,7 +53,13 @@ export async function buildLegacyProbe(root) {
   // RC3 must run RC3's own workspace sources, including core. The current
   // candidate is expected to change them. Reuse only third-party packages
   // from npm ci against an identical lockfile; never reuse an @tesseract link.
-  execFileSync('git',['diff','--exit-code',pin,'--','app/package.json','app/package-lock.json'],{cwd:repo});
+  const [pinnedManifest, currentManifest, pinnedLock, currentLock] = await Promise.all([
+    fs.readFile(path.join(cwd, "package.json")),
+    fs.readFile(path.join(repo, "app", "package.json")),
+    fs.readFile(path.join(cwd, "package-lock.json")),
+    fs.readFile(path.join(repo, "app", "package-lock.json")),
+  ]);
+  assertLegacyDependencyInputs(pinnedManifest, currentManifest, pinnedLock, currentLock);
   const installed=await fs.realpath(path.join(repo,'app','node_modules'));
   const modules=path.join(cwd,'node_modules'), scope=path.join(modules,'@tesseract');
   await fs.mkdir(scope,{recursive:true});

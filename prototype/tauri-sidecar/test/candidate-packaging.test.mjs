@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import test from 'node:test';
 import { candidateNativeShellEnv } from './desktop/candidate-native-shell-env.mjs';
 import { patchCandidateTemplate } from '../candidate-template.mjs';
+import { assertLegacyDependencyInputs } from './migration/legacy-rc3.mjs';
 
 test('candidate has a distinct per-user Windows identity, no updater, and no silent downgrade', async () => {
   const read = async name => JSON.parse(await fs.readFile(new URL('../src-tauri/tauri.' + name + '.conf.json', import.meta.url), 'utf8'));
@@ -41,4 +42,35 @@ test('Candidate outer shell preserves only the native known-folder environment',
     USERPROFILE: 'native-user', LOCALAPPDATA: 'native-local', APPDATA: 'native-roaming' });
   assert.equal(fixture.USERPROFILE, 'fixture-user');
   assert.throws(() => candidateNativeShellEnv(fixture, { ...native, USERPROFILE: '' }), /missing USERPROFILE/);
+});
+
+test('legacy dependency guard allows only pin-matching or approved build and test commands', () => {
+  const pinned = {
+    name: 'tesseract', private: true, workspaces: ['packages/*', 'apps/*'],
+    scripts: { 'build:server': 'original build', test: 'original test', preinstall: 'unchanged hook' },
+    devDependencies: { esbuild: '^0.28.2' },
+  };
+  const approved = structuredClone(pinned);
+  approved.scripts['build:server'] = "node scripts/build-server.mjs";
+  approved.scripts.test = "node --test scripts/setup-data.test.ts scripts/drive-build.test.ts && npm run test --workspaces --if-present";
+  const lock = Buffer.from('unchanged synthetic lockfile bytes\n');
+  const check = (manifest, nextLock = lock) => assertLegacyDependencyInputs(
+    JSON.stringify(pinned), JSON.stringify(manifest), lock, nextLock,
+  );
+  check(pinned);
+  check(approved);
+  for (const mutate of [
+    p => { p.devDependencies.esbuild = '^0.29.0'; },
+    p => { p.workspaces.push('different/*'); },
+    p => { p.scripts.preinstall = 'changed hook'; },
+    p => { p.scripts.install = 'new hook'; },
+    p => { p.scripts['build:server'] = 'unreviewed build'; },
+    p => { p.scripts.test = 'unreviewed test'; },
+    p => { delete p.scripts.test; },
+  ]) {
+    const changed = structuredClone(approved);
+    mutate(changed);
+    assert.throws(() => check(changed));
+  }
+  assert.throws(() => check(approved, Buffer.from('changed lockfile\n')), /lockfile/);
 });

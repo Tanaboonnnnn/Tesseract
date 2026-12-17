@@ -111,6 +111,46 @@ try {
   for(const d of [env.LOCALAPPDATA,env.APPDATA])await fs.mkdir(d);
   let linkRecorderReady=false;
   let linkEvents=[];
+  const contextChanging = error => /Execution context was destroyed|Cannot find (?:default execution )?context|Inspected target navigated/i.test(error.message);
+  async function waitCommitted(label, href) {
+    let observed = 'no execution context';
+    await until('committed owned WebView2 document: '+label, async () => {
+      try {
+        const page = await cdp.execute(expected => ({
+          exact: location.href===expected && document.location.href===expected,
+          ready: document.readyState,
+          hasRoot: !!document.getElementById('root'),
+        }), href);
+        observed = 'exact='+page.exact+' state='+page.ready+' root='+page.hasRoot;
+        return page.exact && page.ready==='complete' && page.hasRoot;
+      } catch (e) {
+        if(contextChanging(e))return false;
+        throw e;
+      }
+    },20000).catch(e=>{throw Error(e.message+'; renderer='+observed,{cause:e});});
+  }
+  async function navigateOwned(label, href) {
+    const target = new URL(href);
+    assert(target.origin===origin && !target.username && !target.password, 'Only owned application navigation');
+    console.log('WebView2 fixture navigation: '+label);
+    let scheduled;
+    try {
+      // Return the evaluation response before Chromium replaces its execution
+      // context. The real navigation is proved independently below, not by ACK.
+      scheduled = await cdp.execute((destination, sameOrigin) => {
+        if(location.origin!==sameOrigin || location.href===destination)return false;
+        setTimeout(()=>location.assign(destination),50);
+        return true;
+      },target.href,origin);
+    } catch(e) {
+      // An ACK can disappear during document replacement. A real committed
+      // document is still mandatory, even when the command receipt is missing.
+      if(!contextChanging(e) && e.message!=='CDP timed out: Runtime.evaluate')throw e;
+      console.log('WebView2 fixture navigation ACK unavailable: '+label);
+    }
+    if(scheduled!==undefined)assert.equal(scheduled,true,'Navigation did not start from the owned document: '+label);
+    await waitCommitted(label,target.href);
+  }
   async function launch() {
     log=''; linkRecorderReady=false; linkEvents=[];
     const child=spawn(exe,['--data',data,'--profile-dir',profile,'--port',String(appPort),'--opacity','90','--qa-webview-port',String(debugPort)],{cwd:scratch,env,stdio:['ignore','ignore','pipe']});
@@ -139,24 +179,11 @@ try {
     assert.equal(ws.protocol,'ws:');assert(['127.0.0.1','localhost'].includes(ws.hostname));assert.equal(ws.port,String(debugPort));
     assert.equal(ws.username+ws.password+ws.search+ws.hash,'');assert(ws.pathname.startsWith('/devtools/page/'));
     ws.hostname='127.0.0.1';cdp=await connectCdp(ws.href);
-    // Target discovery reports the requested URL before the renderer necessarily
-    // replaces its initial about:blank document. Check the live JS origin first.
-    const committed=await cdp.call('Page.navigate',{url:origin+'/'});
-    assert(!committed.errorText,committed.errorText);
-    let observed='no execution context';
-    await until('verified app document in leased WebView2',async()=>{
-      try {
-        const page=await cdp.execute(expected=>{
-          const same=location.origin===expected && document.location.origin===expected;
-          return {same,ready:document.readyState,protocol:location.protocol,hasRoot:!!document.getElementById('root')};
-        },origin);
-        observed=page.protocol+' '+page.ready+' root='+page.hasRoot;
-        return page.same&&page.ready==='complete'&&page.hasRoot;
-      } catch(e) {
-        if(/context|navigat/i.test(e.message))return false;
-        throw e;
-      }
-    },20000).catch(e=>{throw Error(e.message+'; renderer='+observed,{cause:e});});
+    // Tauri already issued its initial navigation. Target discovery can show
+    // the requested URL before the new renderer document commits; don't force
+    // a second navigation into that pending load.
+    console.log('WebView2 fixture navigation: initial Home');
+    await waitCommitted('initial Home',origin+'/');
     const identity=await cdp.execute(async expected=>{
       if(location.origin!==expected)throw Error('Lost the owned app document');
       const r=await fetch(expected+'/api/session',{redirect:'error',signal:AbortSignal.timeout(3000)});
@@ -171,11 +198,7 @@ try {
   const getContinue=()=>cdp.execute(()=>document.querySelector('[aria-label="Continue learning"] a')?.getAttribute('href'));
   const first=await launch();
   await setFieldbook();
-  const nav=await cdp.call('Page.navigate',{url:origin+coursePath});assert(!nav.errorText,nav.errorText);
-  await until('lesson document',async()=>{
-    try{return await cdp.execute(url=>location.href===url&&document.readyState==='complete',origin+coursePath);}
-    catch(e){if(/context|navigat/i.test(e.message))return false;throw e;}
-  });
+  await navigateOwned('open Classroom lesson',origin+coursePath);
   const result=await probeClassroom(cdp.execute);
   await until('active lesson written to desktop workspace', async () => {
     const saved=await json(origin+'/api/classroom/resume');
@@ -216,12 +239,12 @@ try {
   // Refresh after setting only the layout. The new WebView profile receives no legacy resume key.
   assert.equal(await cdp.execute(()=>localStorage.getItem('tesseract:fieldbook:last-lesson')),null);
   await setFieldbook();
-  const reloaded=await cdp.call('Page.navigate',{url:origin+'/?restart=1'});assert(!reloaded.errorText,reloaded.errorText);
+  await navigateOwned('Home after native restart',origin+'/?restart=1');
   const readContinue=async()=>{try{return await getContinue();}catch(e){if(/context|navigat/i.test(e.message))return null;throw e;}};
   await until('Continue links to older course second chapter after native restart',async()=>await readContinue()===coursePath);
   // Replace only the synthetic resume pointer with one to a deleted lesson, then reopen Home.
   await fs.writeFile(path.join(data,'.fieldbook-resume.json'),JSON.stringify({course:olderCourseId,lesson:'deleted-fixture-lesson'}));
-  const stale=await cdp.call('Page.navigate',{url:origin+'/?restart=2'});assert(!stale.errorText,stale.errorText);
+  await navigateOwned('Home after stale resume',origin+'/?restart=2');
   await until('stale resume selects a valid newer published course',async()=>await readContinue()==='/learning/classroom/'+newerCourseId);
   cdp.close();cdp=null;
   assert(current.kill('SIGKILL'),'cannot crash owned shell');
