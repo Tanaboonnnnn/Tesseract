@@ -15,7 +15,7 @@ jobs:
       github.repository_id == '1471748703' &&
       github.event_name == 'push' && github.run_attempt == '1' &&
       github.ref == 'refs/heads/qa/tesseract-drive-1.0.3-native' &&
-      github.event.before == '41504601d1f42b0c5f731d1f6151045c6edd715a' &&
+      github.event.before == '7de8ff1ac858b40522f37772248ecae9c9a35e34' &&
       github.event.after == github.sha &&
       github.event.created == false && github.event.deleted == false && github.event.forced == false
     runs-on: ${{ matrix.os }}
@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
         with:
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
         with:
@@ -41,17 +41,20 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          previous='7de8ff1ac858b40522f37772248ecae9c9a35e34'
           old='41504601d1f42b0c5f731d1f6151045c6edd715a'
           first='89b44533e4e86a0fd5f3fb6d112512c55d811eb2'
           released='d3e05b2896c6a161dc73b32fa5923ca8195ff50b'
           workflow='.github/workflows/tesseract-drive-103-native-qualification.yml'
-          test "$(git show -s --format=%P HEAD)" = "$old"
+          test "$(git show -s --format=%P HEAD)" = "$previous"
+          test "$(git show -s --format=%P "$previous")" = "$old"
+          test "$(git diff --name-only "$previous" HEAD)" = "$workflow"
           test "$(git show -s --format=%P "$old")" = "$first"
           test "$(git show -s --format=%P "$first")" = "$released"
           {
             printf '%s\n' "$workflow" 'prototype/tauri-sidecar/test/desktop/windows-drive-v103-qualification.ps1' 'qa/tesseract-drive-1.0.3-native/source.sha256'
           } | sort > "$RUNNER_TEMP/expected-drive-qualification-harness.lst"
-          git diff --name-only "$old" HEAD | sort > "$RUNNER_TEMP/observed-drive-qualification-harness.lst"
+          git diff --name-only "$old" "$previous" | sort > "$RUNNER_TEMP/observed-drive-qualification-harness.lst"
           cmp -- "$RUNNER_TEMP/expected-drive-qualification-harness.lst" "$RUNNER_TEMP/observed-drive-qualification-harness.lst"
           manifest=qa/tesseract-drive-1.0.3-native/source.sha256
           printf '%s  %s\n' '6df2478ffaf58337864751bdf9a33c0e6f39283f2f009dea228445379673d18f' "$manifest" | sha256sum --strict -c -
@@ -84,7 +87,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node node_modules/vitest/vitest.mjs run --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/tess-native-tests.json"             packages/core/test/drive-windows-workspace-path.test.ts packages/core/test/drive-apply.test.ts             packages/core/test/drive-snapshot.test.ts apps/server/test/drive-sync.test.ts
+          # Serial suites avoid simultaneous filesystem contention on hosted Windows.
+          # Keep a finite timeout for each assertion; qualification still has its job ceiling.
+          node node_modules/vitest/vitest.mjs run --no-file-parallelism --maxWorkers=1 --testTimeout=20000 --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/tess-native-tests.json"             packages/core/test/drive-windows-workspace-path.test.ts packages/core/test/drive-apply.test.ts             packages/core/test/drive-snapshot.test.ts apps/server/test/drive-sync.test.ts
           node --input-type=module - "$RUNNER_TEMP/tess-native-tests.json" <<'JS_QA'
           import assert from 'node:assert/strict';
           import {readFileSync} from 'node:fs';
