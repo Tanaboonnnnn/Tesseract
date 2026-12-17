@@ -15,6 +15,7 @@ const GATE: &str = ".workspace-gate-v1";
 const CONTROL: &str = "Tesseract Desktop Candidate Data";
 const MAGIC: &[u8; 27] = b"TESSERACT-WORKSPACE-GATE/1\n";
 const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+const READ_FILE_DATA_OR_LIST_DIRECTORY: u32 = 0x0000_0001;
 const READ_CONTROL: u32 = 0x0002_0000;
 const FILE_SHARE_READ: u32 = 0x0001;
 const FILE_SHARE_WRITE: u32 = 0x0002;
@@ -223,7 +224,10 @@ fn same_spelling(a: &Path, b: &Path) -> bool {
     order == 2
 }
 fn bind_directory(p: &Path, hw: bool) -> Result<File, GateError> {
-    let f = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES | if hw { READ_CONTROL } else { 0 })
+    // Attribute-only opens do not establish sharing against a rename.
+    // FILE_LIST_DIRECTORY (read-only) plus deny-delete pins the actual
+    // namespace entry; ACL checks still use READ_CONTROL when needed.
+    let f = OpenOptions::new().access_mode(READ_FILE_DATA_OR_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | if hw { READ_CONTROL } else { 0 })
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(p).map_err(|_| GateError::UnsafeControl)?;

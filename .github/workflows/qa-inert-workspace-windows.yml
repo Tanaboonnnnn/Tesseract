@@ -18,7 +18,7 @@ jobs:
       github.event.created == false &&
       github.event.deleted == false &&
       github.event.forced == false &&
-      github.event.before == 'cd6067b53375005dcf259490d2b1278a6bcb3a59' &&
+      github.event.before == 'e03386630954e7edf3d675bc2a13184798c8e76c' &&
       github.event.after == github.sha
     runs-on: windows-2025
     timeout-minutes: 8
@@ -39,11 +39,11 @@ jobs:
           git -c core.autocrlf=false checkout --quiet --detach FETCH_HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Checked-out object ID differs' }
-          $parent = 'cd6067b53375005dcf259490d2b1278a6bcb3a59'
+          $parent = 'e03386630954e7edf3d675bc2a13184798c8e76c'
           if ((git rev-list --parents -n 1 HEAD) -cne ($env:GITHUB_SHA + ' ' + $parent)) {
             throw 'QA commit does not have exactly the reviewed parent'
           }
-          if ((git show -s --format=%T $parent) -cne 'fa6c6287064512c62e1f26c51e025ae945529d27') {
+          if ((git show -s --format=%T $parent) -cne 'cb045532abb2286215582d72b6c588abf542af6f') {
             throw 'Base tree changed'
           }
           $changed = @(git diff --no-ext-diff --no-renames --name-status $parent HEAD)
@@ -56,14 +56,19 @@ jobs:
             'qa-native-workspace-20261217/workspace_drain.rs' = '4f0684d64bf90dd83d77983522c5d486c1d93c49dcd6b02564b59f444c290dc7'
             'qa-native-workspace-20261217/workspace_drain_tests.rs' = 'b20eb536b8dea895a2bb3ef4d311b2fc2c2872aedc890f8eb9feac5bce8d23fd'
             'qa-native-workspace-20261217/workspace_drain_windows.rs' = '69680b5d847722469f9e2373921aa9350fa5c084cd83e2817fbf23bb5cbd172e'
-            'qa-native-workspace-20261217/workspace_gate.rs' = '250230423925e85b3ad2a3dea3c9f1cb4a9728bb3e996373d1f087393a6de7c3'
-            'qa-native-workspace-20261217/workspace_gate_tests.rs' = 'f388ed22bf80181c09855f5533de394d9ffa6ecea938450e3aae1c5af340a5ad'
-            'qa-native-workspace-20261217/workspace_native_location.rs' = 'da084f2c1ea3ab8b1629c86b77d6f7a95d898c168aa880350fc8708e71554aa3'
+            'qa-native-workspace-20261217/workspace_gate.rs' = '3573a6b379c4d5dbc2d259bf60176b8e6c5b9ac346878917abee9184fe39d0f5'
+            'qa-native-workspace-20261217/workspace_gate_tests.rs' = '42880f78813bef251774747b4b15d3baabd0160d9723d464dee409cb7faab52e'
+            'qa-native-workspace-20261217/workspace_native_location.rs' = '9c924f647ea489d25ca56b1f9a46da9cfadffdef5d5776d7996f401a68010559'
           }
-          $expected = @('.github/workflows/qa-inert-workspace-windows.yml') + @($sourceHashes.Keys)
-          $added = @($expected | ForEach-Object { 'A' + [char]9 + $_ })
-          if (Compare-Object -ReferenceObject $added -DifferenceObject $changed -CaseSensitive) {
-            throw 'QA commit changed something other than its ten newly introduced files'
+          $expected = @(
+            '.github/workflows/qa-inert-workspace-windows.yml',
+            'qa-native-workspace-20261217/workspace_gate.rs',
+            'qa-native-workspace-20261217/workspace_gate_tests.rs',
+            'qa-native-workspace-20261217/workspace_native_location.rs'
+          )
+          $modified = @($expected | ForEach-Object { 'M' + [char]9 + $_ })
+          if (Compare-Object -ReferenceObject $modified -DifferenceObject $changed -CaseSensitive) {
+            throw 'QA recovery changed something outside the four sealed files'
           }
           foreach ($source in $sourceHashes.GetEnumerator()) {
             $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $source.Key).Hash.ToLowerInvariant()
@@ -92,10 +97,12 @@ jobs:
           $testExit = $LASTEXITCODE
           $lines | Write-Output
           if ($testExit -ne 0) { exit $testExit }
-          $counts = @($lines -cmatch '^running 28 tests$')
-          $summary = @($lines -cmatch '^test result: ok\. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9.]+s$')
+          $counts = @($lines -cmatch '^running 29 tests$')
+          $summary = @($lines -cmatch '^test result: ok\. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9.]+s$')
           $crossProcess = @($lines -cmatch '^test workspace_gate::tests::two_independent_processes_hold_shared_lease_until_each_owned_child_exits \.\.\. ok$')
-          if ($counts.Count -ne 1 -or $summary.Count -ne 1 -or $crossProcess.Count -ne 1) {
-            throw 'Expected exact 28 passes and the real two-child fixture result'
+          $pin = @($lines -cmatch '^test workspace_gate::tests::test_medium_must_pin_exact_real_ntfs_volume_and_control_acl \.\.\. ok$')
+          $badFrame = @($lines -cmatch '^test workspace_gate::tests::child_readiness_rejects_wrong_pid_prefix_or_unframed_data \.\.\. ok$')
+          if ($counts.Count -ne 1 -or $summary.Count -ne 1 -or $crossProcess.Count -ne 1 -or $pin.Count -ne 1 -or $badFrame.Count -ne 1) {
+            throw 'Expected exact 29 passes, NTFS rename pin, negative handshake and real two-child fixture'
           }
-          Write-Output 'Exact 28 passed: two independently spawned children completed pipe lease handshakes and verified parent lock exclusion.'
+          Write-Output 'Exact 29 passed: two independently spawned children completed pipe lease handshakes and verified parent lock exclusion.'

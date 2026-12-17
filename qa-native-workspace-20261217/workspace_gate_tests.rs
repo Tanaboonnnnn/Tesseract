@@ -156,8 +156,12 @@ fn test_medium_must_pin_exact_real_ntfs_volume_and_control_acl() {
     let a = attrs(&descriptor);
     assert_ne!(unsafe { CreateDirectoryW(utf16(&leaf).as_ptr(), &a) }, 0);
     let child = protect_exact_child(&parent, ".workspace-location-v1").expect("exact private ACL");
-    assert!(fs::rename(&leaf,f.control.join("renamed")).is_err());
+    let renamed = f.control.join("renamed");
+    assert!(fs::rename(&leaf, &renamed).is_err(), "held data-access pin must reject rename");
+    assert!(leaf.is_dir() && !renamed.exists(), "failed rename must not alter fixture namespace");
     drop(child);
+    fs::rename(&leaf, &renamed).expect("rename must work after the pin, not fail for unrelated reasons");
+    assert!(renamed.is_dir() && !leaf.exists());
     let public = f.control.join("public");
     let descriptor = fixture_dacl(true, true);
     let a = attrs(&descriptor);
@@ -266,6 +270,19 @@ fn missing_unsafe_version_and_broader_acl_fail_without_creating_or_editing_any_g
 // GUI/stdio qualification and runs only when this test executable self-spawns.
 const FIXTURE_CONTROL: &str = "TESSERACT_TEST_LEASE_CONTROL_V1";
 const FIXTURE_SENTINEL: &str = "tesseract-test-leased-v1";
+fn is_fixture_ready(line: &str, expected_pid: u32) -> bool {
+    line == format!("{FIXTURE_SENTINEL}:{expected_pid}")
+}
+
+#[test]
+fn child_readiness_rejects_wrong_pid_prefix_or_unframed_data() {
+    assert!(is_fixture_ready("tesseract-test-leased-v1:39481",39481));
+    for wrong in ["tesseract-test-leased-v1", "tesseract-test-leased-v1:39482",
+                  "test child ... tesseract-test-leased-v1:39481", "tesseract-test-leased-v1:39481 ",
+                  ""] {
+        assert!(!is_fixture_ready(wrong,39481));
+    }
+}
 const FIXTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[test]
@@ -283,7 +300,9 @@ fn workspace_lease_fixture_child() {
     let lease = gate.try_acquire(GateMode::Shared).expect("child shared fixture lock");
     drop(gate);
     drop(pin);
-    println!("{FIXTURE_SENTINEL}");
+    // Serial libtest's pretty formatter writes its test name without a
+    // newline. Delimit the exact frame independently of that output.
+    println!("\n{FIXTURE_SENTINEL}:{}", std::process::id());
     std::io::stdout().flush().unwrap();
     let mut input = [0u8; 1];
     std::io::stdin().lock().read_exact(&mut input).unwrap();
@@ -313,12 +332,13 @@ impl LeaseFixtureChild {
             .env(FIXTURE_CONTROL, control)
             .stdin(Stdio::piped()).stdout(Stdio::piped())
             .spawn().expect("spawn only this owned test binary"));
+        let expected_pid = child.0.id();
         let output = child.0.stdout.take().unwrap();
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in std::io::BufReader::new(output).lines() {
                 match line {
-                    Ok(line) if line.trim() == FIXTURE_SENTINEL => {
+                    Ok(line) if is_fixture_ready(&line, expected_pid) => {
                         let _ = send.send(());
                     }
                     Ok(_) => {}
@@ -326,7 +346,10 @@ impl LeaseFixtureChild {
                 }
             }
         });
-        receive.recv_timeout(FIXTURE_TIMEOUT).expect("owned child confirmed shared lock");
+        if let Err(error) = receive.recv_timeout(FIXTURE_TIMEOUT) {
+            panic!("owned child {expected_pid} gave no lock acknowledgement: {error:?}; exit={:?}", child.0.try_wait());
+        }
+        assert!(child.0.try_wait().unwrap().is_none(), "child must still hold the acknowledged lock");
         child
     }
     fn release(mut self) {
@@ -352,6 +375,7 @@ fn two_independent_processes_hold_shared_lease_until_each_owned_child_exits() {
     let maintenance = f.bind().unwrap();
     let gui_like = LeaseFixtureChild::start(&f.control);
     let stdio_like = LeaseFixtureChild::start(&f.control);
+    assert_ne!(gui_like.0.id(), stdio_like.0.id(), "two distinct live child processes required");
     assert!(matches!(maintenance.try_acquire(GateMode::Exclusive), Err(GateError::Busy)));
     gui_like.release();
     assert!(matches!(maintenance.try_acquire(GateMode::Exclusive), Err(GateError::Busy)));

@@ -262,7 +262,7 @@ impl ProtectedControl {
 
     pub(super) fn open_writer_file(&self, which: WriterFile) -> Result<(File,FileId), GateError> {
         use super::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-                    FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL};
+                    FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, READ_FILE_DATA_OR_LIST_DIRECTORY};
         use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
         let current = pin_local_dir(&self.control.path)?;
         if current.identity != self.control.identity
@@ -274,7 +274,9 @@ impl ProtectedControl {
         let name = match which {
             WriterFile::Enrollment => { options.read(true).share_mode(FILE_SHARE_READ); ".writer-enrollment-v2" }
             WriterFile::JournalPin => {
-                options.access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+                // FILE_READ_DATA makes the no-delete share apply throughout
+                // the journal lifetime, including between writer transactions.
+                options.access_mode(READ_FILE_DATA_OR_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL)
                     .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
                 journal
             }
