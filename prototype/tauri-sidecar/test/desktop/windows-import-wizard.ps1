@@ -121,16 +121,103 @@ function Activate-Window($handle){
  [TessFixtureInput]::SetForegroundWindow($handle)|Out-Null
  Wait-For 'owned focus' {([TessFixtureInput]::GetForegroundWindow() -eq $handle)} 4|Out-Null
 }
-function Keys([string]$s){[Windows.Forms.SendKeys]::SendWait($s);Start-Sleep -Milliseconds 160}
-function Paste-Path([string]$s){
- [Windows.Forms.Clipboard]::SetText($s);Keys '^v'
+function Owned-PathEditor {
+  if(!([TessFixtureInput]::IsProcessWindow($h,$OwnedPid))){throw 'Owned setup window identity changed before paste'}
+  $named=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Or enter its full local path')
+  $edit=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)
+  $test=[Windows.Automation.AndCondition]::new($named,$edit)
+  $fields=$window.FindAll([Windows.Automation.TreeScope]::Descendants,$test)
+  if($fields.Count -gt 1){throw 'More than one owned native folder edit'}
+  if($fields.Count -ne 1){return $null}
+  $field=$fields[0]
+  if(!$field.Current.IsEnabled -or $field.Current.IsOffscreen -or !$field.Current.IsKeyboardFocusable){return $null}
+  $value=$null
+  if(!$field.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$value) -or $value.Current.IsReadOnly){return $null}
+  return $field
+}
+function Focused-PathEditor {
+  $field=Owned-PathEditor
+  if(!$field -or [TessFixtureInput]::GetForegroundWindow() -ne $h){return $null}
+  $focus=[Windows.Automation.AutomationElement]::FocusedElement
+  if(!$focus -or !([Windows.Automation.Automation]::Compare($field,$focus))){return $null}
+  if(!([TessFixtureInput]::IsProcessWindow($h,$OwnedPid))){throw 'Owned setup window identity changed before paste'}
+  if([TessFixtureInput]::GetForegroundWindow() -ne $h){return $null}
+  return $field
+}
+function Exact-PathText([string]$expected) {
+  $field=Owned-PathEditor
+  if(!$field -or [TessFixtureInput]::GetForegroundWindow() -ne $h){return $false}
+  $value=$null
+  if(!$field.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$value)){return $false}
+  return [string]::Equals($value.Current.Value,$expected,[StringComparison]::Ordinal)
+}
+function Observe-Paste([Diagnostics.Stopwatch]$total,[int]$milliseconds,[scriptblock]$probe) {
+  $clock=[Diagnostics.Stopwatch]::StartNew()
+  while($clock.ElapsedMilliseconds -lt $milliseconds -and $total.ElapsedMilliseconds -lt 14000){
+    try{$value=& $probe;if($value){return $value}}
+    catch [System.Windows.Automation.ElementNotAvailableException] {}
+    Start-Sleep -Milliseconds 100
+  }
+  return $null
 }
 function Type-Preview([string]$s){
- Activate-Window $h
- $field=Find-Ctrl 'Or enter its full local path' ([Windows.Automation.ControlType]::Edit);$field.SetFocus();Keys '^a';Paste-Path $s
- $value=$field.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
- if($value -cne $s){throw 'Pasted folder did not reach the native textbox'}
- Click-Ctrl 'Preview folder'
+  if([string]::IsNullOrEmpty($s)){throw 'Missing synthetic paste fixture'}
+  $clock=[Diagnostics.Stopwatch]::StartNew()
+  $unicode=[Windows.Forms.TextDataFormat]::UnicodeText
+  # One bounded retry may reacquire the same owned edit. Never set its value
+  # through UIA; the test must see empty, then the real Unicode keyboard paste.
+  # Both attempts share a 14-second observation budget per input.
+  for($attempt=1;$attempt -le 2 -and $clock.ElapsedMilliseconds -lt 14000;$attempt++){
+    $trace=[ordered]@{attempt=$attempt;phase='foreground';focused=$false;empty=$false;clipboard=$false;pasteSent=$false;exact=$false}
+    $confirmed=$false
+    try{
+      if(!([TessFixtureInput]::IsProcessWindow($h,$OwnedPid))){throw 'Owned setup window identity changed before paste'}
+      [TessFixtureInput]::SetForegroundWindow($h)|Out-Null
+      if(!(Observe-Paste $clock 1800 {([TessFixtureInput]::GetForegroundWindow() -eq $h)})){continue}
+      $trace.phase='find-edit'
+      $field=Observe-Paste $clock 1800 {Owned-PathEditor}
+      if(!$field){continue}
+      $trace.phase='edit-focus'
+      $field.SetFocus()
+      $trace.focused=[bool](Observe-Paste $clock 1800 {Focused-PathEditor})
+      if(!$trace.focused -or !(Focused-PathEditor)){continue}
+      $trace.phase='select'
+      [Windows.Forms.SendKeys]::SendWait('^a')
+      if(!(Focused-PathEditor)){continue}
+      $trace.phase='clear'
+      [Windows.Forms.SendKeys]::SendWait('{DELETE}')
+      $trace.empty=[bool](Observe-Paste $clock 2200 {Exact-PathText ''})
+      if(!$trace.empty){continue}
+      $trace.phase='clipboard'
+      try{
+        [Windows.Forms.Clipboard]::SetText($s,$unicode)
+        $trace.clipboard=[bool](Observe-Paste $clock 900 {
+          try{return [string]::Equals([Windows.Forms.Clipboard]::GetText($unicode),$s,[StringComparison]::Ordinal)}
+          catch [System.Runtime.InteropServices.ExternalException]{return $false}
+        })
+      }catch [System.Runtime.InteropServices.ExternalException]{continue}
+      if(!$trace.clipboard){continue}
+      $trace.phase='paste-focus'
+      if(!(Exact-PathText '') -or !(Focused-PathEditor)){continue}
+      $trace.phase='real-paste'
+      [Windows.Forms.SendKeys]::SendWait('^v')
+      $trace.pasteSent=$true
+      $trace.phase='observe-exact'
+      $trace.exact=[bool](Observe-Paste $clock 3200 {Exact-PathText $s})
+      $confirmed=$trace.exact -and (Exact-PathText $s)
+    }catch [System.Windows.Automation.ElementNotAvailableException]{
+      $trace.phase='edit-replaced'
+      continue
+    }
+    if($confirmed){
+      if(!([TessFixtureInput]::IsProcessWindow($h,$OwnedPid))){throw 'Owned setup window identity changed after paste'}
+      Click-Ctrl 'Preview folder'
+      return
+    }
+  }
+  $trace.elapsedMs=[int]$clock.ElapsedMilliseconds
+  [Console]::Error.WriteLine(($trace|ConvertTo-Json -Compress))
+  throw 'Real Unicode paste did not reach the owned native folder edit'
 }
 function Terminal-Refusal([string]$prefix){
  # Assert the specific reason, not any failure. Only stable ASCII prefixes cross WinPS 5.1 source encoding.
