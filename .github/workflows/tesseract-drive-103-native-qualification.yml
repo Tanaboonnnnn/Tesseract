@@ -15,7 +15,7 @@ jobs:
       github.repository_id == '1471748703' &&
       github.event_name == 'push' && github.run_attempt == '1' &&
       github.ref == 'refs/heads/qa/tesseract-drive-1.0.3-native' &&
-      github.event.before == 'd3e05b2896c6a161dc73b32fa5923ca8195ff50b' &&
+      github.event.before == '89b44533e4e86a0fd5f3fb6d112512c55d811eb2' &&
       github.event.after == github.sha &&
       github.event.created == false && github.event.deleted == false && github.event.forced == false
     runs-on: ${{ matrix.os }}
@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
         with:
@@ -41,7 +41,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = 'd3e05b2896c6a161dc73b32fa5923ca8195ff50b'
+          old='89b44533e4e86a0fd5f3fb6d112512c55d811eb2'
+          released='d3e05b2896c6a161dc73b32fa5923ca8195ff50b'
+          workflow='.github/workflows/tesseract-drive-103-native-qualification.yml'
+          test "$(git show -s --format=%P HEAD)" = "$old"
+          test "$(git show -s --format=%P "$old")" = "$released"
+          test "$(git diff --name-only "$old" HEAD)" = "$workflow"
           manifest=qa/tesseract-drive-1.0.3-native/source.sha256
           printf '%s  %s\n' '623b376dfd88a875734fd42ac45b67d598d9f29d48e4e36e577ec5c430ce1ef7' "$manifest" | sha256sum --strict -c -
           sha256sum --strict -c "$manifest"
@@ -49,7 +54,7 @@ jobs:
             cut -c67- "$manifest"
             printf '%s\n' "$manifest" '.github/workflows/tesseract-drive-103-native-qualification.yml'
           } | sort > "$RUNNER_TEMP/expected-drive-hotfix.lst"
-          git diff --name-only HEAD^ HEAD | sort > "$RUNNER_TEMP/observed-drive-hotfix.lst"
+          git diff --name-only "$released" HEAD | sort > "$RUNNER_TEMP/observed-drive-hotfix.lst"
           cmp -- "$RUNNER_TEMP/expected-drive-hotfix.lst" "$RUNNER_TEMP/observed-drive-hotfix.lst"
       - name: Install Ubuntu build-only libraries
         if: runner.os == 'Linux'
@@ -74,7 +79,34 @@ jobs:
         run: |
           set -euo pipefail
           node node_modules/vitest/vitest.mjs run --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/tess-native-tests.json"             packages/core/test/drive-windows-workspace-path.test.ts packages/core/test/drive-apply.test.ts             packages/core/test/drive-snapshot.test.ts apps/server/test/drive-sync.test.ts
-          node -e 'const r=require(process.argv[1]),win=process.platform==="win32";if(!r.success||r.numFailedTests!==0||r.numPassedTests!==(win?64:61)||r.numPendingTests!==(win?0:3))process.exit(1)' "$RUNNER_TEMP/tess-native-tests.json"
+          node --input-type=module - "$RUNNER_TEMP/tess-native-tests.json" <<'JS_QA'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {resolve} from 'node:path';
+          const r=JSON.parse(readFileSync(process.argv[2],'utf8')),win=process.platform==='win32';
+          const canonical=p=>win?resolve(p).toLowerCase():resolve(p);
+          const plan=[
+            ['packages/core/test/drive-windows-workspace-path.test.ts',3,[
+              'uses the same real directory and snapshots without modifying the source, on Windows']],
+            ['packages/core/test/drive-apply.test.ts',9,[]],
+            ['packages/core/test/drive-snapshot.test.ts',42,[]],
+            ['apps/server/test/drive-sync.test.ts',19,[
+              'preserves the existing namespace-keyed link and interruption guard across actual Windows restarts',
+              'retains a durable blocked restore across lost or redirected Windows recovery paths']],
+          ];
+          assert.deepEqual([r.success,r.numTotalTests,r.numPassedTests,r.numFailedTests,r.numPendingTests,r.numTodoTests,r.testResults.length],
+            [true,73,win?73:70,0,win?0:3,0,4]);
+          for(const [path,n,windowsOnly] of plan){
+            const tests=r.testResults.filter(t=>canonical(t.name)===canonical(path));
+            assert.equal(tests.length,1,path);
+            const t=tests[0];
+            assert.equal(t.status,'passed',path);
+            assert.equal(t.assertionResults.length,n,path);
+            for(const title of windowsOnly) assert.equal(t.assertionResults.filter(x=>x.title===title).length,1,title);
+            for(const a of t.assertionResults) assert.equal(a.status,!win&&windowsOnly.includes(a.title)?'skipped':'passed',a.title);
+          }
+          console.log('Exact four Drive test files, 73 authored cases, 0 failures; Windows-only anchors gated by platform.');
+          JS_QA
       - name: Existing audited shipped-runtime staging
         run: node prototype/tauri-sidecar/stage.mjs
       - name: Build Windows release NSIS and prove installed 1.0.2 to 1.0.3 and rollback
@@ -121,9 +153,8 @@ jobs:
   ubuntu-runtime:
     name: Ubuntu 24.04 installed identity, Drive and same-package rollback
     needs: build-and-windows
-    # Run independently if Windows was red and the exact Ubuntu build was handed off.
-    if: >-
-      ${{ !cancelled() && (needs.build-and-windows.result == 'success' || needs.build-and-windows.result == 'failure') }}
+    # A failed matrix cannot authorize a downstream artifact attempt.
+    if: ${{ success() && needs.build-and-windows.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 38
     steps:
