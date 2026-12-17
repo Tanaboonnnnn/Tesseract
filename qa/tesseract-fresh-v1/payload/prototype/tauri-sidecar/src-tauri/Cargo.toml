@@ -1,0 +1,31 @@
+[package]
+name = "tesseract-prototype"
+version = "0.6.8-rc.3"
+edition = "2021"
+[features]
+# Only used in the disposable Windows desktop CI, never in normal builds.
+qa-webview = []
+# Only the opt-in NSIS preview; debug/native prototype behavior stays unchanged.
+windows-preview = []
+# Opt-in package separate from the RC3, Preview, and prototype identities.
+windows-candidate = []
+# Unreleased, paired feature-on native sidecar required. Never default.
+workspace-native-fresh-shell = ["windows-candidate"]
+# Opt-in Ubuntu Debian package; debug/native prototype behavior stays unchanged.
+linux-candidate = []
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+[dependencies]
+tauri = { version = "2", features = [] }
+ureq = { version = "2.12", default-features = false, features = ["json"] }
+serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+tempfile = "3"
+dunce = "1"
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+# Already in the locked Tauri dependency graph; no runtime or bundled DLL is added.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

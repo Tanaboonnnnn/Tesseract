@@ -1,0 +1,77 @@
+# This isolated QA branch and exact reviewed transition only. Never release or retain output.
+name: Tesseract fresh workspace v1 installed Windows QA only
+on:
+  push:
+    branches: [qa/windows-inert-workspace-parented-20261217]
+permissions:
+  contents: read
+concurrency:
+  group: tesseract-fresh-only-installed-windows-proof-v1
+  cancel-in-progress: false
+jobs:
+  installed-proof:
+    if: >-
+      github.repository == 'Tanaboonnnnn/Tesseract' &&
+      github.repository_id == '1471748703' &&
+      github.run_attempt == '1' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/qa/windows-inert-workspace-parented-20261217' &&
+      github.event.created == false && github.event.deleted == false && github.event.forced == false &&
+      github.event.before == '3a2c71ce28fbde65468044a05283171af4b6a5ae' &&
+      github.event.after == github.sha
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 24
+    steps:
+      - name: Fetch exact isolated QA envelope
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          path: envelope
+          persist-credentials: false
+      - name: Fetch exact preexisting release source (not binary)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: d3e05b2896c6a161dc73b32fa5923ca8195ff50b
+          fetch-depth: 1
+          path: tested-source
+          persist-credentials: false
+      - name: Verify exact envelope, overlay, workspace checkout and run installed test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $base='3a2c71ce28fbde65468044a05283171af4b6a5ae'
+          $qaRoot=Join-Path $env:GITHUB_WORKSPACE 'envelope'
+          $root=Join-Path $env:GITHUB_WORKSPACE 'tested-source'
+          $q=Join-Path $qaRoot 'qa\tesseract-fresh-v1'
+          $manifest=Join-Path $q 'manifest.json'
+          $parents=(git -C $qaRoot show -s '--format=%P' HEAD).Trim()
+          if($LASTEXITCODE -or $parents -cne $base -or (git -C $qaRoot rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'Unexpected QA commit'}
+          if((git -C $root rev-parse HEAD).Trim() -cne 'd3e05b2896c6a161dc73b32fa5923ca8195ff50b'){throw 'Unexpected release source'}
+          if((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant() -cne '64f78a03de5d4fb0a34e37d252af008e36433f13b8d9f8c089970d7402c2e9c7'){throw 'Unexpected overlay manifest'}
+          $files=Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json -AsHashtable
+          if($files.Count -ne 23){throw 'Unexpected overlay size'}
+          $expected=@('.github/workflows/tesseract-fresh-v1-installed-qa.yml','qa/tesseract-fresh-v1/manifest.json')
+          foreach($key in $files.Keys){
+            if($key -notmatch '^(?:windows-fresh-qa-toolchain\.ps1|payload/prototype/tauri-sidecar/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+)$' -or
+               $key.Split('/') -contains '..' -or $files[$key] -notmatch '^[0-9a-f]{64}$'){throw 'Unsafe overlay entry'}
+            $src=Join-Path $q $key
+            $file=Get-Item -LiteralPath $src
+            if($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+               (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant() -cne $files[$key]){throw 'Unexpected overlay blob'}
+            $expected+='qa/tesseract-fresh-v1/'+$key
+          }
+          $observed=@(git -C $qaRoot diff --name-status $base HEAD)
+          if($LASTEXITCODE -or $observed.Count -ne $expected.Count){throw 'Unexpected QA diff length'}
+          foreach($record in $observed){
+            $chunks=$record.Split("`t")
+            if($chunks.Count -ne 2 -or $chunks[0] -cne 'A' -or $chunks[1] -cnotin $expected){throw 'Unapproved QA diff'}
+          }
+          foreach($key in $files.Keys){
+            if(!$key.StartsWith('payload/',[StringComparison]::Ordinal)){continue}
+            $dst=Join-Path $root $key.Substring(8)
+            [void][IO.Directory]::CreateDirectory((Split-Path $dst))
+            Copy-Item -LiteralPath (Join-Path $q $key) -Destination $dst
+            if((Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant() -cne $files[$key]){throw 'Copied overlay mismatch'}
+          }
+          & (Join-Path $q 'windows-fresh-qa-toolchain.ps1') -Root $root
