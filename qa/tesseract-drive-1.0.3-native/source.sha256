@@ -15,4 +15,4 @@ d1e2fe53fa86813e69aff19dae8bc2fac9179cf76c42a39a1107e3b4b94a4308  prototype/taur
 d4615589af84f51c1c10ed1d5e63abd8ff291335152883fa6fb877f39a211ad1  prototype/tauri-sidecar/test/desktop/installed-drive-smoke.mjs
 15358c2994443899ba6020c4114a6837dc79a2f840ba9c063b765ffe7db86051  prototype/tauri-sidecar/test/desktop/installed-studio-contract.mjs
 1204209162edc6f9e96af03cd2f9792267d8a5f05bb79ffd7139ae47b6df50e6  prototype/tauri-sidecar/test/desktop/ubuntu-installer-smoke.py
-f603ca3e01aff585ff0e7979275b9d79d8d107852d592192b55e8bf201a453ad  prototype/tauri-sidecar/test/desktop/windows-drive-v103-qualification.ps1
+de48b84d35ce102c24afc06c6bb0f0943b348ea41511142d5ca106bb921f8381  prototype/tauri-sidecar/test/desktop/windows-drive-v103-qualification.ps1

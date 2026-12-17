@@ -15,7 +15,7 @@ jobs:
       github.repository_id == '1471748703' &&
       github.event_name == 'push' && github.run_attempt == '1' &&
       github.ref == 'refs/heads/qa/tesseract-drive-1.0.3-native' &&
-      github.event.before == '89b44533e4e86a0fd5f3fb6d112512c55d811eb2' &&
+      github.event.before == '41504601d1f42b0c5f731d1f6151045c6edd715a' &&
       github.event.after == github.sha &&
       github.event.created == false && github.event.deleted == false && github.event.forced == false
     runs-on: ${{ matrix.os }}
@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
         with:
@@ -41,14 +41,20 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          old='89b44533e4e86a0fd5f3fb6d112512c55d811eb2'
+          old='41504601d1f42b0c5f731d1f6151045c6edd715a'
+          first='89b44533e4e86a0fd5f3fb6d112512c55d811eb2'
           released='d3e05b2896c6a161dc73b32fa5923ca8195ff50b'
           workflow='.github/workflows/tesseract-drive-103-native-qualification.yml'
           test "$(git show -s --format=%P HEAD)" = "$old"
-          test "$(git show -s --format=%P "$old")" = "$released"
-          test "$(git diff --name-only "$old" HEAD)" = "$workflow"
+          test "$(git show -s --format=%P "$old")" = "$first"
+          test "$(git show -s --format=%P "$first")" = "$released"
+          {
+            printf '%s\n' "$workflow" 'prototype/tauri-sidecar/test/desktop/windows-drive-v103-qualification.ps1' 'qa/tesseract-drive-1.0.3-native/source.sha256'
+          } | sort > "$RUNNER_TEMP/expected-drive-qualification-harness.lst"
+          git diff --name-only "$old" HEAD | sort > "$RUNNER_TEMP/observed-drive-qualification-harness.lst"
+          cmp -- "$RUNNER_TEMP/expected-drive-qualification-harness.lst" "$RUNNER_TEMP/observed-drive-qualification-harness.lst"
           manifest=qa/tesseract-drive-1.0.3-native/source.sha256
-          printf '%s  %s\n' '623b376dfd88a875734fd42ac45b67d598d9f29d48e4e36e577ec5c430ce1ef7' "$manifest" | sha256sum --strict -c -
+          printf '%s  %s\n' '6df2478ffaf58337864751bdf9a33c0e6f39283f2f009dea228445379673d18f' "$manifest" | sha256sum --strict -c -
           sha256sum --strict -c "$manifest"
           {
             cut -c67- "$manifest"

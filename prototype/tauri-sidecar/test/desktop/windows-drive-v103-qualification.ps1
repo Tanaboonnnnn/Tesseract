@@ -54,7 +54,23 @@ $build=(& $node --input-type=module -e "import {createHash} from 'node:crypto';i
 if($LASTEXITCODE -or $build -cnotmatch '^[a-f0-9]{64}$'){throw 'New packaged runtime identity unavailable'}
 $env:TESSERACT_INSTALLER_SMOKE='1'
 $env:TESSERACT_QA_STABLE_UPGRADE_ROOT=$work
-$nodeOnRunner=(Get-Command node.exe -CommandType Application -ErrorAction Stop).Source
+# Bind the exact executable selected by actions/setup-node, outside the NSIS tree.
+$toolCache=(Resolve-Path -LiteralPath $env:RUNNER_TOOL_CACHE -ErrorAction Stop).ProviderPath
+$expected=(Resolve-Path -LiteralPath (Join-Path $toolCache 'node\24.22.3\x64\node.exe') -ErrorAction Stop).ProviderPath
+$binary=Get-Item -LiteralPath $expected
+if($binary.PSIsContainer -or ($binary.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+ throw 'Pinned CI Node is not a regular executable'
+}
+# PowerShell's command execution chooses one PATH entry; process.execPath is its
+# own identity. Require the exact setup-node toolcache entry and reject all else.
+$probe=@(& node.exe -p 'JSON.stringify([process.execPath,process.versions.node,process.platform,process.arch])')
+if($LASTEXITCODE -or $probe.Count -ne 1){throw 'Expected one setup-node executable identity'}
+$identity=ConvertFrom-Json -InputObject $probe[0] -NoEnumerate
+if($identity.Count -ne 4 -or $identity[1] -cne '24.22.3' -or $identity[2] -cne 'win32' -or $identity[3] -cne 'x64' -or
+   ![string]::Equals($identity[0],$expected,[StringComparison]::OrdinalIgnoreCase)){
+ throw 'Active Node does not match the exact hosted setup-node runtime'
+}
+$nodeOnRunner=$expected
 # External runner Node is not replaced while the nested fixture upgrades and
 # rolls back the actual installed runtime. Fake transport only, no browser.
 $records=@(& $nodeOnRunner $driveScript $payload $build)
