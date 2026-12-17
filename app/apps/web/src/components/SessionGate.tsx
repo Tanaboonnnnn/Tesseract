@@ -2,6 +2,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { KeyRound } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, ApiError } from "../lib/api.ts";
+import { useDriveUpdates } from "../lib/drive.ts";
 import { parsePairingFragment, type PairingHint } from "../lib/pairing.ts";
 import { applyPairedAppearance } from "../lib/theme.ts";
 import { Button, ErrorNote, inputClass } from "./ui.tsx";
@@ -32,6 +33,7 @@ export function SessionGate({ children }: { children: ReactNode }) {
       return 12_000;
     },
   });
+  useDriveUpdates(session.data?.local === true && !!session.data.desktop);
   const err = session.error instanceof ApiError ? session.error : null;
 
   if (session.isPending) return <div className="min-h-dvh" />;

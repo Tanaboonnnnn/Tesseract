@@ -55,10 +55,10 @@ assert.match(path.basename(installer), /-setup\.exe$/i);
 const proof = JSON.parse(await fs.readFile(path.join(expectedOutput, isCandidate ? 'candidate-build.json' : 'preview-build.json'), 'utf8'));
 assert.deepEqual([proof.type, proof.product, proof.filename, proof.target, (isCandidate ? proof.defaultCandidatePort : proof.defaultPreviewPort)],
   [isCandidate ? 'unsigned-nsis-desktop-candidate' : 'unsigned-nsis-test-preview', product, path.basename(installer), 'x86_64-pc-windows-msvc', isCandidate ? 24320 : 14320]);
-if(isCandidate)assert.equal(proof.version,"1.0.2-rc.1");else assert.match(proof.version,/^0\.6\.8-desktop-preview\.\d+$/);
+if(isCandidate)assert.equal(proof.version,"1.0.2-rc.2");else assert.match(proof.version,/^0\.6\.8-desktop-preview\.\d+$/);
 const oldReleaseDigest="424767b2a2d920651855a378fd6eb9398721f2cfa330fcc7092c98805e4c8eee";
 const previous=isCandidate?await physicalPath(path.join(process.env.RUNNER_TEMP,"qa-release-reference","Tesseract-1.0.1-Windows-x64-Setup.exe")):null;
-if(isCandidate){assert.equal(process.env.GITHUB_REF_NAME,"release/tesseract-1.0.2-rc.1");assert(equalPath(await physicalPath(process.env.TESSERACT_UPGRADE_FROM),previous));assert.equal((await fs.stat(previous)).size,27851474);assert.equal(createHash("sha256").update(await fs.readFile(previous)).digest("hex"),oldReleaseDigest);}
+if(isCandidate){assert.equal(process.env.GITHUB_REF_NAME,"feature/drive-sync-rc2");assert(equalPath(await physicalPath(process.env.TESSERACT_UPGRADE_FROM),previous));assert.equal((await fs.stat(previous)).size,27851474);assert.equal(createHash("sha256").update(await fs.readFile(previous)).digest("hex"),oldReleaseDigest);}
 let prereleaseRunning=false,releaseUpgrade;
 const shellName = isCandidate ? 'tesseract-desktop-candidate.exe' : 'tesseract-prototype.exe';
 const oldPort = 4320, previewPort = isCandidate ? 24320 : 14320, host = '127.0.0.1';
@@ -484,7 +484,7 @@ async function start(menu, custom = false, setup = () => wizard('fresh')) {
     const result = await response.json();
     assert.deepEqual([result.app, result.ok, result.local], ['tesseract', true, true]);
     assert.equal(result.desktop.version, '0.6.8-rc.3', 'Unexpected backend compatibility version');
-    if(isCandidate) assert.equal(result.desktop.release,prereleaseRunning?'1.0.2-rc.1':'1.0.1','Wrong installed product, not just protocol');
+    if(isCandidate) assert.equal(result.desktop.release,prereleaseRunning?'1.0.2-rc.2':'1.0.1','Wrong installed product, not just protocol');
     assert.equal(result.desktop.build, build, 'Installed web/backend identity mismatch');
     assert.match(result.desktop.workspace, /^[a-f0-9]{64}$/i);
     assert.match(result.desktop.launchId, /^[0-9a-f-]{36}$/i);
@@ -644,7 +644,7 @@ try {
     await start(menu,false,()=>{throw Error('Old workspace was lost; setup must not run after binary replacement');});await assertCandidateAPI(fx,data,build);await installedStudio(build);await stdioStudio(launcher,resources,root);
     await quit();await assertInstalled(fx,data);await assertSource(fx);
     assert.equal(await fs.readFile(marker,'utf8'),markerBody);
-    releaseUpgrade={platform:'windows',from:'1.0.1',to:'1.0.2-rc.1',mode:'binary-only uninstall then same-state install',directOverwrite:'refused exit 4',installedNewModelPreview:true,installedStdioReopen:true,retainedWorkspace:true,retainedProfile:true,oldSha256:oldReleaseDigest,oldBuild,newBuild:build,sha256,commit:process.env.GITHUB_SHA};
+    releaseUpgrade={platform:'windows',from:'1.0.1',to:'1.0.2-rc.2',mode:'binary-only uninstall then same-state install',directOverwrite:'refused exit 4',installedNewModelPreview:true,installedStdioReopen:true,installedDriveDisconnected:true,retainedWorkspace:true,retainedProfile:true,oldSha256:oldReleaseDigest,oldBuild,newBuild:build,sha256,commit:process.env.GITHUB_SHA};
     // Preserve imported contents in this disposable hosted account while keeping
     // the original independent empty-workspace lifecycle test truly fresh.
     assert(equalPath(await physicalPath(candidateState),candidateState));

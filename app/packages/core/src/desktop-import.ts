@@ -116,7 +116,7 @@ type SourceKind="original"|"offline-backup";
 export type ImportRequest={op:"preview";sourcePath:string}|{op:"stage";sourcePath:string;stagePath:string;expectedDigest:string;offlineConfirmed:true;sourceKind:SourceKind};
 const baseline=()=>({files:0,bytes:0,records:0,assets:0,courses:0,revisions:0,attempts:0,excluded:0,activeVisuals:0,clearedCalendarLinks:0});
 function writeAll(fd:number,b:Buffer){let n=0;while(n<b.length){const k=fs.writeSync(fd,b,n,b.length-n);check(k>0,"WRITE_FAILED");n+=k;}}
-function localAsset(ref:string) {
+export function localAsset(ref:string) {
   const p=ref.split("/");
   // Only exact structured references, not arbitrary contents of an inbox/profile. Portable, non-hidden leaf.
   check(ref.length<=240 && p.length===2 && ["inbox","attachments"].includes(p[0]!) &&
@@ -128,7 +128,12 @@ function knownKeys(raw:unknown,parsed:unknown,depth=0):boolean{
   if(!parsed||typeof parsed!=="object"||depth>48)return false;
   return Object.keys(raw).every(k=>Object.hasOwn(parsed,k)&&knownKeys((raw as Record<string,unknown>)[k],(parsed as Record<string,unknown>)[k],depth+1));
 }
-function capture(root:string,spoolFile?:string,stage?:string){
+// The Drive codec only scans an already selected application workspace; a new
+// install may have neither a taxonomy nor any Classroom state. The offline
+// importer's proof-of-workspace requirement remains unchanged for user paths.
+export function checkedWorkspaceRoot(root:string):string { return new Source(root).root; }
+type PortableTarget = { write?: (key:string, bytes:Buffer)=>void };
+export function capture(root:string,spoolFile?:string,stage?:string,portable?:PortableTarget){
   const s=new Source(root), counts=baseline(), included=new Map<string,{sha:string;id:string}>(), excluded:string[]=[];
   const expectedFiles=new Map<string,string>(), links=new ManagedLinks();
   const records=new Set<string>(), wantedRecords=new Set<string>(), assets=new Set<string>();
@@ -145,14 +150,17 @@ function capture(root:string,spoolFile?:string,stage?:string){
       return v;
     } finally {if(fd!==undefined)fs.closeSync(fd);}
   };
-  const put=(rel:string,b:Buffer)=>{if(stage){expectedFiles.set(rel,fileHash(b));const p=path.join(stage,rel);fs.mkdirSync(path.dirname(p),{recursive:true,mode:0o700});fs.writeFileSync(p,b,{flag:"wx",mode:0o600,flush:true});}};
+  const put=(rel:string,b:Buffer)=>{
+    portable?.write?.(rel,b);
+    if(stage){expectedFiles.set(rel,fileHash(b));const p=path.join(stage,rel);fs.mkdirSync(path.dirname(p),{recursive:true,mode:0o700});fs.writeFileSync(p,b,{flag:"wx",mode:0o600,flush:true});}
+  };
   const tops=s.list([]);
   // The output deliberately excludes the undo log. Never copy an unfinished change without it.
   const checkOffline=()=>{
     if(tops.includes(".activity"))check(!s.list([".activity"]).some(n=>layoutId(".activity/"+n)===PENDING_LOG),"SOURCE_BUSY");
   };
   checkOffline();
-  if(!tops.includes(".classroom")){
+  if(!portable&&!tops.includes(".classroom")){
     // Refuse arbitrary directories with a notes subfolder, download folders, etc.
     check(tops.includes("skills")&&s.list(["skills"]).includes("taxonomy.yaml"),"WRONG_FOLDER");
   }
@@ -175,7 +183,7 @@ function capture(root:string,spoolFile?:string,stage?:string){
       check(knownKeys(raw,parsed),"UNSUPPORTED_RECORD");links.add(rel,parsed);
       if(markdown)addReferences(markdown.body);
       if(rel.startsWith("assessments/")&&parsed.raw!=null)assets.add(localAsset(String(parsed.raw)));
-      if(rel.startsWith("schedule/")&&Array.isArray(parsed)&&parsed.some(e=>e.google_id!=null)){
+      if(rel.startsWith("schedule/")&&Array.isArray(parsed)&&(portable||parsed.some(e=>e.google_id!=null))){
         counts.clearedCalendarLinks=parsed.filter(e=>e.google_id!=null).length;
         contents=Buffer.from(toYaml(parsed.map(e=>({...e,google_id:null}))));
       }
@@ -220,7 +228,10 @@ function capture(root:string,spoolFile?:string,stage?:string){
     }else if(top===PTR){
       const v=copy(PTR,1024,true);
       try {const obj=JSON.parse(text(v.buffer!));check(obj&&Object.keys(obj).sort().join(",")==="course,lesson"&&
-        typeof obj.course==="string"&&slug.test(obj.course)&&typeof obj.lesson==="string"&&slug.test(obj.lesson),"INVALID_RESUME");resume={course:obj.course,lesson:obj.lesson};put(PTR,v.buffer!);}
+        typeof obj.course==="string"&&slug.test(obj.course)&&typeof obj.lesson==="string"&&slug.test(obj.lesson),"INVALID_RESUME");
+        resume={course:obj.course,lesson:obj.lesson};
+        // Never carry arbitrary extra syntax (including duplicate JSON keys) to Drive.
+        put(PTR,portable?Buffer.from(JSON.stringify(resume)):v.buffer!);}
       catch{refuse("INVALID_RESUME");}
     }else if(top!=="inbox"&&top!=="attachments")drop(top);
   }
@@ -233,8 +244,9 @@ function capture(root:string,spoolFile?:string,stage?:string){
     for(const name of names){const r=group+"/"+name;if(assets.has(r)){
       let header:Buffer|undefined;const ext=path.extname(r).toLowerCase();
       const utf8=[".md",".csv",".txt"].includes(ext)?new TextDecoder("utf-8",{fatal:true}):null;
-      try {copy(r,perAsset,false,stage?path.join(stage,r):undefined,b=>{header??=Buffer.from(b.subarray(0,16));
-        if(utf8){utf8.decode(b,{stream:true});check(!b.includes(0),"UNSUPPORTED_ASSET");}});utf8?.decode();}
+      try {const value=copy(r,perAsset,!!portable?.write,stage?path.join(stage,r):undefined,b=>{header??=Buffer.from(b.subarray(0,16));
+        if(utf8){utf8.decode(b,{stream:true});check(!b.includes(0),"UNSUPPORTED_ASSET");}});utf8?.decode();
+        if(value.buffer)portable?.write?.(r,value.buffer);}
       catch(e){if(e instanceof TypeError)refuse("UNSUPPORTED_ASSET");throw e;}
       const magic=header??Buffer.alloc(0);
       if(!utf8)check(ext===".pdf"?magic.subarray(0,5).toString()==="%PDF-":ext===".png"?magic.subarray(0,8).toString("hex")==="89504e470d0a1a0a":

@@ -12,8 +12,8 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-SEMVER = "1.0.2-rc.1"
-DEB_VERSION = "1.0.2~rc.1"
+SEMVER = "1.0.2-rc.2"
+DEB_VERSION = "1.0.2~rc.2"
 AR_MEMBERS = ["debian-binary", "control.tar.gz", "data.tar.gz"]
 MAX_CONTROL = 1024 * 1024
 

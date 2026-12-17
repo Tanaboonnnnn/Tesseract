@@ -1,5 +1,6 @@
 // Run: node backend-smoke.mjs <staged resource root>. No global node in children's PATH.
 import assert from 'node:assert/strict';
+import { assertDriveDisconnected } from './drive-contract.mjs';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -52,10 +53,10 @@ try{
     }));
   }
   // The product version is additive; retain the pinned launcher protocol and independently calculated identity.
-  const expected={version:'0.6.8-rc.3',release:'1.0.2-rc.1',build:hash.digest('hex'),workspace:createHash('sha256').update(win?real.toLowerCase():real).digest('hex')};
+  const expected={version:'0.6.8-rc.3',release:'1.0.2-rc.2',build:hash.digest('hex'),workspace:createHash('sha256').update(win?real.toLowerCase():real).digest('hex')};
   const boot=async()=>{const start=performance.now(),s=launch([srv,'--desktop','--data',data,'--port',String(port)]);s.stdout.resume();
     let response;for(let t=0;t<200;t++){if(s.exitCode!==null)throw Error('server exited '+s.exitCode+' '+s.diag);try{response=await req(base+'/api/session');break;}catch{}await sleep(40);}
-    assert(response?.ok);assert.deepEqual(await response.json(),{app:'tesseract',ok:true,local:true,desktop:expected});return [s,Math.round(performance.now()-start)];};
+    assert(response?.ok);assert.deepEqual(await response.json(),{app:'tesseract',ok:true,local:true,desktop:expected});await assertDriveDisconnected(base);return [s,Math.round(performance.now()-start)];};
   let [s,cold]=await boot();metrics.firstSpawnToExactSessionMs=cold;metrics.serverResidentAtReadyKiB=await rss(s.pid);
   const page=await (await req(base)).text();assert.equal(page,await fs.readFile(path.join(web,'index.html'),'utf8'));
   const asset=page.match(/src="([^"]+\.js)"/)?.[1];assert(asset);const u=new URL(asset,base);assert.equal(u.origin,base);
@@ -92,5 +93,5 @@ try{
   s.stdin.end();assert.equal((await within(s.done)).code,0);
   const other=await bind(foreign);const clash=launch([srv,'--desktop','--data',data,'--port',String(other)]);clash.stdout.resume();assert.notEqual((await within(clash.done)).code,0);
   assert.equal(await (await req('http://127.0.0.1:'+other)).text(),'foreign-fixture');
-  console.log(JSON.stringify({result:'PASS',checks:['clean PATH','Thai/spaces resources + workspace','exact app identity','web entry and JS bytes','Classroom draft persisted across restart','authenticated HTTP MCP tools/list','in-flight write survives Quit and restart','independent stdio survives server Quit','EOF cleanup','foreign listener preserved'],metrics},null,2));
+  console.log(JSON.stringify({result:'PASS',checks:['clean PATH','Thai/spaces resources + workspace','exact app identity','Drive disconnected on launch and restart','web entry and JS bytes','Classroom draft persisted across restart','authenticated HTTP MCP tools/list','in-flight write survives Quit and restart','independent stdio survives server Quit','EOF cleanup','foreign listener preserved'],metrics},null,2));
 }finally{for(const c of children)if(c.exitCode===null)c.kill('SIGKILL');await Promise.allSettled([...children].map(c=>within(c.done,3000)));await close(foreign);await fs.rm(tmp,{recursive:true,force:true,maxRetries:4,retryDelay:100});}

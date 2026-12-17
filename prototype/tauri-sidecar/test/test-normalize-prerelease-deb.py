@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 N = runpy.run_path(str(Path(__file__).resolve().parents[1] / "normalize-prerelease-deb.py"))
-CONTROL = (b"Package: tesseract-desktop-candidate\nVersion: 1.0.2-rc.1\n"
+CONTROL = (b"Package: tesseract-desktop-candidate\nVersion: 1.0.2-rc.2\n"
            b"Architecture: amd64\nMaintainer: CI <ci@example.invalid>\nDescription: Synthetic package\n")
 
 
@@ -37,20 +37,20 @@ class DebianControlTest(unittest.TestCase):
             snapshot = raw.read_bytes()
             N["normalize"](raw, output)
             self.assertEqual(raw.read_bytes(), snapshot)
-            self.assertEqual(N["command"]("dpkg-deb", "-f", output, "Version").strip(), b"1.0.2~rc.1")
+            self.assertEqual(N["command"]("dpkg-deb", "-f", output, "Version").strip(), b"1.0.2~rc.2")
             self.assertEqual(N["command"]("ar", "p", output, "data.tar.gz"), files["data.tar.gz"])
             updated = N["command"]("ar", "p", output, "control.tar.gz")
             with tarfile.open(fileobj=io.BytesIO(updated), mode="r:gz") as read:
                 self.assertEqual(read.extractfile("md5sums").read(), b"fixture\n")
-                self.assertEqual(read.extractfile("control").read(), CONTROL.replace(b"1.0.2-rc.1", b"1.0.2~rc.1"))
+                self.assertEqual(read.extractfile("control").read(), CONTROL.replace(b"1.0.2-rc.2", b"1.0.2~rc.2"))
             with self.assertRaises(ValueError):
                 N["normalize"](raw, output)
 
     def test_reject_extra_members_duplicate_or_wrong_version(self):
         for members in (
             [("control", CONTROL), ("md5sums", b""), ("postinst", b"should not run\n")],
-            [("control", CONTROL.replace(b"1.0.2-rc.1", b"1.0.3-rc.1")), ("md5sums", b"")],
-            [("control", CONTROL + b"Version: 1.0.2-rc.1\n"), ("md5sums", b"")],
+            [("control", CONTROL.replace(b"1.0.2-rc.2", b"1.0.3-rc.1")), ("md5sums", b"")],
+            [("control", CONTROL + b"Version: 1.0.2-rc.2\n"), ("md5sums", b"")],
         ):
             with self.subTest(names=[m[0] for m in members]), self.assertRaises(ValueError):
                 N["rewritten_control"](tar(members))

@@ -209,6 +209,12 @@ Body Markdown with `[[wikilinks]]`. The Notes list and detail pages can delete a
 
 Workspace snapshots are a versioned JSON archive of validated managed records, protected against accidental corruption by SHA-256. The allow-list includes the primary Markdown/YAML records and local schedule, not machine settings, integrations, inbox, legacy undo log or the isolated Classroom database. Import creates a new data directory, never overwrites one, and is not a live-sync mechanism. The archive is private and unencrypted. See [BACKUP.md](docs/BACKUP.md).
 
+### 4.10b Desktop Drive workspace projection v1
+
+The opt-in Drive codec is separate from the offline archive. It emits stable, sorted parts: a version marker, one part per managed record, referenced portable attachment and valid resume pointer, plus (when present) five logical Classroom tables. Each table is UTF-8 JSON Lines: a fixed table/columns header then value arrays in increasing row ID order. Revision sequences, drafts, history, publications, trash/restore actions, attempts, answers and scores are preserved. SQLite files, deleted pages, locks, auth, pairing, tunnel and device settings, Calendar IDs, undo logs and unreferenced inbox files are not parts. Content a user adds to notes or referenced files is still user data and travels with the workspace.
+
+Only supported, validated records can be synced. A fully validated, empty Classroom database produces no Classroom parts, just like a workspace without the database. Pending writes, unresolved references, active HTML visuals, unsafe file names, links, duplicate paths, unsupported Classroom journals or invalid scores stop the operation. Limits: 20,000 parts, 512 MiB total, 2 MiB per managed record, 32 MiB per attachment and 256 MiB for Classroom. Recovery builds canonical Classroom tables from fixed statements in a fresh private sibling directory. Before use, it reopens that directory, checks schemas, references, scores and resume state, compares every re-exported part, and computes counts locally. This staging operation never replaces an existing workspace.
+
 ### 4.11 Activity log — `.activity/log.jsonl`
 Each change records `{ id, ts, agent, action, entity, summary, files: [{ path, before, after }] }`.
 - The web server and MCP processes serialize each Store mutation from its initial read through the activity update.

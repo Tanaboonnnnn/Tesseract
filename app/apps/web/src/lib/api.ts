@@ -76,6 +76,33 @@ export type LocalMcpInfo = {available:false} | (LocalMcpPersistence & (
 ));
 export type GeminiInfo = {available:false} | {available:true;on:boolean;authorized:boolean;legacy?:boolean;url?:string;error?:string;credential?:{client:string;secret:string;pin:string}};
 export type RemoteInfo = { available: false } | { available: true; on: boolean; until: string | null; verified?: boolean; protectedKey?: boolean; setup: { binary: boolean; key: boolean; tunnel: boolean }; error: string | null };
+export type DriveFolder = { id: string; name: string };
+export type DriveState = {
+  available: true;
+  configured: boolean;
+  clientFile?: string;
+  account: { email: string } | null;
+  folder: DriveFolder | null;
+  busy: boolean;
+  pendingAuth: boolean;
+  restorePending: boolean;
+  phase: "disconnected" | "choose-folder" | "idle" | "syncing" | "current" | "review" | "conflict" | "error";
+  lastSync: string | null;
+  error: { code: string; message: string } | null;
+  incoming: {
+    id: string;
+    createdAt: string;
+    summary: { courses: number; notes: number; attempts: number; attachments: number; records: number };
+  }[];
+  recovery: string | null;
+  canUse: boolean;
+};
+export type DriveStatus = { available: false } | DriveState;
+export type DriveAction =
+  | { action: "disconnect" | "cancel" | "sync" }
+  | { action: "folder" | "recover" | "use"; id: string }
+  | { action: "folder"; name: string };
+
 export type GoogleInfo = {
   available: boolean;
   client?: boolean;
@@ -210,6 +237,11 @@ export const api = {
   addEvent: (input: EventInput) => request<ScheduleEvent>("POST", "/events", input),
   updateEvent: (id: string, patch: EventPatch) => request<ScheduleEvent>("PATCH", `/events/${id}`, patch),
   deleteEvent: (id: string) => request<void>("DELETE", `/events/${id}`),
+  drive: (signal?: AbortSignal) => request<DriveStatus>("GET", "/drive", undefined, signal),
+  driveFolders: (signal?: AbortSignal) => request<{ folders: DriveFolder[] }>("GET", "/drive/folders", undefined, signal),
+  driveConnect: (mode: "connect" | "pick" = "connect") => request<{ url: string }>("POST", "/drive/" + mode, {}),
+  driveAction: ({ action, ...body }: DriveAction) => request<DriveStatus>("POST", "/drive/" + action, body),
+
   google: () => request<GoogleInfo>("GET", "/google"),
   googleSettings: (patch: GoogleSettingsPatch) => request<GoogleSettings>("PATCH", "/google/settings", patch),
   googleConnect: () => request<{ url: string }>("POST", "/google/connect", {}),

@@ -230,16 +230,17 @@ def installed():
 def run_lifecycle(deb, want):
     assert os.geteuid() != 0, "Native launch must be non-root"
     assert not any(p.exists() for p in (BIN, DESKTOP, PAYLOAD)) and not installed(), "Not a clean runtime runner"
-    verify_package(deb, "1.0.2~rc.1")
-    assert os.environ.get("GITHUB_REF_NAME") == "release/tesseract-1.0.2-rc.1"
+    verify_package(deb, "1.0.2~rc.2")
+    assert os.environ.get("GITHUB_REF_NAME") == "feature/drive-sync-rc2"
     baseline_dir=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)/"qa-release-reference"
     old=(baseline_dir/"Tesseract-1.0.1-Ubuntu-24.04-amd64.deb").resolve(strict=True)
     old_digest="7343b9b7e1ac9add1c8b0e67031c184b26a40a22c3cde8bb0581e247bf1d86b9"
     assert old.parent==baseline_dir and Path(os.environ["TESSERACT_UPGRADE_FROM"]).resolve(strict=True)==old
     assert old.stat().st_size==52030394 and file_hash(old)==old_digest
     verify_package(old, "1.0.1")
-    command("dpkg","--compare-versions","1.0.1","lt","1.0.2~rc.1")
-    command("dpkg","--compare-versions","1.0.2~rc.1","lt","1.0.2")
+    command("dpkg","--compare-versions","1.0.1","lt","1.0.2~rc.2")
+    command("dpkg","--compare-versions","1.0.2~rc.1","lt","1.0.2~rc.2")
+    command("dpkg","--compare-versions","1.0.2~rc.2","lt","1.0.2")
     active_release = None
     upgrade_receipt = None
     uid = os.geteuid()
@@ -346,12 +347,12 @@ def run_lifecycle(deb, want):
                 def install(package=deb):
                     nonlocal install_attempted, active_release
                     assert package in (old,deb)
-                    active_release = "1.0.2-rc.1" if package == deb else "1.0.1"
+                    active_release = "1.0.2-rc.2" if package == deb else "1.0.1"
                     assert file_hash(package) == (want if package==deb else old_digest), "Package bytes changed before apt install"
                     install_attempted = True
                     command("sudo", "-n", "apt-get", "-y", "--no-install-recommends", "install",
                             package, timeout=150)
-                    assert command("dpkg-query","-W","-f=${Version}",PKG) == ("1.0.2~rc.1" if package == deb else "1.0.1")
+                    assert command("dpkg-query","-W","-f=${Version}",PKG) == ("1.0.2~rc.2" if package == deb else "1.0.1")
                     assert installed(), "apt did not install the Candidate"
                     verify_install()
 
@@ -531,7 +532,7 @@ def run_lifecycle(deb, want):
                 command(NODE,Path(__file__).with_name("installed-stdio-studio.mjs"), SIDECAR, PAYLOAD, base, timeout=100)
                 stop();oracle_step("offline",workspace);oracle_step("source")
                 assert marker.read_bytes()==remembered
-                upgrade_receipt={"platform":"ubuntu","from":"1.0.1","to":"1.0.2-rc.1","mode":"same-package apt upgrade no purge","debVersion":"1.0.2~rc.1","installedNewModelPreview":True,"installedStdioReopen":True,"retainedWorkspace":True,"retainedProfile":True,"oldSha256":old_digest,"oldBuild":old_build,"newBuild":new_build,"sha256":want,"commit":os.environ["GITHUB_SHA"]}
+                upgrade_receipt={"platform":"ubuntu","from":"1.0.1","to":"1.0.2-rc.2","mode":"same-package apt upgrade no purge","debVersion":"1.0.2~rc.2","installedNewModelPreview":True,"installedStdioReopen":True,"installedDriveDisconnected":True,"retainedWorkspace":True,"retainedProfile":True,"oldSha256":old_digest,"oldBuild":old_build,"newBuild":new_build,"sha256":want,"commit":os.environ["GITHUB_SHA"]}
                 # Retain the imported account in this private temporary tree while
                 # independently exercising first-run "Start fresh" and original lifecycle gates.
                 candidate.rename(profile / "qa-imported-candidate")

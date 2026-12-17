@@ -1,0 +1,358 @@
+/** One coordinator per supervised desktop. Drive is opt-in and never the live
+ * database. Preferences, OAuth, and recovery intent live outside the workspace. */
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import {
+  applyDriveSnapshot, captureDriveSnapshot, DriveChangeConflict, freshForDrive, resumeDriveApply, stageDriveSnapshot,
+  type DriveSnapshot, type DriveSummary,
+} from "@tesseract/core";
+import { createDriveProvider, DriveProviderError, type DriveProvider } from "./drive-provider.ts";
+import {
+  assertAvailable, describeSnapshot, indexDrive, inspectRevision, InvalidDriveData, readSnapshot,
+  sha256, writeSnapshot, type Revision,
+} from "./drive-protocol.ts";
+
+type Folder = {id:string;name:string};
+type Anchor = Pick<Revision, "id"|"parent"|"digest">;
+type Saved = {
+  version:1; owner:string; folder:Folder; baseline:Anchor|null;
+  lastSync:string|null; applying:null|{before:string;target:Anchor;backup:string};
+};
+type Index = ReturnType<typeof indexDrive>;
+type Issue = {code:string;message:string};
+type Incoming = {id:string;createdAt:string;summary:DriveSummary};
+type Phase = "disconnected"|"choose-folder"|"idle"|"syncing"|"current"|"review"|"conflict"|"error";
+type Options = {dir?:string; provider?:DriveProvider; calendarLinked?:()=>boolean};
+const HEX = /^[a-f0-9]{64}$/;
+const idOK=(id:unknown)=>typeof id==="string" && /^[A-Za-z0-9_-]{1,200}$/.test(id);
+const hashOK=(s:unknown)=>typeof s==="string" && HEX.test(s);
+const anchorOK=(a:Anchor)=>a && hashOK(a.id) && hashOK(a.digest) && (a.parent===null || hashOK(a.parent));
+const anchor=({id,parent,digest}:Revision)=>({id,parent,digest});
+const summary=({id,createdAt,summary}:Revision)=>({id,createdAt,summary});
+function check(ok:unknown):asserts ok {if(!ok) throw new InvalidDriveData();}
+function conflictUnless(ok:unknown):asserts ok {if(!ok) throw new DriveChangeConflict();}
+export function driveIssue(e:unknown):Issue {
+  if (e instanceof DriveProviderError) {
+    // Emit only static messages, never arbitrary provider text, paths or response bodies.
+    return {code:e.code,message:new DriveProviderError(e.code).message};
+  }
+  if (e instanceof InvalidDriveData) return driveIssue(new DriveProviderError("corrupt"));
+  if (e instanceof DriveChangeConflict) return {code:"conflict",message:"Review local and Drive copies before continuing."};
+  return {code:"local",message:"Check local workspace data, permissions and free space, then retry."};
+}
+function readSettings(dir:string,root:string):Saved|null {
+  const file=join(dir,"drive-sync.json");
+  try {
+    const stat=lstatSync(file,{throwIfNoEntry:false});
+    if(!stat) return null;
+    const folder=lstatSync(dir);
+    check(folder.isDirectory() && stat.isFile() && stat.nlink===1 && stat.size<=8192);
+    if(process.platform!=="win32") check(stat.uid===process.getuid?.() && !(stat.mode&0o077));
+    const v:Saved=JSON.parse(readFileSync(file,"utf8"));
+    check(v?.version===1 && idOK(v.owner) && idOK(v.folder?.id) && typeof v.folder.name==="string" && v.folder.name.length<=128);
+    check(v.baseline===null || anchorOK(v.baseline));
+    check(v.lastSync===null || (typeof v.lastSync==="string" && new Date(v.lastSync).toISOString()===v.lastSync));
+    if(v.applying!==null) {
+      check(hashOK(v.applying.before) && anchorOK(v.applying.target) && typeof v.applying.backup==="string");
+      check(/^tesseract-drive-recovery-[A-Za-z0-9_-]+$/.test(relative(dirname(root),v.applying.backup)));
+    }
+    // Re-build the folder DTO so even an altered local settings file cannot leak credentials.
+    v.folder={id:v.folder.id,name:v.folder.name};
+    return v;
+  } catch {throw new DriveProviderError("setup");}
+}
+function saveSettings(dir:string,v:Saved|null) {
+  if(!v && !existsSync(dir)) return;
+  mkdirSync(dir,{recursive:true,mode:0o700});
+  const stat=lstatSync(dir);
+  if(!stat.isDirectory() || process.platform!=="win32" && stat.uid!==process.getuid?.()) throw new DriveProviderError("setup");
+  const path=join(dir,"drive-sync.json");
+  if(!v) {rmSync(path,{force:true});return;}
+  if(process.platform!=="win32") chmodSync(dir,0o700);
+  const temp=join(dir,"drive-sync."+randomUUID());
+  try {
+    writeFileSync(temp,JSON.stringify(v),{flag:"wx",mode:0o600,flush:true});
+    renameSync(temp,path);
+  } finally {rmSync(temp,{force:true});}
+}
+
+export class DriveSync {
+  readonly #root:string;
+  readonly #dir:string;
+  readonly #provider:DriveProvider;
+  readonly #calendarLinked:()=>boolean;
+  #settings:Saved|null=null;
+  #storageError=false;
+  #started=false;
+  #job:Promise<void>|null=null;
+  #cancelAuth:(()=>void)|null=null;
+  #phase:Phase="idle";
+  #error:Issue|null=null;
+  #incoming:Incoming[]=[];
+  #recovery:string|null=null;
+  #previewDigest:string|null=null;
+
+  constructor(dataDir:string, options:Options={}) {
+    this.#root=resolve(dataDir);
+    this.#dir=options.dir??join(homedir(),".tesseract","drive",sha256(this.#root));
+    this.#provider=options.provider??createDriveProvider(this.#dir);
+    this.#calendarLinked=options.calendarLinked??(()=>false);
+    try {
+      const rel=relative(this.#root,this.#dir);
+      if(!(rel===".." || rel.startsWith(".."+sep) || isAbsolute(rel))) throw new DriveProviderError("setup");
+      this.#settings=readSettings(this.#dir,this.#root);
+      this.#recovery=this.#settings?.applying?.backup??null;
+    } catch(e) {this.#storageError=true; this.#fail(e);}
+  }
+
+  status() {
+    let info:ReturnType<DriveProvider["state"]>={configured:false,account:null};
+    try {info=this.#provider.state();} catch(e){this.#fail(e);}
+    const {account,configured}=info;
+    const settings=this.#settings;
+    const mismatch=settings && settings.owner!==account?.id;
+    const error=mismatch && account ? driveIssue(new DriveProviderError("auth")) : this.#error;
+    const folder=mismatch ? null : settings?.folder??null;
+    const busy=!!this.#job;
+    const phase:Phase=busy ? "syncing" : error ? "error" : !account ? "disconnected" : !folder ? "choose-folder" : this.#phase;
+    return {available:true as const,configured,...(!configured?{clientFile:join(homedir(),".tesseract","google-drive-client.json")}:{ }),
+      account:account?{email:account.email}:null,folder,busy,pendingAuth:!!this.#cancelAuth,phase,
+      restorePending:!mismatch && !!settings?.applying, lastSync:mismatch ? null : settings?.lastSync??null,error,
+      incoming:mismatch ? [] : this.#incoming,recovery:mismatch ? null : this.#recovery,canUse:phase==="review" && !!this.#previewDigest};
+  }
+  #save(v:Saved|null) {
+    saveSettings(this.#dir,v); this.#settings=v;this.#storageError=false;
+  }
+  #fail(e:unknown) {
+    this.#previewDigest=null;
+    if(e instanceof DriveChangeConflict){this.#phase="conflict";this.#error=null;}
+    else {this.#phase="error";this.#error=driveIssue(e);}
+  }
+  #clearReview() { this.#incoming=[];this.#previewDigest=null;this.#phase="idle";this.#error=null; }
+  #owner() {
+    if(this.#storageError) throw new DriveProviderError("setup");
+    const {account,configured}=this.#provider.state();
+    if(!configured) throw new DriveProviderError("setup");
+    if(!account || this.#settings && account.id!==this.#settings.owner) throw new DriveProviderError("auth");
+    return account.id;
+  }
+  #selected() {
+    this.#owner();
+    if(!this.#settings) throw new DriveProviderError("folder");
+    return this.#settings;
+  }
+  #run(task:()=>Promise<void>) {
+    if(this.#job) throw new DriveChangeConflict();
+    this.#error=null;
+    // Claim the slot synchronously before any user action, callback or network request.
+    this.#job=Promise.resolve().then(task).catch(e=>this.#fail(e)).finally(()=>{this.#job=null;});
+    return this.#job;
+  }
+  async settled(){await this.#job;}
+  start() {
+    if(this.#started) return;
+    this.#started=true;
+    if(!this.#settings) return;
+    try {
+      // A disconnected interrupted restore retains only its local safety
+      // barrier. Do not start any synchronization until the owner reconnects.
+      if(this.#settings.applying && !this.#provider.state().account) return;
+      this.sync();
+    } catch(e) {this.#fail(e);}
+  }
+  sync() {
+    if(this.#job)return;
+    void this.#run(()=>this.#sync());
+  }
+  async connect(pick=false):Promise<{url:string}> {
+    if(this.#job) throw new DriveChangeConflict();
+    if(this.#storageError) throw new DriveProviderError("setup");
+    return new Promise((resolve,reject)=>{
+      void this.#run(async()=>{
+        try {
+          const owner=pick?this.#owner():null;
+          const auth=pick?await this.#provider.pickFolder():await this.#provider.connect();
+          this.#cancelAuth=auth.cancel; resolve({url:auth.url});
+          const selected=await auth.done;
+          if(owner && selected) this.#saveFolder(owner,selected);
+          else this.#clearReview();
+        } catch(e){reject(e);throw e;}
+        finally {this.#cancelAuth=null;}
+      });
+    });
+  }
+  async cancel() {if(this.#cancelAuth) {this.#cancelAuth(); await this.#job;this.#error=null;this.#phase="idle";}}
+  disconnect() {
+    return this.#run(async()=>{
+      await this.#provider.disconnect();
+      // Do not discard an interrupted transaction on sign-out. Otherwise a
+      // fresh link could accidentally publish a mixed workspace as a new root.
+      if(!this.#settings?.applying) {this.#save(null);this.#recovery=null;}
+      this.#clearReview();
+    });
+  }
+  async folders() {
+    this.#owner();return this.#provider.folders();
+  }
+  choose(input:{id:string}|{name:string}) {
+    return this.#run(async()=>{
+      const owner=this.#owner();
+      conflictUnless(!this.#settings?.applying || "id" in input);
+      const folder="id" in input ? await this.#provider.folder(input.id) : await this.#provider.createFolder(input.name);
+      this.#saveFolder(owner,folder);
+    });
+  }
+  #saveFolder(owner:string,folder:Folder) {
+    if(this.#owner()!==owner) throw new DriveProviderError("auth");
+    const prior=this.#settings;
+    // Mixed restores have no safe baseline. Reconnect and retry is safe, but
+    // changing the destination must never promote an interrupted restore.
+    conflictUnless(!prior?.applying || prior.folder.id===folder.id);
+    this.#save(prior?.folder.id===folder.id?{...prior,folder}:{version:1,owner,folder,baseline:null,lastSync:null,applying:null});
+    this.#clearReview();this.#recovery=this.#settings?.applying?.backup??null;
+  }
+  async #list(saved:Saved) {
+    if(this.#selected().owner!==saved.owner) throw new DriveProviderError("auth");
+    const index=indexDrive(await this.#provider.list(saved.folder.id));
+    if(this.#owner()!==saved.owner) throw new DriveProviderError("auth");
+    if(saved.baseline) check(index.manifests.get(saved.baseline.id)?.parent===saved.baseline.parent);
+    return index;
+  }
+  #current(saved:Saved,baseline:Anchor) {
+    this.#save({...saved,baseline,applying:null,lastSync:new Date().toISOString()});
+    this.#clearReview();this.#phase="current";
+  }
+  async #review(index:Index,local?:DriveSnapshot) {
+    const incoming:Incoming[]=[];
+    for(const id of index.heads) incoming.push(summary(await inspectRevision(this.#provider,index,id)));
+    this.#incoming=incoming;this.#previewDigest=null;
+    if(!this.#settings?.baseline && !this.#settings?.applying && local && freshForDrive(local) && incoming.length===1) {
+      this.#phase="review";this.#previewDigest=describeSnapshot(local).digest;
+    } else this.#phase="conflict";
+  }
+
+  async #sync() {
+    this.#clearReview();
+    let saved=this.#selected();
+    // Check the account, folder permissions and listing before opening local files.
+    const selected=await this.#provider.folder(saved.folder.id);
+    if(selected.id!==saved.folder.id) throw new DriveProviderError("folder");
+    if(selected.name!==saved.folder.name){saved={...saved,folder:selected};this.#save(saved);}
+    const index=await this.#list(saved);
+    let local:DriveSnapshot;
+    try {
+      if(saved.applying) resumeDriveApply(this.#root);
+      local=await captureDriveSnapshot(this.#root);
+    }
+    catch(e) {
+      // A damaged local record must not make a separate, verified copy of
+      // Drive inaccessible. No local writes or uploads follow this failure.
+      await this.#review(index);
+      throw e;
+    }
+    const description=describeSnapshot(local);
+    if(saved.applying) {
+      const {target,before}=saved.applying;
+      check(index.manifests.get(target.id)?.parent===target.parent);
+      // A crash after COMMIT but before the preference rename is recognized by
+      // exact content, not timestamps. A mixed result is never uploaded.
+      if(description.digest===target.digest) saved={...saved,baseline:target,applying:null};
+      else if(description.digest===before) saved={...saved,applying:null};
+      else return this.#review(index);
+      this.#save(saved);
+    }
+    const base=saved.baseline;
+    if(index.heads.length>1) return this.#review(index);
+    const head=index.heads[0]??null;
+    if(head===base?.id && description.digest===base.digest) {
+      assertAvailable(index,description.parts);
+      return this.#current(saved,base);
+    }
+    if(head===null || head===base?.id) {
+      if(!head && base) throw new InvalidDriveData();
+      const next=await writeSnapshot(this.#provider,saved.folder.id,index,head,description,async()=>{
+        const checked=await this.#list(saved);
+        conflictUnless(isDeepStrictEqual(checked.heads,index.heads));
+        assertAvailable(checked,description.parts);
+        conflictUnless(describeSnapshot(await captureDriveSnapshot(this.#root)).digest===description.digest);
+      });
+      const listed=await this.#list(saved);
+      check(listed.manifests.get(next.id)?.parent===head);
+      assertAvailable(listed,next.parts);
+      if(listed.heads.length!==1 || listed.heads[0]!==next.id) return this.#review(listed);
+      // A new local edit at the very end of the upload remains a local change against this base.
+      this.#current(saved,anchor(next));
+      if(describeSnapshot(await captureDriveSnapshot(this.#root)).digest!==description.digest) this.#phase="idle";
+      return;
+    }
+
+    const remote=await inspectRevision(this.#provider,index,head);
+    if(description.digest===remote.digest) {
+      check(isDeepStrictEqual(remote.summary,description.summary));
+      return this.#current(saved,anchor(remote));
+    }
+    this.#incoming=[summary(remote)];
+    if(!base || base.digest!==description.digest) {
+      this.#phase=(!base && freshForDrive(local))?"review":"conflict";
+      if(this.#phase==="review") this.#previewDigest=description.digest;
+      return;
+    }
+    // Validate parent references from the actual immutable bytes, not filenames.
+    // Bound the depth of a single automatic fast-forward on an untrusted folder.
+    let node=remote;
+    for(let n=0;node.parent!==base.id;n++) {
+      conflictUnless(n<128 && node.parent);
+      node=await inspectRevision(this.#provider,index,node.parent);
+    }
+    return this.#apply(saved,index,local,remote);
+  }
+  async #apply(saved:Saved,index:Index,local:DriveSnapshot,remote:Revision) {
+    const own=describeSnapshot(local);
+    const snapshot=await readSnapshot(this.#provider,index,remote,own);
+    const fresh=await this.#list(saved);
+    conflictUnless(fresh.heads.length===1 && fresh.heads[0]===remote.id);
+    assertAvailable(fresh,remote.parts);
+    const previous=this.#recovery;
+    await applyDriveSnapshot(this.#root,local,snapshot,{
+      calendarLinked:this.#calendarLinked(),
+      checkpoint:backup=>{
+        this.#save({...saved,applying:{before:own.digest,target:anchor(remote),backup}});
+        this.#recovery=backup;
+      },
+      commit:()=>{
+        this.#current(saved,anchor(remote));
+        this.#recovery=previous;
+      },
+    });
+  }
+  use(id:string) {
+    const preview=this.#previewDigest;
+    return this.#run(async()=>{
+      const saved=this.#selected();
+      conflictUnless(preview && !saved.baseline && !saved.applying && this.#incoming.length===1 && this.#incoming[0]?.id===id);
+      const index=await this.#list(saved);
+      conflictUnless(index.heads.length===1 && index.heads[0]===id);
+      const local=await captureDriveSnapshot(this.#root);
+      conflictUnless(freshForDrive(local) && describeSnapshot(local).digest===preview);
+      await this.#apply(saved,index,local,await inspectRevision(this.#provider,index,id));
+    });
+  }
+  recover(id:string) {
+    return this.#run(async()=>{
+      let copy:DriveSnapshot;
+      if(id==="local") copy=await captureDriveSnapshot(this.#root);
+      else {
+        conflictUnless(this.#incoming.some(i=>i.id===id));
+        const listed=await this.#list(this.#selected());
+        conflictUnless(listed.heads.includes(id));
+        const remote=await inspectRevision(this.#provider,listed,id);
+        const local=await captureDriveSnapshot(this.#root).catch(()=>undefined);
+        copy=await readSnapshot(this.#provider,listed,remote,local && describeSnapshot(local));
+      }
+      this.#recovery=(await stageDriveSnapshot(this.#root,copy)).path;
+    });
+  }
+}

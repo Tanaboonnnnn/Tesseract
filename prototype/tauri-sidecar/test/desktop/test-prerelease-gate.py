@@ -10,6 +10,11 @@ SHA = "a" * 40
 
 
 class GateTest(unittest.TestCase):
+    def test_drive_proof_and_rc2_are_required(self):
+        self.assertEqual(G["BRANCH"], "feature/drive-sync-rc2")
+        self.assertEqual(G["VERSION"], "1.0.2-rc.2")
+        self.assertIn("installedDriveDisconnected", G["PROOFS"])
+
     def fixture(self, root):
         tested = root / "tested"
         for platform, (source, _release, sums, old) in G["FILES"].items():
@@ -19,13 +24,13 @@ class GateTest(unittest.TestCase):
             binary.write_bytes((platform + " installer test bytes\n").encode())
             digest = G["sha256"](binary)
             (folder / sums).write_text(digest + "  " + source + "\n", encoding="ascii")
-            receipt = {"platform": platform, "from": "1.0.1", "to": "1.0.2-rc.1", "commit": SHA,
+            receipt = {"platform": platform, "from": "1.0.1", "to": "1.0.2-rc.2", "commit": SHA,
                        "oldSha256": old, "sha256": digest, "oldBuild": "1"*64, "newBuild": "2"*64,
                        **{key: True for key in G["PROOFS"]}}
             if platform == "windows":
                 receipt.update(mode="binary-only uninstall then same-state install", directOverwrite="refused exit 4")
             else:
-                receipt.update(mode="same-package apt upgrade no purge", debVersion="1.0.2~rc.1")
+                receipt.update(mode="same-package apt upgrade no purge", debVersion="1.0.2~rc.2")
             (folder / (platform + "-upgrade.json")).write_text(json.dumps(receipt), encoding="utf8")
         return tested
 
@@ -34,7 +39,7 @@ class GateTest(unittest.TestCase):
         workflow = workflow_path.read_text(encoding="utf-8")
         repo = "github.repository_id == '1471748703'"
         attempt = "github.run_attempt == 1"
-        ref = "github.ref_name == 'release/tesseract-1.0.2-rc.1'"
+        ref = "github.ref_name == 'feature/drive-sync-rc2'"
         def extract(text):
             lines = text.splitlines()
             found = {}
@@ -77,10 +82,12 @@ class GateTest(unittest.TestCase):
     def test_wrong_or_missing_receipts_cannot_produce_output(self):
         cases = [("windows", "directOverwrite", "allowed"),
                  ("windows", "commit", "b"*40), ("windows", "to", "1.0.2"),
-                 ("windows", "oldSha256", "0"*64), ("ubuntu", "debVersion", "1.0.2-rc.1"),
+                 ("windows", "oldSha256", "0"*64), ("ubuntu", "debVersion", "1.0.2-rc.2"),
                  ("ubuntu", "sha256", "0"*64), ("ubuntu", "newBuild", "1"*64),
                  ("ubuntu", "retainedProfile", 1), ("ubuntu", "from", "1.0.0"),
-                 ("ubuntu", "installedStdioReopen", None)]
+                 ("ubuntu", "installedStdioReopen", None),
+                 ("windows", "installedDriveDisconnected", False),
+                 ("ubuntu", "installedDriveDisconnected", None)]
         for platform, key, modified in cases:
             with self.subTest(key=key), tempfile.TemporaryDirectory() as work:
                 root = Path(work)

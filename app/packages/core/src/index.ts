@@ -9,6 +9,8 @@ export * from "./visuals.ts";
 export * from "./classroom.ts";
 
 export * from "./backup.ts";
+export { captureDriveSnapshot, captureDriveSnapshotSync, stageDriveSnapshot, type DriveSnapshot, type DriveSummary } from "./drive-snapshot.ts";
+export { applyDriveSnapshot, DriveChangeConflict, freshForDrive, resumeDriveApply } from "./drive-apply.ts";
 
 export * from "./course-package.ts";
 

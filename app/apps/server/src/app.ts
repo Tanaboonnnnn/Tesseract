@@ -54,6 +54,7 @@ import type { GeminiControl } from "./gemini/control.ts";
 import { detectFunnel, GeminiSetupError } from "./gemini/funnel.ts";
 import { geminiOrigin } from "./gemini/gateway.ts";
 import type { LocalMcpControl } from "./local-mcp.ts";
+import { driveIssue, type DriveSync } from "./drive-sync.ts";
 import type { PhoneControl } from "./phone.ts";
 
 export interface AppOptions {
@@ -78,6 +79,7 @@ export interface AppOptions {
   gemini?: GeminiControl;
   /** Phone & tablet (LAN) switch for the desktop app. Omit when not started by the launcher. */
   phone?: PhoneControl;
+  drive?: DriveSync;
 }
 
 export const SESSION_COOKIE = "sbh_session";
@@ -353,6 +355,54 @@ export function createApp(store: Store, options: AppOptions): Hono {
   // Connecting opens a browser on this PC and stores a token here: this machine only.
   const localOnly = (c: Context) =>
     isLocal(c) ? null : c.json({ error: "FORBIDDEN", message: "Do this on the computer running Tesseract" }, 403);
+  // Drive controls never follow pairing or extra --allow-host names. Even GET
+  // may expose an account or refresh a credential and belongs to this desktop only.
+  api.use("/drive/*", async (c,next) => {
+    const origin=c.req.header("origin")?.toLowerCase();
+    if (!isLocal(c) || origin && origin!=="http://"+c.req.header("host")?.toLowerCase() ||
+        c.req.header("sec-fetch-site")==="cross-site") {
+      return c.json({error:"FORBIDDEN",message:"Use the local desktop window."},403);
+    }
+    await next();
+  });
+  const drive=options.recoveryPreview ? undefined : options.drive;
+  api.get("/drive", c=>c.json(drive?.status()??{available:false}));
+  api.get("/drive/folders",async c=>{
+    if(!drive) return c.json({error:"UNAVAILABLE",message:"Use the desktop app."},404);
+    try {return c.json({folders:await drive.folders()});}
+    catch(e) {const issue=driveIssue(e);return c.json({error:issue.code,message:issue.message},400);}
+  });
+  api.post("/drive/:action",bodyLimit({maxSize:4096}),async c=>{
+    if(!drive) return c.json({error:"UNAVAILABLE",message:"Use the desktop app."},404);
+    if(!/^application\/json(?:\s*;|$)/i.test(c.req.header("content-type")??"")) {
+      return c.json({error:"UNSUPPORTED",message:"Use JSON."},415);
+    }
+    const action=c.req.param("action");
+    const body=await json(c), keys=Object.keys(body);
+    const invalid=()=>c.json({error:"VALIDATION",message:"Invalid Drive request."},400);
+    try {
+      if(action==="folder"){
+        if(keys.length!==1) return invalid();
+        if(typeof body.id==="string") await drive.choose({id:body.id});
+        else if(typeof body.name==="string") await drive.choose({name:body.name});
+        else return invalid();
+      } else if(action==="use"||action==="recover"){
+        if(keys.length!==1 || typeof body.id!=="string" || !/^(?:local|[a-f0-9]{64})$/.test(body.id)) return invalid();
+        if(action==="use") await drive.use(body.id); else await drive.recover(body.id);
+      } else {
+        if(keys.length!==0) return invalid();
+        switch(action){
+          case "connect": return c.json(await drive.connect());
+          case "pick": return c.json(await drive.connect(true));
+          case "cancel": await drive.cancel();break;
+          case "disconnect": await drive.disconnect();break;
+          case "sync": drive.sync();break;
+          default: return c.json({error:"NOT_FOUND",message:"No such Drive operation."},404);
+        }
+      }
+      return c.json(drive.status());
+    } catch(e) {const issue=driveIssue(e);return c.json({error:issue.code,message:issue.message},400);}
+  });
   const classroom = new ClassroomStore(store.dataDir);
   const courseId = (title: string) => title.normalize("NFKD").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60).replace(/-$/, "");
   api.post("/learning", bodyLimit({ maxSize: 8192 }), async (c) => {

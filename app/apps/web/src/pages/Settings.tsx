@@ -1,12 +1,13 @@
 /**
- * Settings (SPEC §6): appearance (layout, colours, mode, transparency), phone & tablet access, remote access.
- * Everything here is per device except the two access switches, which only this PC can change.
+ * Settings (SPEC §6): appearance, Google Drive, phone & tablet access, remote access.
+ * Drive and access controls are managed from the host PC.
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Smartphone } from "lucide-react";
 import { useMemo, useState } from "react";
 import { renderSVG } from "uqr";
 import { Link } from "react-router";
+import { DriveAccess } from "../components/DriveAccess.tsx";
 import { GeminiAccess } from "../components/GeminiAccess.tsx";
 import { RemoteAccess } from "../components/RemoteAccess.tsx";
 import { ThemeToggle } from "../components/ThemeToggle.tsx";
@@ -39,6 +40,7 @@ export function Settings() {
           </div>
         </div>
       </Card>
+      <DriveAccess />
       <Card className="mb-6">
         <SectionTitle>Phone &amp; tablet</SectionTitle>
         <PhoneAccess />

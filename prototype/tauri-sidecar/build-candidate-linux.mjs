@@ -15,7 +15,7 @@ assert(/(?:^|\n)ID="?ubuntu"?(?:\n|$)/.test(osRelease) && /(?:^|\n)VERSION_ID="?
 const root = fileURLToPath(new URL('.', import.meta.url));
 const app = path.join(root, 'src-tauri');
 const configName = 'tauri.candidate-linux.conf.json';
-const debVersion = '1.0.2~rc.1';
+const debVersion = '1.0.2~rc.2';
 const config = JSON.parse(await fs.readFile(path.join(app, configName), 'utf8'));
 const cli = '@tauri-apps/cli@2.13.0';
 const triple = 'x86_64-unknown-linux-gnu';
@@ -25,7 +25,7 @@ const releaseTarget = path.join(app, 'target', 'candidate-linux');
 const bundle = path.join(releaseTarget, triple, 'release', 'bundle', 'deb');
 assert.equal(config.identifier, 'dev.tesseract.desktop-candidate');
 assert.equal(config.mainBinaryName, debName);
-assert.equal(config.version, "1.0.2-rc.1", "Tauri package version does not match the prerelease");
+assert.equal(config.version, "1.0.2-rc.2", "Tauri package version does not match the prerelease");
 assert.deepEqual(config.bundle.targets, ['deb']);
 assert.equal(config.bundle.createUpdaterArtifacts, false);
 assert.deepEqual(config.bundle.externalBin, [], 'Do not install a generic global sidecar');

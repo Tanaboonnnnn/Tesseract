@@ -1,0 +1,17 @@
+# Tesseract Desktop 1.0.2-rc.2 verification
+
+This prerelease extends [v1.0.2-rc.1](https://github.com/Tanaboonnnnn/Tesseract/releases/tag/v1.0.2-rc.1) on `feature/drive-sync-rc2`. It retains the citation handoff and adds opt-in [Google Drive sync](DRIVE.md). The app and NSIS use `1.0.2-rc.2`; the Debian control version is `1.0.2~rc.2`, after RC1 and before 1.0.2. The Candidate installation, state locations and native handshake protocol are unchanged.
+
+## Required evidence
+
+- One first-attempt branch push runs read-only verification on Windows Server 2025 x64 and Ubuntu 24.04 amd64. No tag, publishing, updater or npm operation is part of verification.
+- Verify type-check, unit tests, compiled builds, packaged startup with an empty PATH, citation routing, Studio, workspace migration and the installed app on both platforms. Both installed systems must prove that Drive is disconnected by default and include that fact in their upgrade receipts.
+- Exercise the compiled web application and bundled server with two isolated profiles. Google's network responses and the external consent and Picker callbacks are simulated. Check browser handoff, folder creation, the authorized list and Picker selection, manual sync, server restart without a payload transfer, a second computer's preview and restore, and disconnect. No live Google identity, Picker service or real user data is involved. Run the compiled smoke from `app/` with `node scripts/drive-settings-smoke.mjs` after `npm run build:desktop`. Set `TESSERACT_PLAYWRIGHT_ENTRY` to an isolated Playwright Core `index.mjs` and `TESSERACT_CHROMIUM` to the browser executable.
+- On disposable runners, compare pinned 1.0.1 installers with the exact RC2 packages. Windows refuses a direct overwrite; close the Candidate and its MCP clients, back up the state, then uninstall the binaries only and install the new version. Ubuntu tests an in-place same-package apt upgrade without purging. An additional Ubuntu test runs the extracted 1.0.1 and RC1 sidecars separately against throwaway data, followed by RC2 and a restart. This is not proof of a Windows RC1 upgrade or automatic rollback.
+- Require all five jobs, including **Exact 1.0.2-rc.2 native upgrades verified (artifacts only)**, to pass on the exact intended commit. The aggregate artifact `Tesseract-1.0.2-rc.2-verified-installers` is retained for one day. Verify its source, workflow/run, attempt, archive digest, Windows and Ubuntu upgrade receipts, byte sizes, and SHA-256 values.
+
+## Separate prerelease publication
+
+Prepare a draft at the exact tested commit. Do not move tags or change the default branch. Attach only the verified Windows x64 Setup, Ubuntu 24.04 amd64 package and `SHA256SUMS.txt`; keep both QA receipts and browser evidence out of the release. Include the full Windows source-install block from [RELEASE-WINDOWS.md](RELEASE-WINDOWS.md), clearly separated from the native installation instructions. State that installers are unsigned and Google testing was synthetic. Check the draft and asset digests, publish as **prerelease** only, then verify the public tag, all three assets and unchanged v1.0.1 Latest.
+
+Before promising real account interoperability, perform a separately authorized test with a dedicated Google project and disposable account on two computers. Confirm browser consent, private folder access, unchanged startup behavior, offline edits, recovery on concurrent edits, revoked grants and deletion of a test folder. A simulated service cannot establish that Google's live consent or Picker UI works.

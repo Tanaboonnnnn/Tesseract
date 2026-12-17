@@ -7,17 +7,17 @@ import shutil
 import sys
 from pathlib import Path
 
-VERSION = "1.0.2-rc.1"
-BRANCH = "release/tesseract-1.0.2-rc.1"
+VERSION = "1.0.2-rc.2"
+BRANCH = "feature/drive-sync-rc2"
 REPO = "Tanaboonnnnn/Tesseract"
 OLD_VERSION = "1.0.1"
 FILES = {
-    "windows": ("Tesseract-Desktop-Candidate-windows-x64-setup.exe", "Tesseract-1.0.2-rc.1-Windows-x64-Setup.exe",
+    "windows": ("Tesseract-Desktop-Candidate-windows-x64-setup.exe", "Tesseract-1.0.2-rc.2-Windows-x64-Setup.exe",
                 "SHA256SUMS.txt", "424767b2a2d920651855a378fd6eb9398721f2cfa330fcc7092c98805e4c8eee"),
-    "ubuntu": ("Tesseract-Desktop-Candidate-ubuntu-24.04-amd64.deb", "Tesseract-1.0.2-rc.1-Ubuntu-24.04-amd64.deb",
+    "ubuntu": ("Tesseract-Desktop-Candidate-ubuntu-24.04-amd64.deb", "Tesseract-1.0.2-rc.2-Ubuntu-24.04-amd64.deb",
                "SHA256SUMS-ubuntu-24.04-amd64.txt", "7343b9b7e1ac9add1c8b0e67031c184b26a40a22c3cde8bb0581e247bf1d86b9"),
 }
-PROOFS = ("retainedWorkspace", "retainedProfile", "installedNewModelPreview", "installedStdioReopen")
+PROOFS = ("retainedWorkspace", "retainedProfile", "installedNewModelPreview", "installedStdioReopen", "installedDriveDisconnected")
 LIMIT = 100_000_000
 
 
@@ -37,7 +37,7 @@ def verify_receipt(j, platform, old, commit, actual):
         assert j["directOverwrite"] == "refused exit 4"
     else:
         assert j["mode"] == "same-package apt upgrade no purge"
-        assert j["debVersion"] == "1.0.2~rc.1"
+        assert j["debVersion"] == "1.0.2~rc.2"
 
 
 def checked_folder(root, platform, commit):

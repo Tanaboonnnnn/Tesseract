@@ -16,6 +16,7 @@ import { desktopIdentity } from "../../../scripts/desktop-identity.ts";
 import { serve } from "@hono/node-server";
 import { Store } from "@tesseract/core";
 import { googleService } from "@tesseract/gcal";
+import { DriveSync } from "./drive-sync.ts";
 import { createApp } from "./app.ts";
 import { windowControl } from "./window.ts";
 import { remoteControl } from "./remote.ts";
@@ -107,6 +108,10 @@ if (launchId !== undefined && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.
 }
 const desktop = desktopBase && (launchId === undefined ? desktopBase : { ...desktopBase, launchId });
 
+// No automatic egress in source previews, CLI, remote MCP or non-desktop hosts.
+const drive = desktop && supervised && !preview
+  ? new DriveSync(store.dataDir, {calendarLinked:()=>google?.status().connected??false}) : undefined;
+
 function buildApp() {
   return createApp(store, {
     allowedHosts: [
@@ -128,6 +133,7 @@ function buildApp() {
     localMcp,
     gemini,
     phone,
+    drive,
   });
 }
 let app = buildApp();
@@ -189,7 +195,13 @@ function listen() {
   return s as typeof s & { closeAllConnections?: () => void; closeIdleConnections?: () => void };
 }
 let server = listen();
-server.once("listening", () => { if (!closing) { void localMcp?.restore(); void gemini?.restore(); } });
+server.once("listening", () => {
+  if (closing) return;
+  void localMcp?.restore();
+  void gemini?.restore();
+  // Only once per desktop launch, after listen. Rebinding the phone port must not resync.
+  setImmediate(()=>{ if(!closing) drive?.start(); });
+});
 if (supervised) {
   // This pipe belongs to the GUI server only; external MCP clients own their own stdio.
   let line = "";

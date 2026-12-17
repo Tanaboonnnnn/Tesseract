@@ -15,13 +15,13 @@ export const requireImport: (ok: unknown, code: string) => asserts ok = (ok, cod
 const valid = (x: unknown) => requireImport(x, "INVALID_CLASSROOM");
 const hashPattern = /^[0-9a-f]{64}$/;
 const iso = (s: unknown) => typeof s === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(s) && Number.isFinite(Date.parse(s));
-const projection = [
+export const projection = [
   ["revisions", "sequence,revision_id,course_id,title,created_at,body,request_id,payload_hash"],
   ["history", "rowid,revision_id"], ["published", "rowid,course_id,revision_id"],
   ["attempts", "rowid,attempt_id,revision_id,lesson_id,question_id,question_hash,answer,score,created_at"],
   ["journal", "rowid,at,action,revision_id"],
 ] as const;
-const normSchema = (db: DatabaseSync) => JSON.stringify(db.prepare(
+export const normSchema = (db: DatabaseSync) => JSON.stringify(db.prepare(
   "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name LIMIT 33",
 ).all().map(r => [r.type,r.name,r.tbl_name,typeof r.sql === "string" ? r.sql.match(/[a-z_][a-z_0-9]*|[0-9]+|[^\s]/gi)?.map(token=>token.toLowerCase()) : r.sql]));
 type Counters = { courses: number; revisions: number; attempts: number };
