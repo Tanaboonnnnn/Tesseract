@@ -31,7 +31,7 @@ def fetch(dest, platform, version, reference):
 if __name__ == "__main__":
     assert sys.argv[1:] in (["windows"], ["ubuntu"])
     assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-    assert os.environ.get("GITHUB_REF_NAME") == "qa/tesseract-drive-1.0.4-native"
+    assert os.environ.get("GITHUB_REF_NAME") in {"qa/tesseract-drive-1.0.4-native", "qa/tesseract-drive-1.0.4-ubuntu-contract-native"}
     platform=sys.argv[1]
     assert (platform == "windows" and os.name == "nt") or (platform == "ubuntu" and sys.platform == "linux")
     dest=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)/"qa-release-reference"

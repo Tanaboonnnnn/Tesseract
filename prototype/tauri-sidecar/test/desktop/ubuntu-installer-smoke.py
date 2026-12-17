@@ -231,7 +231,7 @@ def run_lifecycle(deb, want):
     assert os.geteuid() != 0, "Native launch must be non-root"
     assert not any(p.exists() for p in (BIN, DESKTOP, PAYLOAD)) and not installed(), "Not a clean runtime runner"
     verify_package(deb, "1.0.4")
-    assert os.environ.get("GITHUB_REF_NAME") == "qa/tesseract-drive-1.0.4-native"
+    assert os.environ.get("GITHUB_REF_NAME") in {"qa/tesseract-drive-1.0.4-native", "qa/tesseract-drive-1.0.4-ubuntu-contract-native"}
     baseline_dir=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)/"qa-release-reference"
     old=(baseline_dir/"Tesseract-1.0.1-Ubuntu-24.04-amd64.deb").resolve(strict=True)
     old_digest="7343b9b7e1ac9add1c8b0e67031c184b26a40a22c3cde8bb0581e247bf1d86b9"
