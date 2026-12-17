@@ -14,12 +14,12 @@ jobs:
       github.event_name == 'push' &&
       github.run_attempt == 1 &&
       github.ref == 'refs/heads/qa/windows-inert-workspace-parented-20261217' &&
-      github.event.before == 'addb521b9643f6b8fa5439c22a70edbc07c498b5' &&
+      github.event.before == '721265b41bdcd0db0411366b9eab17f18bba257a' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
       github.event.forced == false
-    runs-on: windows-2025
+    runs-on: windows-2025-vs2026
     timeout-minutes: 5
     steps:
       - name: Read exact official installer without launching it
@@ -27,12 +27,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          if ($env:ImageVersion -ne '20261213.363.1' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') { throw 'Unreviewed runner image or architecture' }
+          if ($env:ImageVersion -ne '20261213.340.1' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') { throw 'Unreviewed runner image or architecture' }
           $head = $env:GITHUB_SHA
           if ($head -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid commit' }
           $revision = Invoke-RestMethod -TimeoutSec 20 -Uri "https://api.github.com/repos/Tanaboonnnnn/Tesseract/commits/$head"
-          if ($revision.sha -cne $head -or @($revision.parents).Count -ne 1 -or $revision.parents[0].sha -cne 'addb521b9643f6b8fa5439c22a70edbc07c498b5') { throw 'Unexpected tested HEAD parent' }
-          if (@($revision.files).Count -ne 1 -or $revision.files[0].filename -cne '.github/workflows/tesseract-native-preflight-20261217.yml' -or $revision.files[0].status -ne 'added') { throw 'Preflight revision is not the single reviewed workflow addition' }
+          if ($revision.sha -cne $head -or @($revision.parents).Count -ne 1 -or $revision.parents[0].sha -cne '721265b41bdcd0db0411366b9eab17f18bba257a') { throw 'Unexpected tested HEAD parent' }
+          if (@($revision.files).Count -ne 1 -or $revision.files[0].filename -cne '.github/workflows/tesseract-native-preflight-20261217.yml' -or $revision.files[0].status -ne 'modified') { throw 'Preflight revision is not the single reviewed workflow modification' }
           $root = 'C:\Program Files\7-Zip'
           $exe = Get-Item -LiteralPath (Join-Path $root '7z.exe')
           $dll = Get-Item -LiteralPath (Join-Path $root '7z.dll')
