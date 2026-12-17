@@ -19,13 +19,28 @@ import { candidateNativeShellEnv } from './candidate-native-shell-env.mjs';
 import { installedStudio } from './installed-studio-contract.mjs';
 import { stdioStudio } from './installed-stdio-studio.mjs';
 
-const { values } = parseArgs({ options: { installer: { type: 'string' }, 'product-name': { type: 'string' }, candidate: { type: 'boolean' } } });
+const { values } = parseArgs({ options: { installer: { type: 'string' }, 'product-name': { type: 'string' },
+  candidate: { type: 'boolean' }, 'candidate-phase': { type: 'string' } } });
 assert.equal(process.platform, 'win32');
 assert.equal(process.arch, 'x64');
 assert(process.env.TESSERACT_INSTALLER_SMOKE === '1' && process.env.CI === 'true' &&
   process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_ENVIRONMENT === 'github-hosted',
   'Installer smoke requires an explicitly enabled, disposable GitHub-hosted Windows runner');
 const isCandidate = values.candidate === true;
+const phase = values['candidate-phase'];
+assert(isCandidate ? ['migration', 'clean'].includes(phase) : phase === undefined,
+  'Candidate QA requires exactly one migration or fresh-VM phase; published Preview has neither');
+const migrationPhase = isCandidate && phase === 'migration';
+const cleanPhase = isCandidate && phase === 'clean';
+if (isCandidate) {
+  assert.equal(process.env.GITHUB_REPOSITORY_ID, '1471748703');
+  assert.equal(process.env.GITHUB_REF, 'refs/heads/fix/drive-stable');
+  assert.equal(process.env.GITHUB_EVENT_NAME, 'push');
+  assert.equal(process.env.GITHUB_RUN_ATTEMPT, '1');
+  assert.match(process.env.GITHUB_RUN_ID ?? '', /^[1-9][0-9]*$/);
+  assert.match(process.env.GITHUB_SHA ?? '', /^[0-9a-f]{40}$/);
+  assert.equal(process.env.GITHUB_JOB, migrationPhase ? 'verify' : 'windows-candidate-runtime');
+}
 const product = values['product-name'];
 assert.equal(product, isCandidate ? 'Tesseract Desktop Candidate' : 'Tesseract Preview', 'Refusing the wrong package');
 assert(values.installer && path.isAbsolute(values.installer), 'Pass the absolute CI-built NSIS installer path');
@@ -57,8 +72,28 @@ assert.deepEqual([proof.type, proof.product, proof.filename, proof.target, (isCa
   [isCandidate ? 'unsigned-nsis-desktop-candidate' : 'unsigned-nsis-test-preview', product, path.basename(installer), 'x86_64-pc-windows-msvc', isCandidate ? 24320 : 14320]);
 if(isCandidate)assert.equal(proof.version,"1.0.2");else assert.match(proof.version,/^0\.6\.8-desktop-preview\.\d+$/);
 const oldVersions = new Map();
-let previous, rc2, installedVersion, releaseUpgrade;
-if(isCandidate) {
+let previous, rc2, installedVersion, actualCandidateLauncherSha;
+let transfer, importedUpgrade;
+if (cleanPhase) {
+  const transferRoot = path.join(process.env.RUNNER_TEMP, 'tesseract-windows-migrated-handoff');
+  const digest = b => createHash('sha256').update(b).digest('hex');
+  assert.match(process.env.WINDOWS_ARTIFACT_ID ?? '', /^[1-9][0-9]*$/);
+  assert.match(process.env.WINDOWS_ARTIFACT_SHA256 ?? '', /^[a-f0-9]{64}$/);
+  const manifest = await fs.readFile(path.join(transferRoot,'windows-transfer.json'));
+  const receipt = await fs.readFile(path.join(transferRoot,'windows-upgrade.json'));
+  assert.equal(digest(manifest), process.env.WINDOWS_TRANSFER_SHA256, 'Fresh runner must consume the official migration handoff');
+  transfer = JSON.parse(manifest);
+  importedUpgrade = JSON.parse(receipt);
+  assert.deepEqual([transfer.commit,transfer.run,transfer.attempt,transfer.job],
+    [process.env.GITHUB_SHA,process.env.GITHUB_RUN_ID,1,'verify']);
+  assert.equal(digest(receipt),transfer.upgradeSha256);
+  assert.deepEqual([proof.filename,proof.setupBytes,proof.setupSha256],
+    [transfer.installer.filename,transfer.installer.bytes,transfer.installer.sha256]);
+  assert.equal(importedUpgrade.commit,process.env.GITHUB_SHA);
+  assert.equal(importedUpgrade.sha256,proof.setupSha256);
+  assert(transfer.nativeImportPassed === true && transfer.importedStatePreserved === true);
+}
+if(migrationPhase) {
   assert.equal(process.env.GITHUB_REF_NAME, "fix/drive-stable");
   for (const [version, bytes, digest, variable] of [
     ["1.0.1", 27851474, "424767b2a2d920651855a378fd6eb9398721f2cfa330fcc7092c98805e4c8eee", "TESSERACT_UPGRADE_FROM"],
@@ -364,13 +399,22 @@ async function install(binary=installer, transition=false) {
   for (const file of [app, launcher, runtime, path.join(resources, 'node', 'provenance.json'),
     path.join(resources, 'backend', 'server.mjs'), path.join(resources, 'web', 'index.html')]) await ownedNative(file);
   if (isCandidate && binary===installer) {
-    // The app's backend fingerprint does not cover the external native DPAPI helper.
-    // Match the exact launcher preflighted by this job, never either old released installer.
-    const stagedHelper=fileURLToPath(new URL('../../src-tauri/binaries/tesseract-sidecar-x86_64-pc-windows-msvc.exe',import.meta.url));
-    const stagedInfo=await fs.lstat(stagedHelper);
-    assert(stagedInfo.isFile() && !stagedInfo.isSymbolicLink() && stagedInfo.nlink===1 &&
-      equalPath(await physicalPath(stagedHelper),stagedHelper),'Expected a regular preflighted Windows launcher');
-    assert.equal(await hashes(launcher),await hashes(stagedHelper),'Installed Windows DPAPI launcher differs from preflighted staging');
+    // The app's backend fingerprint omits the external native DPAPI helper.
+    // Windows migration uses the actual preflighted build; the separate clean
+    // VM verifies the installed helper against its official handoff hash/size.
+    const installedSha = await hashes(launcher);
+    if (migrationPhase) {
+      const stagedHelper=fileURLToPath(new URL('../../src-tauri/binaries/tesseract-sidecar-x86_64-pc-windows-msvc.exe',import.meta.url));
+      const stagedInfo=await fs.lstat(stagedHelper);
+      assert(stagedInfo.isFile() && !stagedInfo.isSymbolicLink() && stagedInfo.nlink===1 &&
+        equalPath(await physicalPath(stagedHelper),stagedHelper),'Expected a regular preflighted Windows launcher');
+      assert.equal(installedSha,await hashes(stagedHelper),'Installed Windows DPAPI launcher differs from preflighted staging');
+    } else {
+      assert.equal(installedSha,transfer.helper.sha256,'Fresh launcher differs from the official migration handoff');
+      assert.equal((await fs.stat(launcher)).size,transfer.helper.bytes);
+    }
+    if (actualCandidateLauncherSha) assert.equal(installedSha,actualCandidateLauncherSha);
+    actualCandidateLauncherSha = installedSha;
     console.log('Installed Candidate launcher matches its preflighted Windows DPAPI helper SHA-256.');
   }
   await verifyGuiBinary(app);
@@ -569,6 +613,9 @@ async function checkOldData() {
 }
 
 try {
+  byteSize = (await fs.stat(installer)).size; sha256 = await hashes(installer);
+  assert.equal(byteSize, proof.setupBytes, 'Installer size changed after preview build');
+  assert.equal(sha256, proof.setupSha256, 'Installer bytes changed after preview build');
   assert(await closed(oldPort) && await closed(previewPort), 'Existing app detected on 4320/14320; refusing to interfere');
   await listen(legacy, oldPort);
   if (isCandidate) {
@@ -590,11 +637,12 @@ try {
   finally { db.close(); }
   await fs.writeFile(oldNote, 'legacy snapshot untouched ' + randomUUID(), { flag: 'wx' });
   oldDigest = await hashes(oldDB); noteDigest = await hashes(oldNote);
-  byteSize = (await fs.stat(installer)).size; sha256 = await hashes(installer);
-  assert.equal(byteSize, proof.setupBytes, 'Installer size changed after preview build');
-  assert.equal(sha256, proof.setupSha256, 'Installer bytes changed after preview build');
-  let menu = await install(isCandidate?previous:installer);
-  if (isCandidate) {
+  let menu = await install(migrationPhase?previous:installer);
+  if (cleanPhase) {
+    assert.equal(build, importedUpgrade.newBuild, 'Fresh installer resolved a different app than the migrated one');
+    assert(!(await exists(data)) && await closed(previewPort), 'Fresh job encountered a preexisting workspace or listener');
+  }
+  if (migrationPhase) {
     const setupDigest = await hashes(app);
     await runNSIS(installer, ['/S'], 'Refuse installing over an existing Candidate', 4);
     assert.equal(await hashes(app), setupDigest, 'Rejected replacement altered the Candidate executable');
@@ -622,7 +670,7 @@ try {
       await fs.rename(relocated, resources);
     }
   }
-  if(isCandidate) {
+  if (migrationPhase) {
     const reference=process.env.TESSERACT_RC3_COMPARATOR;
     assert(reference && (await fs.stat(reference)).isFile(),'Missing test-only pinned RC3 comparator');
     const fx=await fs.mkdtemp(path.join(root,'tess-installed-import-'));
@@ -699,14 +747,25 @@ try {
     }
     assert.notEqual(baseline1Build,baselines['1.0.2-rc.2'].build);
     await switchBuild(installer);assert.equal(build,qualifiedBuild);await stopAndVerify();
-    releaseUpgrade={platform:'windows',to:'1.0.2',mode:'binary-only uninstall then same-state install',directOverwrite:'refused exit 4',baselines,installedNewModelPreview:true,installedStdioReopen:true,installedDriveDisconnected:true,installedDrivePayloadSynthetic:true,retainedWorkspace:true,retainedProfile:true,newBuild:build,sha256,commit:process.env.GITHUB_SHA};
-    // Preserve imported contents in this disposable hosted account while keeping
-    // the original independent empty-workspace lifecycle test truly fresh.
+
+    // Keep the imported state at its real KnownFolder location on this VM.
+    // A different fresh hosted job will prove the empty-workspace lifecycle.
     assert(equalPath(await physicalPath(candidateState),candidateState));
-    const saved=candidateState+' QA import '+randomUUID();assert(!(await exists(saved)));
-    await fs.rename(candidateState,saved);
+    const preserved = await hashes(coldDB);
+    await uninstall();
+    assert.equal(await hashes(coldDB),preserved,'Uninstall modified imported courses');
+    assert.equal(await fs.readFile(marker,'utf8'),markerBody,'Uninstall modified the migrated profile');
+    await assertInstalled(fx,data); await assertSource(fx); await checkOldData(); await checkOldPort();
+    assert.equal(await hashes(installer),sha256,'Tested migration installer changed');
+    const dest=path.join(path.dirname(previous),'windows-upgrade.json');
+    assert(equalPath(process.env.TESSERACT_UPGRADE_RECEIPT,dest));
+    const releaseUpgrade={platform:'windows',to:'1.0.2',mode:'binary-only uninstall then same-state install',directOverwrite:'refused exit 4',baselines,installedNewModelPreview:true,installedStdioReopen:true,installedDriveDisconnected:true,installedDrivePayloadSynthetic:true,retainedWorkspace:true,retainedProfile:true,newBuild:build,sha256,commit:process.env.GITHUB_SHA};
+    await fs.writeFile(dest,JSON.stringify(releaseUpgrade)+'\n',{flag:'wx'});
+    assert.match(actualCandidateLauncherSha,/^[a-f0-9]{64}$/);
+    const migration={nativeImportPassed:true,importedStatePreserved:true,installedLauncherSha256:actualCandidateLauncherSha};
+    await fs.writeFile(path.join(path.dirname(dest),'windows-migration-proof.json'),JSON.stringify(migration)+'\n',{flag:'wx'});
     console.log('PASS exact installed Windows Candidate: real picker, OLE drop, pasted path, no early write/listener, WAL and occupied-target refusal, RC3 content, source privacy, restart and RC3 reopen.');
-  }
+  } else {
   const defaultOrigin = await start(menu); // exact Start shortcut target and empty argument list, on 14320
   const initial = await fetch(defaultOrigin + '/api/classroom/published', {
     redirect: 'error', signal: AbortSignal.timeout(5000),
@@ -765,12 +824,25 @@ try {
     assert.equal(await hashes(dbFile), beforeFinalUninstall, 'Final uninstall changed persisted workspace');
   }
   assert.equal(await hashes(installer), sha256, 'Tested installer bytes changed during verification');
-  if(isCandidate){assert(releaseUpgrade&&process.env.TESSERACT_UPGRADE_RECEIPT);const dest=path.join(path.dirname(previous),'windows-upgrade.json');assert(equalPath(process.env.TESSERACT_UPGRADE_RECEIPT,dest));await fs.writeFile(dest,JSON.stringify(releaseUpgrade)+'\n',{flag:'wx'});}
+  if (cleanPhase) {
+    assert.equal(build,importedUpgrade.newBuild);
+    assert.equal(actualCandidateLauncherSha,transfer.installedLauncherSha256);
+    const proof = {type:'tesseract-windows-clean-v1',commit:process.env.GITHUB_SHA,run:process.env.GITHUB_RUN_ID,
+      attempt:1,job:'windows-candidate-runtime',artifactId:process.env.WINDOWS_ARTIFACT_ID,
+      artifactSha256:process.env.WINDOWS_ARTIFACT_SHA256,transferSha256:process.env.WINDOWS_TRANSFER_SHA256,
+      upgradeSha256:transfer.upgradeSha256,installerBytes:byteSize,installerSha256:sha256,
+      launcherSha256:actualCandidateLauncherSha,newBuild:build,freshWorkspace:true,installedNoArgs:true,
+      liveUninstallRefused:true,independentStdioUninstallRefused:true,uninstallPreservedData:true,
+      reinstallReopened:true,finalUninstall:true,profileRetained:true};
+    await fs.writeFile(path.join(process.env.RUNNER_TEMP,'tesseract-candidate-windows-x64','windows-clean.json'),
+      JSON.stringify(proof)+'\n',{flag:'wx'});
+  }
   console.log(JSON.stringify({ result: 'PASS', os: os.version(), packageVersion: proof.version, installerBytes: byteSize, installerSha256: sha256, build,
     checks: ['Current-user and disposable install root', 'Exact Start Menu shortcut target launched without arguments', 'Empty PATH and verified bundled Node/assets',
       'Preview listener 14320 and independent legacy listener 4320 untouched', isCandidate ? 'No-args persistent Candidate workspace and runtime profile are separate from the installer' : 'No-args default workspace is isolated and empty', 'Native window quit and port release',
       'Synthetic legacy database and note untouched', 'Course draft survives uninstall and reinstall in separate workspace', 'Final uninstall removes preview binaries/links/registration'],
-    limits: 'Hosted Windows Server; unsigned installer; only synthetic data. 1.0.1 and RC2 binary-only upgrade and rollback are proved only when an upgrade receipt exists.' }, null, 2));
+    limits: 'Hosted Windows Server; unsigned installer; synthetic data. Fresh lifecycle is independent of the migration runner.' }, null, 2));
+  }
 } catch (err) {
   primaryError = err;
   throw err;

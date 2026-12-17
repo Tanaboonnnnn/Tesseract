@@ -1,6 +1,8 @@
 """Fixture checks only. Passing this is not installed-package evidence."""
 import json
 import runpy
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -58,6 +60,7 @@ class GateTest(unittest.TestCase):
         guards = {
             "verify": f"{repo} && {ref} && {attempt}",
             "ubuntu-candidate-runtime": f"!cancelled() && {repo} && {ref} && {attempt} && (needs.verify.result == 'success' || needs.verify.result == 'failure')",
+            "windows-candidate-runtime": f"success() && {repo} && {ref} && {attempt}",
             "studio-portability": f"{repo} && {ref} && {attempt}",
             "stable-native-gate": f"always() && {repo} && {ref} && {attempt}",
         }
@@ -69,10 +72,70 @@ class GateTest(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read\n", workflow)
         self.assertNotRegex(workflow, r"\bsecrets\.|contents: write|pull_request_target|gh release")
         self.assertIn("TESSERACT_PUBLIC_DRIVE_CONFIG: ''", workflow)
-        ubuntu = guards["ubuntu-candidate-runtime"]
-        for drop in (repo, attempt, ref):
-            bad = workflow.replace(ubuntu, ubuntu.replace(drop + " && ", "", 1), 1)
-            self.assertFalse(guarded(bad), "The Ubuntu installer must not run outside the exact first attempt")
+        for job in ("ubuntu-candidate-runtime", "windows-candidate-runtime"):
+            guarded_if = job + ":\n"
+            block_start = workflow.index(guarded_if)
+            for drop in (repo, attempt, ref):
+                condition = guards[job]
+                weaker = condition.replace(drop + " && ", "", 1).replace(" && " + drop, "", 1)
+                bad = workflow[:block_start] + workflow[block_start:].replace(condition, weaker, 1)
+                self.assertFalse(guarded(bad), f"{job} must not run outside the exact first attempt")
+
+    def test_aggregate_requires_the_distinct_fresh_windows_job_and_split_verifier(self):
+        workflow_path = Path(__file__).resolve().parents[4] / ".github/workflows/tesseract-prototype-ci.yml"
+        workflow = workflow_path.read_text(encoding="utf-8")
+        gate = workflow.split("  stable-native-gate:\n", 1)[1]
+        self.assertIn("    needs: [verify, windows-candidate-runtime, ubuntu-candidate-runtime, studio-portability]", gate)
+        self.assertIn("WINDOWS_FRESH: ${{ needs.windows-candidate-runtime.result }}", gate)
+        condition = """test "$NATIVE;$WINDOWS_FRESH;$UBUNTU;$STUDIO" = 'success;success;success;success'"""
+        self.assertIn("run: " + condition, gate)
+        self.assertLess(gate.index('verify-windows-split.py tested "$source"'),
+                        gate.index('cp -- "$source/$file" "$dest/$file"'))
+        self.assertLess(gate.index('cp -- "$source/$file" "$dest/$file"'), gate.index("verify-stable-gate.py"))
+        for status in (None, "failure", "cancelled", "skipped", "success"):
+            with self.subTest(windows=status):
+                env = dict.fromkeys(("NATIVE", "UBUNTU", "STUDIO"), "success")
+                if status is not None:
+                    env["WINDOWS_FRESH"] = status
+                result = subprocess.run(["/bin/sh", "-c", condition], env=env, check=False)
+                self.assertEqual(result.returncode == 0, status == "success")
+
+    def test_split_windows_proof_is_a_precondition_for_unchanged_assembly(self):
+        proof = runpy.run_path(str(Path(__file__).with_name("verify-windows-split.py")))
+        cases = runpy.run_path(str(Path(__file__).with_name("test-windows-split.py")))
+        for mutation in (None, "missing", "failed", "wrong-artifact"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                fixtures = root / "phases"
+                fixtures.mkdir()
+                _, windows, context = cases["fixture"](fixtures)
+                legacy = self.fixture(root)
+                proof_file = windows / "windows-clean.json"
+                out = root / "aggregate"
+                if mutation == "missing":
+                    proof_file.unlink()
+                if mutation in ("failed", "wrong-artifact"):
+                    received = json.loads(proof_file.read_text(encoding="utf-8"))
+                    if mutation == "failed":
+                        received["finalUninstall"] = False
+                    else:
+                        received["artifactId"] = "99999999999"
+                    proof_file.write_text(json.dumps(received), encoding="utf-8")
+                def qualify():
+                    proof["verify_tested"](windows, context)
+                    filenames = (G["FILES"]["windows"][0], "SHA256SUMS.txt", "windows-upgrade.json")
+                    for basename in filenames:
+                        shutil.copyfile(windows / basename, legacy / "windows" / basename)
+                    G["assemble"](legacy, out, SHA)
+                if mutation:
+                    with self.assertRaises(ValueError):
+                        qualify()
+                    self.assertFalse(out.exists())
+                else:
+                    qualify()
+                    self.assertEqual(set(m.name for m in out.iterdir()),
+                        {G["FILES"]["windows"][1], G["FILES"]["ubuntu"][1], "SHA256SUMS.txt",
+                         "windows-upgrade.json", "ubuntu-upgrade.json"})
 
     def test_exact_asset_triplet_and_two_non_release_receipts(self):
         with tempfile.TemporaryDirectory() as work:

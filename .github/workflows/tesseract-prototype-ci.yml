@@ -208,7 +208,7 @@ jobs:
         if: ${{ success() && runner.os == 'Windows' && github.ref_name == 'fix/drive-stable' }}
         shell: pwsh
         run: python -I prototype/tauri-sidecar/test/desktop/fetch-upgrade-reference.py windows
-      - name: Build, install and remove the isolated Windows Candidate
+      - name: Build and qualify exact Windows Candidate migration and rollback
         id: windows_candidate
         if: ${{ success() && runner.os == 'Windows' && github.ref_name == 'fix/drive-stable' }}
         env:
@@ -222,28 +222,43 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bundle = 'prototype/tauri-sidecar/src-tauri/target/candidate/x86_64-pc-windows-msvc/release/bundle/nsis'
           $setup = @(Get-ChildItem -LiteralPath $bundle -Filter '*-setup.exe' -File)
-          if ($setup.Count -ne 1) { throw "Expected exactly one Windows preview installer; got $($setup.Count)" }
-          node prototype/tauri-sidecar/test/desktop/windows-installer-smoke.mjs --installer $setup[0].FullName --product-name 'Tesseract Desktop Candidate' --candidate
+          if ($setup.Count -ne 1) { throw "Expected exactly one Windows Candidate installer" }
+          node prototype/tauri-sidecar/test/desktop/windows-installer-smoke.mjs --installer $setup[0].FullName --product-name 'Tesseract Desktop Candidate' --candidate --candidate-phase migration
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $output = Join-Path $env:RUNNER_TEMP 'tesseract-candidate-windows-x64'
-          New-Item -ItemType Directory -Path $output -ErrorAction Stop | Out-Null
-          if ($env:GITHUB_REF_NAME -eq 'fix/drive-stable') {
-            if (!(Test-Path -LiteralPath $env:TESSERACT_UPGRADE_RECEIPT -PathType Leaf)) { throw 'Missing Windows upgrade receipt' }
-            Copy-Item -LiteralPath $env:TESSERACT_UPGRADE_RECEIPT -Destination (Join-Path $output 'windows-upgrade.json')
+          $out = Join-Path $env:RUNNER_TEMP 'tesseract-windows-migrated-handoff'
+          if (Test-Path -LiteralPath $out) { throw 'Refusing preexisting Windows phase handoff' }
+          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+          $upgrade = $env:TESSERACT_UPGRADE_RECEIPT
+          $facts = Get-Content -Raw -LiteralPath (Join-Path (Split-Path -Parent $upgrade) 'windows-migration-proof.json') | ConvertFrom-Json
+          if (($facts.nativeImportPassed -isnot [bool]) -or -not $facts.nativeImportPassed -or
+              ($facts.importedStatePreserved -isnot [bool]) -or -not $facts.importedStatePreserved) { throw 'Missing verified Windows import/preservation proof' }
+          $helper = 'prototype/tauri-sidecar/src-tauri/binaries/tesseract-sidecar-x86_64-pc-windows-msvc.exe'
+          Copy-Item -LiteralPath $setup[0].FullName -Destination (Join-Path $out 'installer.exe')
+          Copy-Item -LiteralPath (Join-Path $bundle 'candidate-build.json') -Destination (Join-Path $out 'candidate-build.json')
+          Copy-Item -LiteralPath $upgrade -Destination (Join-Path $out 'windows-upgrade.json')
+          function FileHash([string] $p) { (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant() }
+          $installerHash = FileHash (Join-Path $out 'installer.exe')
+          $helperHash = FileHash $helper
+          if ($installerHash -cne (FileHash $setup[0].FullName) -or
+              $facts.installedLauncherSha256 -cne $helperHash) { throw 'Verified installer or preflighted Windows helper identity disagrees' }
+          $manifest = [ordered]@{
+            type = 'tesseract-windows-candidate-transfer-v1'; commit = $env:GITHUB_SHA; run = $env:GITHUB_RUN_ID; attempt = 1; job = 'verify'
+            installer = [ordered]@{ filename = $setup[0].Name; bytes = $setup[0].Length; sha256 = $installerHash }
+            helper = [ordered]@{ bytes = (Get-Item -LiteralPath $helper).Length; sha256 = $helperHash }
+            candidateBuildSha256 = FileHash (Join-Path $out 'candidate-build.json')
+            upgradeSha256 = FileHash (Join-Path $out 'windows-upgrade.json')
+            rc3Sha256 = FileHash $env:TESSERACT_RC3_COMPARATOR
+            installedLauncherSha256 = $facts.installedLauncherSha256; nativeImportPassed = $true; importedStatePreserved = $true
           }
-          $releaseFile = Join-Path $output 'Tesseract-Desktop-Candidate-windows-x64-setup.exe'
-          Copy-Item -LiteralPath $setup[0].FullName -Destination $releaseFile
-          $sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup[0].FullName).Hash.ToLowerInvariant()
-          $releaseHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $releaseFile).Hash.ToLowerInvariant()
-          if ($sourceHash -ne $releaseHash) { throw 'Installer contents changed when staged for upload' }
-          "$releaseHash  Tesseract-Desktop-Candidate-windows-x64-setup.exe" | Set-Content -Encoding ascii -Path (Join-Path $output 'SHA256SUMS.txt')
-          "Tested Windows Candidate: $((Get-Item -LiteralPath $releaseFile).Length) bytes, SHA-256 $releaseHash" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
-      - name: Upload tested Windows Candidate installer
+          $manifestFile = Join-Path $out 'windows-transfer.json'
+          [IO.File]::WriteAllText($manifestFile, ($manifest | ConvertTo-Json -Depth 4 -Compress) + [char]10, [Text.UTF8Encoding]::new($false))
+          "transfer-sha256=$(FileHash $manifestFile)" >> $env:GITHUB_OUTPUT
+      - name: Transfer migrated Windows Candidate and exact test receipts, not a release asset
         if: ${{ success() && steps.windows_candidate.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: tesseract-candidate-windows-x64
-          path: ${{ runner.temp }}/tesseract-candidate-windows-x64/
+          name: tesseract-candidate-windows-x64-migration-handoff-${{ steps.windows_candidate.outputs.transfer-sha256 }}
+          path: ${{ runner.temp }}/tesseract-windows-migrated-handoff/
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -376,6 +391,85 @@ jobs:
           retention-days: 1
           compression-level: 0
 
+  windows-candidate-runtime:
+    name: Windows Candidate fresh installed lifecycle
+    needs: verify
+    if: ${{ success() && github.repository_id == '1471748703' && github.ref_name == 'fix/drive-stable' && github.run_attempt == 1 }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Resolve the one immutable migration handoff in this exact run
+        id: windows_source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" | \
+            python -I prototype/tauri-sidecar/test/desktop/verify-windows-split.py artifact >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ steps.windows_source.outputs.artifact-id }}
+          path: ${{ runner.temp }}/tesseract-windows-migrated-handoff
+          merge-multiple: true
+      - name: Verify migrated bytes and prove fresh no-args Windows lifecycle
+        id: windows_fresh
+        shell: pwsh
+        env:
+          TESSERACT_INSTALLER_SMOKE: '1'
+          WINDOWS_ARTIFACT_ID: ${{ steps.windows_source.outputs.artifact-id }}
+          WINDOWS_ARTIFACT_SHA256: ${{ steps.windows_source.outputs.artifact-sha256 }}
+          WINDOWS_TRANSFER_SHA256: ${{ steps.windows_source.outputs.transfer-sha256 }}
+        run: |
+          $transfer = Join-Path $env:RUNNER_TEMP 'tesseract-windows-migrated-handoff'
+          python -I prototype/tauri-sidecar/test/desktop/verify-windows-split.py transfer $transfer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $metadata = Get-Content -Raw -LiteralPath (Join-Path $transfer 'windows-transfer.json') | ConvertFrom-Json
+          $bundle = Join-Path $env:GITHUB_WORKSPACE 'prototype/tauri-sidecar/src-tauri/target/candidate/x86_64-pc-windows-msvc/release/bundle/nsis'
+          $output = Join-Path $env:RUNNER_TEMP 'tesseract-candidate-windows-x64'
+          foreach ($path in @($bundle,$output)) {
+            if (Test-Path -LiteralPath $path) { throw 'Fresh Windows runner has a stale staging target' }
+          }
+          [IO.Directory]::CreateDirectory($bundle) | Out-Null
+          [IO.Directory]::CreateDirectory($output) | Out-Null
+          $setup = Join-Path $bundle $metadata.installer.filename
+          Copy-Item -LiteralPath (Join-Path $transfer 'installer.exe') -Destination $setup
+          Copy-Item -LiteralPath (Join-Path $transfer 'candidate-build.json') -Destination (Join-Path $bundle 'candidate-build.json')
+          function FileHash([string] $p) { (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant() }
+          if ((FileHash $setup) -cne $metadata.installer.sha256 -or
+              (FileHash (Join-Path $bundle 'candidate-build.json')) -cne $metadata.candidateBuildSha256) { throw 'Fresh staged files differ from verified transfer' }
+          node prototype/tauri-sidecar/test/desktop/windows-installer-smoke.mjs --installer $setup --product-name 'Tesseract Desktop Candidate' --candidate --candidate-phase clean
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $target = Join-Path $output 'Tesseract-Desktop-Candidate-windows-x64-setup.exe'
+          Copy-Item -LiteralPath $setup -Destination $target
+          foreach ($file in @('windows-transfer.json','windows-upgrade.json')) {
+            Copy-Item -LiteralPath (Join-Path $transfer $file) -Destination (Join-Path $output $file)
+          }
+          [IO.File]::WriteAllText((Join-Path $output 'SHA256SUMS.txt'),
+            "$(FileHash $target)  Tesseract-Desktop-Candidate-windows-x64-setup.exe" + [char]10, [Text.Encoding]::ASCII)
+          python -I prototype/tauri-sidecar/test/desktop/verify-windows-split.py tested $output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "Exact installer passed both Windows phases: $((Get-Item -LiteralPath $target).Length) bytes, SHA-256 $(FileHash $target)" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+      - name: Upload one Windows Candidate tested in both independent phases
+        if: ${{ success() && steps.windows_fresh.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tesseract-candidate-windows-x64
+          path: ${{ runner.temp }}/tesseract-candidate-windows-x64/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
   studio-portability:
     name: Compiled Studio authoring, camera and data round-trip
     if: ${{ github.repository_id == '1471748703' && github.ref_name == 'fix/drive-stable' && github.run_attempt == 1 }}
@@ -414,29 +508,60 @@ jobs:
           retention-days: 1
   stable-native-gate:
     name: Exact 1.0.2 native qualification (not release authorization)
-    needs: [verify, ubuntu-candidate-runtime, studio-portability]
+    needs: [verify, windows-candidate-runtime, ubuntu-candidate-runtime, studio-portability]
     if: ${{ always() && github.repository_id == '1471748703' && github.ref_name == 'fix/drive-stable' && github.run_attempt == 1 }}
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Reject failed, cancelled, or skipped required jobs
         env:
           NATIVE: ${{ needs.verify.result }}
+          WINDOWS_FRESH: ${{ needs.windows-candidate-runtime.result }}
           UBUNTU: ${{ needs.ubuntu-candidate-runtime.result }}
           STUDIO: ${{ needs.studio-portability.result }}
-        run: test "$NATIVE;$UBUNTU;$STUDIO" = 'success;success;success'
+        run: test "$NATIVE;$WINDOWS_FRESH;$UBUNTU;$STUDIO" = 'success;success;success;success'
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
         with:
           persist-credentials: false
+      - name: Resolve the one immutable migration handoff in this exact run
+        id: windows_source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" | \
+            python3 -I prototype/tauri-sidecar/test/desktop/verify-windows-split.py artifact >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: tesseract-candidate-windows-x64
-          path: ${{ runner.temp }}/tested/windows
+          path: ${{ runner.temp }}/tested-windows-two-phases
+      - name: Bind both Windows receipts to official handoff and normalize exact release inputs
+        shell: bash
+        env:
+          WINDOWS_ARTIFACT_ID: ${{ steps.windows_source.outputs.artifact-id }}
+          WINDOWS_ARTIFACT_SHA256: ${{ steps.windows_source.outputs.artifact-sha256 }}
+          WINDOWS_TRANSFER_SHA256: ${{ steps.windows_source.outputs.transfer-sha256 }}
+        run: |
+          set -euo pipefail
+          source="$RUNNER_TEMP/tested-windows-two-phases"
+          python3 -I prototype/tauri-sidecar/test/desktop/verify-windows-split.py tested "$source"
+          dest="$RUNNER_TEMP/tested/windows"
+          mkdir -p -- "$RUNNER_TEMP/tested"
+          mkdir -- "$dest"
+          for file in Tesseract-Desktop-Candidate-windows-x64-setup.exe SHA256SUMS.txt windows-upgrade.json; do
+            cp -- "$source/$file" "$dest/$file"
+          done
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: tesseract-candidate-ubuntu-24.04-amd64
           path: ${{ runner.temp }}/tested/ubuntu
       - name: Prove the aggregator rejects incomplete or mismatched receipts
-        run: python3 -I prototype/tauri-sidecar/test/desktop/test-stable-gate.py
+        run: |
+          python3 -I prototype/tauri-sidecar/test/desktop/test-stable-gate.py
+          python3 -I prototype/tauri-sidecar/test/desktop/test-windows-split.py
       - name: Check evidence and exact bytes of both native packages
         shell: bash
         run: |
