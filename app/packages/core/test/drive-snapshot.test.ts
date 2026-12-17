@@ -230,32 +230,40 @@ describe("portable Drive workspace", () => {
     await expect(stageDriveSnapshot(root, snapshot)).rejects.toThrow();
     expect(fs.readdirSync(tmp)).toEqual([path.basename(root)]);
   });
-  it("fails closed on missing references, invalid schema, active content, raw Calendar IDs and invalid Classroom rows", async () => {
-    withClassroom();
-    const invalid = await captureDriveSnapshot(root);
-    const tryBad = async (key: string, value: string) => {
-      const snapshot = {...invalid, parts: invalid.parts.filter(p=>p.key!==key).concat({key,bytes:Buffer.from(value)})};
-      await expect(stageDriveSnapshot(root, snapshot)).rejects.toThrow();
-      expect(fs.readdirSync(tmp)).toEqual([path.basename(root)]);
-    };
-    await tryBad(note, read(note).toString().replace("projects/weather-app", "projects/missing"));
-    await tryBad(note, read(note).toString().replace("tags:", "credential: forbidden\ntags:"));
-    await tryBad("learning/kubernetes/visuals/old-html.yaml", JSON.stringify({
+  const attempts = ".classroom/attempts.jsonl";
+  function replacePart(snapshot: DriveSnapshot, key: string, value: string): DriveSnapshot {
+    return {...snapshot, parts: snapshot.parts.filter(p=>p.key!==key).concat({key,bytes:Buffer.from(value)})};
+  }
+  const invalidSnapshots: [string, (snapshot: DriveSnapshot) => DriveSnapshot][] = [
+    ["missing project reference", snapshot => replacePart(snapshot, note,
+      read(note).toString().replace("projects/weather-app", "projects/missing"))],
+    ["extra field in the note schema", snapshot => replacePart(snapshot, note,
+      read(note).toString().replace("tags:", "credential: forbidden\ntags:"))],
+    ["legacy HTML visual", snapshot => replacePart(snapshot, "learning/kubernetes/visuals/old-html.yaml", JSON.stringify({
       id:"old-html", type:"html", data:{html:"<p>synthetic only</p>"}, title:"Synthetic", topic:null, steps:[],
       step_mode:"highlight", author:"fixture", created:"2026-01-01", updated:"2026-01-01",
-    }));
-    await tryBad(note, read(note).toString() + "\n![asset](<../attachments/absent.png>)");
-    await tryBad(receipt, JSON.stringify({course:"net-demo", lesson:"missing"}));
-    await tryBad("schedule/events.yaml", "- id: plans\n  title: Local event\n  date: 2026-01-01\n  google_id: impossible\n  updated: 2026-01-01T00:00:00.000Z\n");
-    const attempts = ".classroom/attempts.jsonl";
-    const lines = part(invalid, attempts).bytes.toString().trimEnd().split("\n");
-    const row = JSON.parse(lines.pop()!);
-    row[7] = row[7] === 1 ? 0 : 1;
-    await tryBad(attempts, [...lines,JSON.stringify(row)].join("\n") + "\n");
-    await tryBad(attempts, "not json\n");
-    await tryBad(".classroom/revisions.jsonl", "[\"DROP TABLE revisions\"]\n");
-    invalid.parts = invalid.parts.filter(p=>p.key!==attempts);
-    await expect(stageDriveSnapshot(root, invalid)).rejects.toThrow();
+    }))],
+    ["missing linked attachment", snapshot => replacePart(snapshot, note,
+      read(note).toString() + "\n![asset](<../attachments/absent.png>)")],
+    ["unresolved Classroom resume cursor", snapshot => replacePart(snapshot, receipt,
+      JSON.stringify({course:"net-demo", lesson:"missing"}))],
+    ["raw Google Calendar ID", snapshot => replacePart(snapshot, "schedule/events.yaml",
+      "- id: plans\n  title: Local event\n  date: 2026-01-01\n  google_id: impossible\n  updated: 2026-01-01T00:00:00.000Z\n")],
+    ["tampered Classroom attempt flag", snapshot => {
+      const lines = part(snapshot, attempts).bytes.toString().trimEnd().split("\n");
+      const row = JSON.parse(lines.pop()!);
+      row[7] = row[7] === 1 ? 0 : 1;
+      return replacePart(snapshot, attempts, [...lines,JSON.stringify(row)].join("\n") + "\n");
+    }],
+    ["malformed Classroom attempt JSON", snapshot => replacePart(snapshot, attempts, "not json\n")],
+    ["invalid Classroom revision row", snapshot => replacePart(snapshot, ".classroom/revisions.jsonl", "[\"DROP TABLE revisions\"]\n")],
+    ["missing Classroom attempts part", snapshot => ({...snapshot, parts: snapshot.parts.filter(p=>p.key!==attempts)})],
+  ];
+  it.each(invalidSnapshots)("fails closed without a recovery directory: %s", async (_label, mutate) => {
+    withClassroom();
+    const valid = await captureDriveSnapshot(root);
+    await expect(stageDriveSnapshot(root, mutate(valid))).rejects.toThrow();
+    expect(fs.readdirSync(tmp)).toEqual([path.basename(root)]);
   });
   it.each([".activity/log.jsonl.pending", dbRel + "-journal", dbRel + "-wal"])("rejects in-progress writes: %s", async key => {
     withClassroom(); put(key,"pending");
