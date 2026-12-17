@@ -68,7 +68,72 @@ function assertTreeBound(count) {
   if (count > 128) throw Error('Unexpectedly large disposable process tree');
 }
 
-async function windowsTree(roots) {
+// Windows .NET/WMI can overrun its own command deadline on a cold hosted
+// runner. Only that one observed failure shape permits a fresh owned read.
+const CIM_DEADLINE_MS = 12_000;
+const CIM_RETRY_MS = 18_000;
+const noOutputDeadline = (error, elapsedMs, limit) =>
+  error?.killed === true && error.signal === 'SIGTERM' && error.code === null &&
+  error.stdout === '' && error.stderr === '' && elapsedMs >= limit;
+
+function parseWindowsCimRows(stdout) {
+  const rows = JSON.parse(stdout);
+  if (!Array.isArray(rows)) throw Error('Windows census did not return a process array');
+  const seen = new Set();
+  for (const row of rows) {
+    if (!row || !Number.isSafeInteger(row.pid) || row.pid <= 0 || seen.has(row.pid) ||
+        typeof row.birth !== 'string' || !/^[1-9][0-9]*$/.test(row.birth)) {
+      throw Error('Malformed or duplicate Windows census process identity');
+    }
+    seen.add(row.pid);
+  }
+  return rows;
+}
+
+export function createWindowsCimReader({
+  execute = run,
+  now = () => performance.now(),
+  report = x => console.error(JSON.stringify(x)),
+} = {}) {
+  let usedRecovery = false;
+  return async function read(executable, script, {beforeRetry, onAttemptStarted} = {}) {
+    const args = ['-NoProfile', '-NonInteractive', '-Command', script];
+    const options = {windowsHide:true, timeout:CIM_DEADLINE_MS, maxBuffer:256*1024};
+    const first = now();
+    onAttemptStarted?.(first,1);
+    let stdout;
+    try {
+      ({stdout} = await execute(executable,args,options));
+    } catch(error) {
+      const elapsedMs=now()-first;
+      if(!noOutputDeadline(error,elapsedMs,CIM_DEADLINE_MS)) throw error;
+      report({phase:'owned-windows-cim',attempt:1,outcome:'deadline',elapsedMs:Math.round(elapsedMs)});
+      if(usedRecovery || typeof beforeRetry!=='function') {
+        throw Error('Owned Windows census timed out with no verified owned retry available');
+      }
+      beforeRetry();
+      usedRecovery=true; // one fresh recovery for this entire profiler invocation
+      const second=now();
+      onAttemptStarted?.(second,2);
+      try {
+        ({stdout}=await execute(executable,args,{...options,timeout:CIM_RETRY_MS}));
+      }catch(retryError){
+        const elapsedMs=now()-second;
+        if (!noOutputDeadline(retryError,elapsedMs,CIM_RETRY_MS)) throw retryError;
+        report({phase:'owned-windows-cim',attempt:2,outcome:'deadline',elapsedMs:Math.round(elapsedMs)});
+        throw Error('Owned Windows census retry exceeded its deadline');
+      }
+      // Parse errors must fail immediately, not trigger another query.
+      const rows=parseWindowsCimRows(stdout);
+      report({phase:'owned-windows-cim',attempt:2,outcome:'reply',elapsedMs:Math.round(now()-second)});
+      return rows;
+    }
+    return parseWindowsCimRows(stdout);
+  };
+}
+const readWindowsCim=createWindowsCimReader();
+
+async function windowsTree(roots, observation) {
   const powershell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   // Query only the two owned roots and their descendants, not arbitrary processes.
   const script = [
@@ -87,9 +152,7 @@ async function windowsTree(roots) {
     '  residentBytes=[long]$_.WorkingSetSize }});',
     'ConvertTo-Json -InputObject $rows -Compress;',
   ].join(' ');
-  const { stdout } = await run(powershell, ['-NoProfile', '-NonInteractive', '-Command', script],
-    { windowsHide: true, timeout: 12000, maxBuffer: 256 * 1024 });
-  return JSON.parse(stdout);
+  return readWindowsCim(powershell,script,observation);
 }
 
 function descendants(rows, root) {
@@ -116,8 +179,8 @@ const sample = row => row && Number.isFinite(row.residentBytes) && row.residentB
   ...(win ? {} : { pssBytes: row.pssBytes }),
 } : null;
 
-export async function measureOwned(shellPID, stdioPID, runtime, previousIdentities) {
-  const rows = await (win ? windowsTree : linuxTree)([shellPID, stdioPID]);
+export async function measureOwned(shellPID, stdioPID, runtime, previousIdentities, observation) {
+  const rows = await (win ? windowsTree([shellPID,stdioPID],observation) : linuxTree([shellPID,stdioPID]));
   const shell = rows.find(r => r.pid === shellPID);
   const stdioRoot = rows.find(r => r.pid === stdioPID);
   const app = descendants(rows, shellPID);

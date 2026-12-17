@@ -241,12 +241,25 @@ for (let index = 0; index < trials; index++) {
     for (const offset of [5000, 7500, 10000]) {
       await sleep(Math.max(0, offset - (performance.now() - startIdle)));
       alive(gui); alive(client);
-      const atMs = Math.round(performance.now() - startIdle);
-      const measured = await measureOwned(gui.pid, client.pid, runtime, ids);
+      let atMs = Math.round(performance.now() - startIdle), observerAttempts=1;
+      const shellPID=gui.pid, stdioPID=client.pid;
+      const observation=win ? {
+        beforeRetry() {
+          // Never send a second observer at a replaced or already closed root.
+          alive(gui); alive(client);
+          assert(gui.pid===shellPID && client.pid===stdioPID,'Owned process handles changed before observer recovery');
+        },
+        onAttemptStarted(started,attempt) {
+          atMs=Math.round(started-startIdle);
+          observerAttempts=attempt;
+        },
+      } : undefined;
+      const measured = await measureOwned(shellPID, stdioPID, runtime, ids, observation);
       alive(gui); alive(client);
       assert(measured.shell && measured.server && measured.stdio,
         'Could not attribute the owned shell and both portable Node processes');
-      samples.push({ atMs, completedAtMs: Math.round(performance.now() - startIdle), ...measured });
+      samples.push({ atMs, completedAtMs: Math.round(performance.now() - startIdle),
+        ...(win ? {nominalAtMs:offset,observerAttempts} : {}), ...measured });
     }
     outcomes.push({ trial: index + 1, observedSessionMs, nativeSetupToSessionMs, samples });
   } catch (err) { failure = err; throw err; }
