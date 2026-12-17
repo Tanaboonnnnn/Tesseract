@@ -11,7 +11,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -29,10 +29,10 @@ struct Receipt {
 struct Setup {
     paths: CandidatePaths,
     receipt: Mutex<Option<Receipt>>,
-    busy: AtomicBool,
+    busy: Arc<AtomicBool>,
 }
-struct Busy<'a>(&'a AtomicBool);
-impl Drop for Busy<'_> {
+struct Busy(Arc<AtomicBool>);
+impl Drop for Busy {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
@@ -52,11 +52,11 @@ fn operation_allowed(operation:Operation, mode:crate::workspace_gate::native_loc
         (Operation::DefaultSetup,FreshMode::Fresh)=>Err("NATIVE_PLACEMENT_REQUIRED".into()),
     }
 }
-fn begin(s: &Setup, operation: Operation) -> Reply<Busy<'_>> {
+fn begin(s: &Setup, operation: Operation) -> Reply<Busy> {
     s.busy
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| "BUSY")?;
-    let busy = Busy(&s.busy);
+    let busy = Busy(Arc::clone(&s.busy));
     #[cfg(all(windows,feature="workspace-native-fresh-shell"))]
     {
         use crate::workspace_gate::native_location::fresh_genesis::inspect_mode;
@@ -155,7 +155,7 @@ pub fn open(app: &AppHandle, paths: CandidatePaths) -> AppResult<()> {
     app.manage(Setup {
         paths,
         receipt: Mutex::new(None),
-        busy: AtomicBool::new(false),
+        busy: Arc::new(AtomicBool::new(false)),
     });
     let builder = WebviewWindowBuilder::new(app, WIZARD, WebviewUrl::App("index.html".into()))
         .title("Set up Tesseract Desktop Candidate")
@@ -170,13 +170,9 @@ pub fn open(app: &AppHandle, paths: CandidatePaths) -> AppResult<()> {
         if event.id().as_ref()=="fresh-workspace-location"{
             use tauri::Manager;
             if let Some(wizard)=window.app_handle().get_webview_window(WIZARD){
-                let msg=match native_first_placement(&wizard){
-                    Ok(())=>return,
-                    Err(ref e) if e=="PICKER_CANCELLED"=>return,
-                    Err(ref e) if e=="LEGACY_PRESENT"=>"This setup cannot move old work. The old data has not been changed.",
-                    Err(_)=>"Workspace setup was not completed. Keep the original and restart the app to check before doing anything else.",
-                };
-                let _=wizard.eval(format!("document.getElementById('status').textContent={}",json!(msg)));
+                if let Err(reason)=native_first_placement(&wizard){
+                    report_native_placement(&wizard,&reason);
+                }
             }
         }
     });
@@ -279,24 +275,49 @@ fn fresh_placement_menu(app:&AppHandle)->tauri::Result<tauri::menu::Menu<tauri::
 }
 #[cfg(all(windows,feature="workspace-native-fresh-shell"))]
 fn native_first_placement(w:&WebviewWindow)->Reply<()>{
-    use crate::workspace_gate::native_location::fresh_genesis::{prepare_fresh,FreshError};
     authorize(w)?;
     let s=w.state::<Setup>();
-    let _busy=begin(&s,Operation::NativePlacement)?;
-    // Refuse a stock, missing or replaced sidecar before displaying the picker
-    // or creating durable state. Retain native code pin through GUI session.
+    let busy=begin(&s,Operation::NativePlacement)?;
+    // The stock Shell browser must execute with its exact owned HWND on the
+    // main thread. Never create a WebView2 window from this synchronous menu
+    // handler: WebviewWindowBuilder documents a Windows deadlock there.
     let bundle=sealed_fresh_bundle(w.app_handle())?;
     let chosen=choose_on_main(w)?.ok_or("PICKER_CANCELLED")?;
-    let stage=prepare_fresh(Path::new(&chosen)).map_err(|e| match e{
+    let selected=s.paths.clone();
+    let wizard=w.clone();
+    thread::Builder::new().name("tesseract-fresh-placement".into())
+        .spawn(move||{
+            let _busy=busy;
+            if let Err(reason)=complete_native_placement(&wizard,selected,bundle,&chosen){
+                report_native_placement(&wizard,&reason);
+            }
+        }).map_err(|_|"PLACEMENT_REFUSED")?;
+    Ok(())
+}
+#[cfg(all(windows,feature="workspace-native-fresh-shell"))]
+fn complete_native_placement(w:&WebviewWindow,mut selected:CandidatePaths,bundle:SealedFreshBundle,chosen:&str)->Reply<()>{
+    use crate::workspace_gate::native_location::fresh_genesis::{prepare_fresh,FreshError};
+    authorize(w)?;
+    let stage=prepare_fresh(Path::new(chosen)).map_err(|e| match e{
         FreshError::LegacyPresent=>"LEGACY_PRESENT",_=>"PLACEMENT_REFUSED",
     })?;
     let active=stage.activate_fresh().map_err(|_|"PLACEMENT_REFUSED")?;
-    let mut selected=s.paths.clone();
     selected.workspace=active.workspace().to_owned();
     selected.home=active.home_path().to_owned();
     selected.webview=active.webview_path().to_owned();
     w.app_handle().manage(FreshPlacement{active,bundle});
     enter_with_options(w,&selected,Opts{native_fresh:true,..Opts::default()})
+}
+#[cfg(all(windows,feature="workspace-native-fresh-shell"))]
+fn report_native_placement(w:&WebviewWindow,reason:&str){
+    if authorize(w).is_err(){return}
+    let msg=match reason{
+        "PICKER_CANCELLED"=>return,
+        "LEGACY_PRESENT"=>"This setup cannot move old work. The old data has not been changed.",
+        "BUSY"=>return,
+        _=>"Workspace setup was not completed. Keep the original and restart the app to check before doing anything else.",
+    };
+    let _=w.eval(format!("document.getElementById('status').textContent={}",json!(msg)));
 }
 fn drop_folder(app: &AppHandle, paths: &[PathBuf]) {
     let Some(w) = app.get_webview_window(WIZARD) else {

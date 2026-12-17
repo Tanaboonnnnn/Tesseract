@@ -74,11 +74,8 @@ impl InstalledWriterCommand {
     #[cfg(feature="workspace-native-fresh")]
     pub(crate) fn gui_from_shell(data:&Path,port:u16,launch_id:ShellLaunchId)->io::Result<Self>{
         use crate::workspace_gate::native_location::fresh_genesis::open_active;
-        use crate::workspace_gate::{native_location::p5_closure::{installed_sidecar_path,PinnedP5Closure},GateError};
-        let expected=installed_sidecar_path().map_err(|_|refused())?;
-        let exe=std::env::current_exe()?;
-        if !crate::workspace_gate::same_spelling(&expected,&exe){return Err(refused())}
-        let path=expected.parent().ok_or_else(refused)?.join("p5");
+        use crate::workspace_gate::{native_location::p5_closure::{installed_p5_for_current_sidecar,PinnedP5Closure},GateError};
+        let path=installed_p5_for_current_sidecar().map_err(|_|refused())?;
         let closure=PinnedP5Closure::open(&path,|f|digest(f).map_err(|_|GateError::UnsafeGate))
             .map_err(|_|refused())?;
         let active=open_active().map_err(|_|refused())?;

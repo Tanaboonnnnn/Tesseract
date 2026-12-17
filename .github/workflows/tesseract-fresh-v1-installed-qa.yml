@@ -17,7 +17,7 @@ jobs:
       github.event_name == 'push' &&
       github.ref == 'refs/heads/qa/windows-inert-workspace-parented-20261217' &&
       github.event.created == false && github.event.deleted == false && github.event.forced == false &&
-      github.event.before == '3a2c71ce28fbde65468044a05283171af4b6a5ae' &&
+      github.event.before == '2bd3509919b8df56f1e3506fc311f954dd9ecc4f' &&
       github.event.after == github.sha
     runs-on: windows-2025-vs2026
     timeout-minutes: 24
@@ -40,7 +40,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          $base='3a2c71ce28fbde65468044a05283171af4b6a5ae'
+          $base='2bd3509919b8df56f1e3506fc311f954dd9ecc4f'
           $qaRoot=Join-Path $env:GITHUB_WORKSPACE 'envelope'
           $root=Join-Path $env:GITHUB_WORKSPACE 'tested-source'
           $q=Join-Path $qaRoot 'qa\tesseract-fresh-v1'
@@ -48,10 +48,13 @@ jobs:
           $parents=(git -C $qaRoot show -s '--format=%P' HEAD).Trim()
           if($LASTEXITCODE -or $parents -cne $base -or (git -C $qaRoot rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){throw 'Unexpected QA commit'}
           if((git -C $root rev-parse HEAD).Trim() -cne 'd3e05b2896c6a161dc73b32fa5923ca8195ff50b'){throw 'Unexpected release source'}
-          if((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant() -cne '64f78a03de5d4fb0a34e37d252af008e36433f13b8d9f8c089970d7402c2e9c7'){throw 'Unexpected overlay manifest'}
+          if((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant() -cne '40fe5f60d0db79a06d2e54b8bda1c1e29071156044025dedc28ce281b12c3363'){throw 'Unexpected overlay manifest'}
           $files=Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json -AsHashtable
           if($files.Count -ne 23){throw 'Unexpected overlay size'}
-          $expected=@('.github/workflows/tesseract-fresh-v1-installed-qa.yml','qa/tesseract-fresh-v1/manifest.json')
+          $expected=@('.github/workflows/tesseract-fresh-v1-installed-qa.yml','qa/tesseract-fresh-v1/manifest.json',
+            'qa/tesseract-fresh-v1/payload/prototype/tauri-sidecar/launcher/src/installed_writer_command.rs',
+            'qa/tesseract-fresh-v1/payload/prototype/tauri-sidecar/launcher/src/p5_closure_windows.rs',
+            'qa/tesseract-fresh-v1/payload/prototype/tauri-sidecar/src-tauri/src/candidate_setup.rs')
           foreach($key in $files.Keys){
             if($key -notmatch '^(?:windows-fresh-qa-toolchain\.ps1|payload/prototype/tauri-sidecar/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+)$' -or
                $key.Split('/') -contains '..' -or $files[$key] -notmatch '^[0-9a-f]{64}$'){throw 'Unsafe overlay entry'}
@@ -59,13 +62,12 @@ jobs:
             $file=Get-Item -LiteralPath $src
             if($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant() -cne $files[$key]){throw 'Unexpected overlay blob'}
-            $expected+='qa/tesseract-fresh-v1/'+$key
           }
           $observed=@(git -C $qaRoot diff --name-status $base HEAD)
           if($LASTEXITCODE -or $observed.Count -ne $expected.Count){throw 'Unexpected QA diff length'}
           foreach($record in $observed){
             $chunks=$record.Split("`t")
-            if($chunks.Count -ne 2 -or $chunks[0] -cne 'A' -or $chunks[1] -cnotin $expected){throw 'Unapproved QA diff'}
+            if($chunks.Count -ne 2 -or $chunks[0] -cne 'M' -or $chunks[1] -cnotin $expected){throw 'Unapproved QA diff'}
           }
           foreach($key in $files.Keys){
             if(!$key.StartsWith('payload/',[StringComparison]::Ordinal)){continue}

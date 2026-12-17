@@ -118,9 +118,12 @@ impl PinnedP5Closure {
 }
 /// No direct user-supplied argv/environment can select installed native code.
 #[cfg(feature="workspace-native-fresh")]
-pub(crate) fn installed_sidecar_path()->Result<PathBuf,GateError>{
+pub(crate) fn installed_p5_for_current_sidecar()->Result<PathBuf,GateError>{
     let local=known(&LOCAL_APP_DATA)?;
-    Ok(local.join("Tesseract Desktop Candidate").join("tesseract-sidecar.exe"))
+    let expected=local.join("Tesseract Desktop Candidate").join("tesseract-sidecar.exe");
+    let actual=std::env::current_exe().map_err(|_|refuse())?;
+    if !same_spelling(&expected,&actual){return Err(refuse())}
+    Ok(expected.parent().ok_or_else(refuse)?.join("p5"))
 }
 #[cfg(test)]
 mod tests{
