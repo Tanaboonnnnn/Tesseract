@@ -230,8 +230,8 @@ def installed():
 def run_lifecycle(deb, want):
     assert os.geteuid() != 0, "Native launch must be non-root"
     assert not any(p.exists() for p in (BIN, DESKTOP, PAYLOAD)) and not installed(), "Not a clean runtime runner"
-    verify_package(deb, "1.0.2")
-    assert os.environ.get("GITHUB_REF_NAME") == "fix/drive-stable"
+    verify_package(deb, "1.0.3")
+    assert os.environ.get("GITHUB_REF_NAME") == "qa/tesseract-drive-1.0.3-native"
     baseline_dir=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)/"qa-release-reference"
     old=(baseline_dir/"Tesseract-1.0.1-Ubuntu-24.04-amd64.deb").resolve(strict=True)
     old_digest="7343b9b7e1ac9add1c8b0e67031c184b26a40a22c3cde8bb0581e247bf1d86b9"
@@ -243,8 +243,13 @@ def run_lifecycle(deb, want):
     assert rc2.parent==baseline_dir and Path(os.environ["TESSERACT_UPGRADE_FROM_RC2"]).resolve(strict=True)==rc2
     assert rc2.stat().st_size==52083558 and file_hash(rc2)==rc2_digest
     verify_package(rc2, "1.0.2~rc.2")
-    command("dpkg","--compare-versions","1.0.1","lt","1.0.2")
-    command("dpkg","--compare-versions","1.0.2~rc.2","lt","1.0.2")
+    prior=(baseline_dir/"Tesseract-1.0.2-Ubuntu-24.04-amd64.deb").resolve(strict=True)
+    prior_digest="58c1d3ab86677cfb84a517b5b35883c6eb93ce8a00106d272c06253190ed071b"
+    assert prior.parent==baseline_dir and prior.stat().st_size==52098156 and file_hash(prior)==prior_digest
+    verify_package(prior, "1.0.2")
+    command("dpkg","--compare-versions","1.0.2","lt","1.0.3")
+    command("dpkg","--compare-versions","1.0.1","lt","1.0.3")
+    command("dpkg","--compare-versions","1.0.2~rc.2","lt","1.0.3")
     active_release = None
     upgrade_receipt = None
     uid = os.geteuid()
@@ -353,11 +358,12 @@ def run_lifecycle(deb, want):
                     active_release, deb_version, digest = {
                         old: ("1.0.1", "1.0.1", old_digest),
                         rc2: ("1.0.2-rc.2", "1.0.2~rc.2", rc2_digest),
-                        deb: ("1.0.2", "1.0.2", want),
+                        prior: ("1.0.2", "1.0.2", prior_digest),
+                        deb: ("1.0.3", "1.0.3", want),
                     }[package]
                     if downgrade:
                         assert package != deb and installed()
-                        assert command("dpkg-query","-W","-f=${Version}",PKG) == "1.0.2"
+                        assert command("dpkg-query","-W","-f=${Version}",PKG) == "1.0.3"
                     assert file_hash(package) == digest, "Package bytes changed before apt install"
                     install_attempted = True
                     command("sudo", "-n", "apt-get", "-y", "--no-install-recommends",
@@ -549,7 +555,7 @@ def run_lifecycle(deb, want):
 
                 baselines = {}
                 new_build = None
-                for package, version, digest in ((old, "1.0.1", old_digest), (rc2, "1.0.2-rc.2", rc2_digest)):
+                for package, version, digest in ((old, "1.0.1", old_digest), (rc2, "1.0.2-rc.2", rc2_digest), (prior, "1.0.2", prior_digest)):
                     if package != old:
                         switch_build(package)
                         stop_and_verify()
@@ -568,10 +574,10 @@ def run_lifecycle(deb, want):
                     assert switch_build(package, downgrade=True) == old_build
                     stop_and_verify()
                     baselines[version] = {"sha256": digest, "build": old_build, "rollback": True}
-                assert baselines["1.0.1"]["build"] != baselines["1.0.2-rc.2"]["build"]
+                assert len({entry["build"] for entry in baselines.values()}) == 3
                 assert switch_build(deb) == new_build
                 stop_and_verify()
-                upgrade_receipt={"platform":"ubuntu","to":"1.0.2","mode":"same-package apt upgrade no purge","debVersion":"1.0.2","baselines":baselines,"installedNewModelPreview":True,"installedStdioReopen":True,"installedDriveDisconnected":True,"installedDrivePayloadSynthetic":True,"retainedWorkspace":True,"retainedProfile":True,"newBuild":new_build,"sha256":want,"commit":os.environ["GITHUB_SHA"]}
+                upgrade_receipt={"platform":"ubuntu","to":"1.0.3","mode":"same-package apt upgrade no purge","debVersion":"1.0.3","baselines":baselines,"installedNewModelPreview":True,"installedStdioReopen":True,"installedDriveDisconnected":True,"installedDrivePayloadSynthetic":True,"retainedWorkspace":True,"retainedProfile":True,"newBuild":new_build,"sha256":want,"commit":os.environ["GITHUB_SHA"]}
                 # Retain the imported account in this private temporary tree while
                 # independently exercising first-run "Start fresh" and original lifecycle gates.
                 candidate.rename(profile / "qa-imported-candidate")

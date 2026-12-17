@@ -30,7 +30,9 @@ globalThis.fetch = async (input, options = {}) => {
     if (form.get("client_secret") !== "synthetic-secret" ||
         (refresh ? form.get("refresh_token") !== "synthetic-refresh"
           : form.get("code") !== "synthetic-code" || !form.get("code_verifier"))) return reject();
-    if (refresh) { db.refreshes++; save(); }
+    if (refresh) db.refreshes++;
+    else db.grantCodes=(db.grantCodes??0)+1;
+    save();
     return Response.json({
       access_token: "synthetic-access", token_type: "Bearer", expires_in: 3600,
       scope: "https://www.googleapis.com/auth/drive.file", ...(!refresh && { refresh_token: "synthetic-refresh" }),

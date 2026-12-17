@@ -9,6 +9,7 @@ import { isManagedRecord } from "./backup.ts";
 import { CLASSROOM_SQL_SCHEMA } from "./classroom.ts";
 import { normSchema, projection } from "./desktop-import-db.ts";
 import { captureDriveSnapshotSync, driveTableBytes, stageDriveSnapshot, type DriveSnapshot } from "./drive-snapshot.ts";
+import { checkedDriveWorkspaceRoot } from "./drive-workspace-path.ts";
 import { parseYaml, readText, writeAtomic } from "./files.ts";
 import { EventListSchema } from "./schemas.ts";
 import { studyDraftPattern } from "./study-draft-format.ts";
@@ -136,7 +137,8 @@ function beginClassroom(root:string, before:PartMap, after:PartMap) {
 /** Only a durable pending Drive apply can trigger this. Never copy, erase, or
  * replay journal bytes ourselves. SQLite rolls hot transactions back on open;
  * a cold pre-flush journal is closed by committing the identical schema version. */
-export function resumeDriveApply(root:string) {
+export function resumeDriveApply(dataDir:string) {
+  const root=checkedDriveWorkspaceRoot(dataDir);
   const dir=join(root,".classroom"),file=join(dir,"classroom.sqlite");
   const status=lstatSync(dir,{throwIfNoEntry:false});
   if(!status) return;
@@ -195,9 +197,10 @@ function entry(changes: FileChange[], rollback=false): ActivityEntry {
  * A process crash can therefore never turn a partially applied change into a new
  * outbound head. The private before-image remains available on interruption. */
 export async function applyDriveSnapshot(
-  root:string, expected:DriveSnapshot, incoming:DriveSnapshot,
+  dataDir:string, expected:DriveSnapshot, incoming:DriveSnapshot,
   options:{calendarLinked:boolean;checkpoint:(path:string)=>void;commit?:()=>void},
 ):Promise<void> {
+  const root=checkedDriveWorkspaceRoot(dataDir);
   const validated=await stageDriveSnapshot(root,incoming);
   const before=parts(expected),after=parts(incoming);
   let backup:string|undefined, keep=false;

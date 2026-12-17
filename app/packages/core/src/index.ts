@@ -10,6 +10,7 @@ export * from "./classroom.ts";
 
 export * from "./backup.ts";
 export { captureDriveSnapshot, captureDriveSnapshotSync, stageDriveSnapshot, type DriveSnapshot, type DriveSummary } from "./drive-snapshot.ts";
+export { checkedDriveRecoverySibling, driveLocalPathSpelling } from "./drive-workspace-path.ts";
 export { ImportFailure as DriveWorkspaceError } from "./desktop-import-db.ts";
 export { applyDriveSnapshot, DriveChangeConflict, freshForDrive, resumeDriveApply } from "./drive-apply.ts";
 

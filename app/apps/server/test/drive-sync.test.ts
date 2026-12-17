@@ -1,5 +1,5 @@
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, readFileSync, existsSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DriveWorkspaceError, Store, captureDriveSnapshot } from "@tesseract/core";
@@ -338,6 +338,86 @@ describe("desktop Drive synchronization",()=>{
     expect(relinked.status().restorePending).toBe(true);
     relinked.sync();await relinked.settled();
     expect(relinked.status().phase).toBe("conflict");expect(io.sent).toBe(sent);
+  });
+  it.skipIf(process.platform!=="win32")("preserves the existing namespace-keyed link and interruption guard across actual Windows restarts",async()=>{
+    const {device,io,provider}=cloud(),remote=device("publisher"),local=device("windows-original");
+    remote.store.createNote({id:"one",title:"Note",body:"Synthetic remote"});
+    await remote.service.choose({id:folder.id});remote.service.sync();await remote.service.settled();
+    expect(remote.service.status().phase).toBe("current");
+    const head=JSON.parse(readFileSync(join(remote.profile,"drive-sync.json"),"utf8")).baseline;
+    const recv=win32.toNamespacedPath(local.dataDir);
+    // The actual installed sidecar continues to supply this raw namespace to
+    // Store and DriveSync. Node's Windows homedir reads this fixture-only env.
+    const previous=process.env.USERPROFILE;
+    const home=join(root,"synthetic-home");
+    mkdirSync(home);
+    process.env.USERPROFILE=home;
+    try {
+      const original=join(home,".tesseract","drive",sha256(win32.resolve(recv)));
+      const incorrect=join(home,".tesseract","drive",sha256(win32.resolve(local.dataDir)));
+      expect(original).not.toBe(incorrect);
+      mkdirSync(original,{recursive:true});
+      const profile=join(original,"drive-sync.json");
+      const backup=join(root,"tesseract-drive-recovery-Original");
+      mkdirSync(backup);
+      writeFileSync(join(backup,"synthetic-retained.txt"),"keep original");
+      local.store.createNote({id:"mixed",title:"Incomplete",body:"Synthetic local changes"});
+      const sent=io.sent;
+      for(const spelling of [backup,win32.toNamespacedPath(backup)]){
+        const prefs=JSON.stringify({version:2,owner:owner.id,folder,baseline:null,initialUploadPending:false,
+          lastSync:null,applying:{before:"f".repeat(64),target:head,backup:spelling}});
+        writeFileSync(profile,prefs);
+        const rebooted=new DriveSync(recv,{provider});
+        expect(rebooted.status()).toMatchObject({folder,account:{email:owner.email},restorePending:true,recovery:backup});
+        rebooted.start();await rebooted.settled();
+        expect(rebooted.status()).toMatchObject({folder,phase:"conflict",restorePending:true,recovery:backup});
+        expect(readFileSync(profile,"utf8")).toBe(prefs);
+      }
+      expect(io.sent).toBe(sent);
+      expect(existsSync(incorrect)).toBe(false);
+      expect(local.store.getNote("mixed").body).toBe("Synthetic local changes");
+      expect(readFileSync(join(backup,"synthetic-retained.txt"),"utf8")).toBe("keep original");
+    } finally {
+      if(previous===undefined)delete process.env.USERPROFILE;
+      else process.env.USERPROFILE=previous;
+    }
+  });
+  it.skipIf(process.platform!=="win32")("retains a durable blocked restore across lost or redirected Windows recovery paths",async()=>{
+    const {device,io,provider}=cloud(),publisher=device("blocked-recovery-publisher");
+    publisher.store.createNote({id:"one",title:"Note",body:"Synthetic remote"});
+    await publisher.service.choose({id:folder.id});publisher.service.sync();await publisher.service.settled();
+    const head=JSON.parse(readFileSync(join(publisher.profile,"drive-sync.json"),"utf8")).baseline;
+    const local=device("known-old-path"),pref=win32.toNamespacedPath(local.dataDir);
+    mkdirSync(local.profile);
+    const prefs=join(local.profile,"drive-sync.json"), retained=join(root,"known-old-data");
+    mkdirSync(retained);
+    writeFileSync(join(retained,"sentinel.txt"),"leave safe content alone");
+    const missing=join(root,"tesseract-drive-recovery-missing");
+    const redirected=join(root,"tesseract-drive-recovery-redirected");
+    const { symlinkSync }=await import("node:fs");symlinkSync(retained,redirected,"junction");
+    const tricky=root+"\\known-old-data\\..\\tesseract-drive-recovery-redirected";
+    const sent=io.sent,listed=io.listed;
+    for(const backup of [missing,win32.toNamespacedPath(missing),redirected,win32.toNamespacedPath(redirected),tricky]){
+      const bytes=JSON.stringify({version:2,owner:owner.id,folder,baseline:null,initialUploadPending:false,
+        lastSync:null,applying:{before:"f".repeat(64),target:head,backup}});
+      writeFileSync(prefs,bytes);
+      const restarted=new DriveSync(pref,{provider,dir:local.profile});
+      expect(restarted.status()).toMatchObject({restorePending:true,recovery:null,error:{code:"local-path"}});
+      expect(JSON.stringify(restarted.status())).not.toContain("recovery-redirected");
+      restarted.start();await restarted.settled();
+      restarted.sync();await restarted.settled();
+      await restarted.choose({id:folder.id});
+      await restarted.recover("local");
+      expect(readFileSync(prefs,"utf8")).toBe(bytes);
+      expect(io.sent).toBe(sent);expect(io.listed).toBe(listed);
+    }
+    const last=readFileSync(prefs,"utf8"), signedOut=new DriveSync(pref,{provider,dir:local.profile});
+    await signedOut.disconnect();
+    await signedOut.choose({id:folder.id});
+    expect(signedOut.status()).toMatchObject({restorePending:true,recovery:null,account:null});
+    expect(readFileSync(prefs,"utf8")).toBe(last);
+    expect(readFileSync(join(retained,"sentinel.txt"),"utf8")).toBe("leave safe content alone");
+    expect(io.sent).toBe(sent);
   });
   it("authorizes only this live isolated picker URL and origin for the native shell",async()=>{
     const {device,provider,changeAccount}=cloud(),a=device("pc");

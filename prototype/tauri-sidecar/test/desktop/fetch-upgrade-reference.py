@@ -31,13 +31,15 @@ def fetch(dest, platform, version, reference):
 if __name__ == "__main__":
     assert sys.argv[1:] in (["windows"], ["ubuntu"])
     assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-    assert os.environ.get("GITHUB_REF_NAME") == "fix/drive-stable"
+    assert os.environ.get("GITHUB_REF_NAME") == "qa/tesseract-drive-1.0.3-native"
     platform=sys.argv[1]
     assert (platform == "windows" and os.name == "nt") or (platform == "ubuntu" and sys.platform == "linux")
     dest=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)/"qa-release-reference"
     dest.mkdir(exist_ok=False)
     ref = fetch(dest, platform, "1.0.1", REFERENCE[platform])
     rc2 = fetch(dest, platform, "1.0.2-rc.2", RC2[platform])
+    if platform=="ubuntu":
+        fetch(dest,platform,"1.0.2",("Tesseract-1.0.2-Ubuntu-24.04-amd64.deb",52098156,"58c1d3ab86677cfb84a517b5b35883c6eb93ce8a00106d272c06253190ed071b"))
     with Path(os.environ["GITHUB_ENV"]).open("a",encoding="utf-8") as env:
         env.write("TESSERACT_UPGRADE_FROM="+str(ref)+"\n")
         env.write("TESSERACT_UPGRADE_FROM_RC2="+str(rc2)+"\n")

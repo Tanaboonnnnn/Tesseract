@@ -7,8 +7,9 @@ import { once } from "node:events";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 
 const [payload, arg2, arg3, extra] = process.argv.slice(2);
 const shortProbe = arg2 === "--win-dpapi-preflight" && arg3 === undefined;
@@ -75,7 +76,7 @@ function rememberIssue(state) {
   if (code) lastIssue = safeIssues.has(code) ? code : "other";
 }
 function freshRemote() {
-  return writeFile(remote, JSON.stringify({ files: [], listings: 0, downloads: 0, refreshes: 0, rejected: 0 }), { mode: 0o600 });
+  return writeFile(remote, JSON.stringify({ files: [], listings: 0, downloads: 0, refreshes: 0, grantCodes: 0, rejected: 0 }), { mode: 0o600 });
 }
 const defaultProfile = process.platform === "win32" ? "launcher-profile" : "legacy-collapsed";
 
@@ -186,12 +187,28 @@ async function until(read, budget) {
   throw Error("condition-not-met");
 }
 
-async function launch(name, test, profile = defaultProfile, budget) {
+// Rust std::fs::canonicalize supplies verbatim DOS paths on Windows. The
+// synthetic provider requires starting packaged Node directly with a fetch
+// preload; reproduce that exact launcher argument instead of testing a DOS
+// spelling that the regular installed Windows path would never pass.
+function launchWorkspace(path) {
+  const plain=resolve(path);
+  if(process.platform!=="win32")return plain;
+  const actual=win32.toNamespacedPath(plain);
+  assert.notEqual(actual,plain,"Windows native fixture failed to construct sidecar-equivalent data argv");
+  return actual;
+}
+
+async function launch(name, test, profile = defaultProfile, budget, program) {
   budget?.throwIfAborted();
   step = name + " boot";
   lastIssue = null;
   lastCallback = null;
-  const home = join(root, name), workspace = join(home, "workspace"), config = join(home, ".tesseract");
+  const installedCase=name==="v102-retained-account"&&process.env.TESSERACT_QA_STABLE_UPGRADE_ROOT;
+  const legacyState=installedCase?join(process.env.LOCALAPPDATA,"Tesseract Desktop Candidate Data"):null;
+  const home = legacyState ? join(legacyState,"sidecar-profile") : join(root,name);
+  const workspace= legacyState ? join(legacyState,"workspace") : join(home,"workspace");
+  const config=join(home,".tesseract");
   await mkdir(workspace, { recursive: true, mode: 0o700 });
   await mkdir(config, { recursive: true, mode: 0o700 });
   const client = join(config, "google-drive-client.json");
@@ -204,9 +221,32 @@ async function launch(name, test, profile = defaultProfile, budget) {
   await new Promise(resolve => socket.close(resolve));
   const origin = "http://127.0.0.1:" + port, launchId = randomUUID();
   const env = await sterileEnv(home, launchId, profile);
-  if (nativeHelper) env.TESSERACT_DRIVE_DPAPI_EXE = nativeHelper;
-  const child = spawn(runtime, ["--import", transport, backend, "--desktop", "--port", String(port),
-    "--data", workspace], { cwd: root, env, windowsHide: true });
+  const effective=program??{payload,runtime,backend,helper:nativeHelper,build,release:"1.0.3"};
+  if(effective.helper)env.TESSERACT_DRIVE_DPAPI_EXE=effective.helper;
+  env.TESSERACT_WEB_DIR=join(effective.payload,"web");
+  const installedWindows=process.platform==="win32"&&!preflight&&!sourceSmoke;
+  if(installedWindows) {
+    assert(nativeAllowed&&effective.helper,"Installed Windows runtime must launch through its actual sidecar");
+    const marker=join(workspace,".tesseract-prototype-workspace");
+    await writeFile(marker,"",{flag:"wx"}).catch(error=>{if(error.code!=="EEXIST")throw error;});
+    const cleanMarker=await lstat(marker);
+    assert(cleanMarker.isFile()&&cleanMarker.size===0&&cleanMarker.nlink===1,"Unexpected installed data marker");
+    // Isolated test transport only. The shipped sidecar owns the real Job and
+    // Rust-canonicalizes --data itself; no production flag or startup changed.
+    const argvCheck=join(root,"verify-native-drive-argv.mjs");
+    const preflightSource='import assert from "node:assert/strict";\n'+
+      'const marker=process.argv.indexOf("--data");\n'+
+      'assert(marker>0&&process.argv[marker+1]===process.env.TESSERACT_QA_DRIVE_ARGV,"Missing exact native Drive argv");\n'+
+      'await import('+JSON.stringify(transport)+');\n';
+    await writeFile(argvCheck,preflightSource);
+    env.NODE_OPTIONS="--import="+pathToFileURL(argvCheck).href;
+    env.TESSERACT_QA_DRIVE_ARGV=launchWorkspace(await realpath(workspace));
+  }
+  const child = installedWindows
+    ? spawn(effective.helper, ["server", "--resources", effective.payload, "--port", String(port), "--data", workspace],
+        {cwd:root,env,windowsHide:true})
+    : spawn(effective.runtime, ["--import", transport, effective.backend, "--desktop", "--port", String(port),
+        "--data", launchWorkspace(workspace)], { cwd: root, env, windowsHide: true });
   const closed = once(child, "close");
   child.stdin.on("error", () => {});
   let leaked = false, lastTail = "";
@@ -270,8 +310,8 @@ async function launch(name, test, profile = defaultProfile, budget) {
       assert(child.exitCode === null && child.signalCode === null);
       return api("session").catch(() => null);
     }, budget);
-    assert(session.local && session.desktop?.launchId === launchId && session.desktop.release === "1.0.2");
-    assert.equal(session.desktop.build, build);
+    assert(session.local && session.desktop?.launchId === launchId && session.desktop.release === effective.release);
+    assert.equal(session.desktop.build, effective.build);
     await test({ api, action, settled, connect, home, workspace });
   } finally {
     if (child.stdin.writable) child.stdin.end("QUIT\n");
@@ -294,7 +334,7 @@ async function probeDpapi(profile) {
       step = "DPAPI " + profile + " authorize";
       callback = await connect();
       step = "DPAPI " + profile + " ciphertext";
-      const key = createHash("sha256").update(resolve(workspace)).digest("hex");
+      const key = createHash("sha256").update(launchWorkspace(workspace)).digest("hex");
       const serialized = await readFile(join(home, ".tesseract", "drive", key, "drive-credential.json"), "utf8");
       const secret = JSON.parse(serialized).secret;
       ciphertext = typeof secret === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(secret) &&
@@ -320,6 +360,172 @@ async function probeDpapi(profile) {
   }
 }
 
+async function hotfixInstalledUpgrade() {
+  assert(process.platform==="win32"&&nativeAllowed&&!preflight&&!sourceSmoke);
+  const instrumented=process.env.TESSERACT_QA_STABLE_UPGRADE_ROOT;
+  assert(instrumented&&isAbsolute(instrumented));
+  const ownTemp=await realpath(process.env.RUNNER_TEMP);
+  const owned=await realpath(instrumented);
+  assert.equal(relative(ownTemp,owned),"tesseract-v103-upgrade");
+  const manifest=JSON.parse(await readFile(join(owned,"previous-install-receipt.json"),"utf8"));
+  assert.deepEqual([manifest.version,manifest.installerBytes,manifest.installerSha256],
+    ["1.0.2",27896794,"8fdd17c971d5b871cf28ab9e7bd0f1a9b7fd37b3e8dbb479eebe93a5ea261212"]);
+  const expectedPayload=join(process.env.LOCALAPPDATA,"Tesseract Desktop Candidate","p5");
+  assert.equal((await realpath(payload)).toLowerCase(),(await realpath(expectedPayload)).toLowerCase());
+  const preferred=expectedPayload;
+  const helper=join(dirname(preferred),"tesseract-sidecar.exe");
+  const priorNode=join(preferred,"node","node.exe"), priorEntry=join(preferred,"backend","server.mjs");
+  const digest=bytes=>createHash("sha256").update(bytes).digest("hex");
+  const verify=async(p,h)=>{
+    assert.match(h,/^[a-f0-9]{64}$/);
+    const stat=await lstat(p);
+    assert(stat.isFile()&&!stat.isSymbolicLink()&&stat.nlink===1);
+    assert.equal(digest(await readFile(p)),h);
+  };
+  const setup=join(owned,"Tesseract-1.0.2-Windows-x64-Setup.exe");
+  await verify(setup,manifest.installerSha256);
+  assert.equal((await lstat(setup)).size,manifest.installerBytes);
+  const update=JSON.parse(await readFile(join(owned,"qualified-new-windows-setup.json"),"utf8"));
+  assert.match(update.setupSha256,/^[a-f0-9]{64}$/);
+  assert.equal(update.source,process.env.GITHUB_SHA);
+  async function runNSIS(file,args) {
+    assert([file,...args].every(x=>!/["\r\n]/.test(x)));
+    const proc=spawn(file,args,{argv0:'"'+file+'"',windowsVerbatimArguments:true,
+      cwd:dirname(file),stdio:"ignore",windowsHide:true});
+    const settled=once(proc,"exit");
+    const timeout=setTimeout(()=>proc.kill(),100000);
+    try{assert.deepEqual(await settled,[0,null]);}finally{clearTimeout(timeout);}
+  }
+  let switched=0;
+  async function replaceOwnedInstallation(installer,digestExpected,lengthExpected) {
+    await verify(installer,digestExpected);
+    assert.equal((await lstat(installer)).size,lengthExpected);
+    const under=dirname(expectedPayload);
+    const best=await realpath(under);
+    assert.equal(best.toLowerCase(),under.toLowerCase());
+    const uninstaller=join(under,"uninstall.exe"),copy=join(owned,"owned-uninstall-"+(++switched)+".exe");
+    const status=await lstat(uninstaller);
+    assert(status.isFile()&&!status.isSymbolicLink()&&status.nlink===1);
+    await copyFile(uninstaller,copy);
+    await runNSIS(copy,["/S","_?="+under]);
+    await runNSIS(installer,["/S"]);
+    assert.equal((await realpath(expectedPayload)).toLowerCase(),expectedPayload.toLowerCase());
+  }
+  await verify(helper,manifest.helperSha256);
+  await verify(priorEntry,manifest.backendSha256);
+  await verify(priorNode,manifest.nodeSha256);
+  const priorBuild=createHash("sha256");
+  for(const rel of ["backend/server.mjs","web/index.html"]){
+    const bytes=await readFile(join(preferred,rel));priorBuild.update(String(bytes.length)+":").update(bytes);
+  }
+  const prior={payload:preferred,runtime:priorNode,backend:priorEntry,helper,build:priorBuild.digest("hex"),release:"1.0.2"};
+  let oldLink, oldCipher, authBefore, oldKey, profileRoot;
+  const runName="v102-retained-account";
+  await launch(runName,async({connect,action,api,settled,home,workspace})=>{
+    step="prior exact 1.0.2 opens installed namespace, previously linked fixture";
+    await connect();
+    await action("folder",{name:"Study on both"});
+    await api("notes",{method:"POST",body:{id:"legacy-namespace",title:"Existing 1.0.2 content",
+      body:"Synthetic old Workspace annotation; keep after upgrade."}});
+    await settled(s=>s.folder?.id==="folder_A");
+    await action("sync");
+    const broken=await settled(s=>s.error?.code==="local-path");
+    assert.equal(broken.account?.email,account);
+    assert.equal(manifestCount(await counters()),0);
+    oldKey=digest(launchWorkspace(await realpath(workspace)));
+    profileRoot=join(home,".tesseract","drive",oldKey);
+    oldLink=await readFile(join(profileRoot,"drive-sync.json"));
+    oldCipher=await readFile(join(profileRoot,"drive-credential.json"));
+    const parsed=JSON.parse(oldCipher.toString("utf8"));
+    assert(typeof parsed.secret==="string"&&Buffer.from(parsed.secret,"base64").length>32&&!sensitive.test(oldCipher.toString("utf8")));
+    authBefore=(await counters()).grantCodes;
+    assert.equal(authBefore,1);
+  },defaultProfile,AbortSignal.timeout(75000),prior);
+  step="binary-only v1.0.2-to-v1.0.3 NSIS replacement, never removing AppData";
+  const newSetup=join(owned,"Tesseract-1.0.3-Windows-x64-Setup.exe");
+  await replaceOwnedInstallation(newSetup,update.setupSha256,update.setupBytes);
+  step="same AppData profile and ciphertext verified before new installed launcher";
+  await verify(helper,update.helperSha256);
+  await verify(priorEntry,update.backendSha256);
+  await verify(priorNode,update.nodeSha256);
+  assert.deepEqual(await readFile(join(profileRoot,"drive-sync.json")),oldLink);
+  assert.deepEqual(await readFile(join(profileRoot,"drive-credential.json")),oldCipher);
+  const beforeRefresh=await counters();
+  await launch(runName,async({action,api,settled,home,workspace})=>{
+    step="new actual installed sidecar reopens legacy DPAPI and selected folder with no OAuth call";
+    const loaded=await settled(s=>s.folder?.id==="folder_A");
+    assert.equal(loaded.account?.email,account);
+    assert.equal(loaded.folder?.id,"folder_A");
+    assert.equal(digest(launchWorkspace(await realpath(workspace))),oldKey);
+    assert.equal(join(home,".tesseract","drive",oldKey),profileRoot);
+    await action("sync");
+    const repaired=await settled(s=>s.phase==="current"&&s.lastSync&&!s.error);
+    assert.equal(repaired.recovery,null);
+    assert.equal((await api("notes/legacy-namespace")).title,"Existing 1.0.2 content");
+    const after=await counters();
+    assert.equal(manifestCount(after),1);
+    // Only the old callback authorized. New runtime reuses the old ciphertext
+    // through DPAPI and can refresh it, not request a new authorization.
+    assert.equal(after.grantCodes,authBefore);
+    assert(after.refreshes>beforeRefresh.refreshes);
+  },defaultProfile,AbortSignal.timeout(75000));
+  await launch(runName,async({settled,api})=>{
+    step="fixed release reopens again without duplicate upload or re-authorization";
+    await settled(s=>s.phase==="current"&&s.lastSync&&!s.error);
+    assert.equal(manifestCount(await counters()),1);
+    assert.equal((await counters()).grantCodes,authBefore);
+    assert.equal((await api("notes/legacy-namespace")).title,"Existing 1.0.2 content");
+  },defaultProfile,AbortSignal.timeout(75000));
+  // Check rollback can safely reopen rather than re-authenticate or silently
+  // publish a second copy. The old release's known Sync Now flaw still exists;
+  // preserve its retained data and inspect status/notes without invoking it.
+  step="binary-only rollback to pinned v1.0.2 with retained profile";
+  const newLink=await readFile(join(profileRoot,"drive-sync.json"));
+  const newCipher=await readFile(join(profileRoot,"drive-credential.json"));
+  // Seed just the disposable fixture settings with an interrupted restore;
+  // never create the missing sibling or let app actions overwrite the journal.
+  const recovered=JSON.parse(newLink.toString("utf8"));
+  assert.match(recovered.baseline.id,/^[a-f0-9]{64}$/);
+  const diskRoot=join(process.env.LOCALAPPDATA,"Tesseract Desktop Candidate Data");
+  const missing=join(diskRoot,"tesseract-drive-recovery-missing");
+  const study=join(diskRoot,"workspace","notes","legacy-namespace.md");
+  await assert.rejects(lstat(missing),{code:"ENOENT"});
+  const studyBefore=await readFile(study);
+  recovered.applying={before:"f".repeat(64),target:recovered.baseline,backup:launchWorkspace(missing)};
+  const pending=Buffer.from(JSON.stringify(recovered));
+  const prefs=join(profileRoot,"drive-sync.json");
+  await writeFile(prefs,pending);
+  const beforeBlocked=await readFile(remote);
+  await launch(runName,async({action,settled})=>{
+    step="actual installed Windows refuses a missing recovery folder without touching data";
+    const blocked=await settled(s=>s.restorePending===true&&s.error?.code==="local-path");
+    assert.equal(blocked.recovery,null);
+    await action("sync");
+    await settled(s=>s.restorePending===true&&s.error?.code==="local-path");
+  },defaultProfile,AbortSignal.timeout(75000));
+  assert.deepEqual(await readFile(remote),beforeBlocked);
+  assert.deepEqual(await readFile(study),studyBefore);
+  assert.deepEqual(await readFile(prefs),pending);
+  assert.deepEqual(await readFile(join(profileRoot,"drive-credential.json")),newCipher);
+  await assert.rejects(lstat(missing),{code:"ENOENT"});
+  // Reset only this test-injected record after asserting it survived byte for byte.
+  await writeFile(prefs,newLink);
+  step="binary-only rollback to pinned v1.0.2 with retained profile";
+  await replaceOwnedInstallation(setup,manifest.installerSha256,manifest.installerBytes);
+  assert.deepEqual(await readFile(join(profileRoot,"drive-sync.json")),newLink);
+  assert.deepEqual(await readFile(join(profileRoot,"drive-credential.json")),newCipher);
+  await launch(runName,async({api})=>{
+    step="rollback opens original installed runtime and preserved study entry";
+    assert.equal((await api("drive")).account?.email,account);
+    assert.equal((await api("notes/legacy-namespace")).title,"Existing 1.0.2 content");
+    assert.equal((await counters()).grantCodes,authBefore);
+    assert.equal(manifestCount(await counters()),1);
+  },defaultProfile,AbortSignal.timeout(75000),prior);
+  console.log(JSON.stringify({exercised:"stable-dos-path-installed-native-upgrade",prior:"1.0.2",new:"1.0.3",
+    oldFailure:"local-path",newSync:"current",oldProfileKeyPreserved:true,priorCiphertextAndSettingsRetained:true,
+    reauthorized:false,duplicateUpload:false,interruptedPreservedWithoutUpload:true,rollbackPreserved:true,liveProvider:false}));
+}
+
 try {
   nativeHelper = await resolveNativeHelper();
   await freshRemote();
@@ -335,6 +541,8 @@ try {
     console.log(JSON.stringify({ ...label, interop: await verifyDpapiLegacyInterop() }));
     const legacy = await probeDpapi("legacy-collapsed");
     console.log(JSON.stringify({ ...label, legacy, informational: true }));
+  } else if (process.env.TESSERACT_QA_STABLE_UPGRADE_ROOT) {
+    await hotfixInstalledUpgrade();
   } else {
   let revision, firstSync, publishedRevision, quizRevision;
   const quizRoute = "quizzes/" + quizId + "/draft";

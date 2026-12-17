@@ -12,7 +12,8 @@ import { pathToFileURL } from "node:url";
 import { workspaceRecordSchema } from "./backup.ts";
 import { CLASSROOM_SQL_SCHEMA } from "./classroom.ts";
 import { DATA_FOLDERS } from "./config.ts";
-import { capture, checkedWorkspaceRoot, localAsset } from "./desktop-import.ts";
+import { capture, localAsset } from "./desktop-import.ts";
+import { checkedDriveWorkspaceRoot } from "./drive-workspace-path.ts";
 import { ImportFailure, inspectClassroom, projection, requireImport as check } from "./desktop-import-db.ts";
 
 export type DriveSummary = {
@@ -123,7 +124,7 @@ function readTables(spool: string, parts: DriveSnapshot["parts"], available: num
 /** Synchronous counterpart for use inside a workspace transaction. */
 export function captureDriveSnapshotSync(dataDir: string): DriveSnapshot {
   try {
-    const root = checkedWorkspaceRoot(dataDir);
+    const root = checkedDriveWorkspaceRoot(dataDir);
     const temp = fs.realpathSync.native(os.tmpdir());
     const relative = path.relative(root, temp);
     check(relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative), "OVERLAP");
@@ -206,13 +207,13 @@ function rebuildTables(root: string, parts: Map<string, Buffer>) {
  */
 export async function stageDriveSnapshot(dataDir: string, snapshot: DriveSnapshot): Promise<{path:string; summary:DriveSummary}> {
   try {
-    const root = checkedWorkspaceRoot(dataDir);
+    const root = checkedDriveWorkspaceRoot(dataDir);
     const parts = componentMap(snapshot?.parts);
     const stage = fs.mkdtempSync(path.join(path.dirname(root), "tesseract-drive-recovery-"));
     const id = fs.lstatSync(stage, {bigint:true});
     let complete = false;
     try {
-      checkedWorkspaceRoot(stage);
+      checkedDriveWorkspaceRoot(stage);
       for (const name of DATA_FOLDERS) fs.mkdirSync(path.join(stage, name), {mode:0o700});
       for (const [key, bytes] of parts) {
         if (key === VERSION || tables.has(key)) continue;

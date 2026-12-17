@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  applyDriveSnapshot, captureDriveSnapshot, DriveChangeConflict, DriveWorkspaceError, freshForDrive, resumeDriveApply, stageDriveSnapshot,
+  applyDriveSnapshot, captureDriveSnapshot, checkedDriveRecoverySibling, DriveChangeConflict, DriveWorkspaceError, driveLocalPathSpelling, freshForDrive, resumeDriveApply, stageDriveSnapshot,
   type DriveSnapshot, type DriveSummary,
 } from "@tesseract/core";
 import { createDriveProvider, DriveProviderError, type DriveProvider } from "./drive-provider.ts";
@@ -92,7 +92,10 @@ function readSettings(dir:string,root:string):Saved|null {
     check(v.lastSync===null || (typeof v.lastSync==="string" && new Date(v.lastSync).toISOString()===v.lastSync));
     if(v.applying!==null) {
       check(hashOK(v.applying.before) && anchorOK(v.applying.target) && typeof v.applying.backup==="string");
-      check(/^tesseract-drive-recovery-[A-Za-z0-9_-]+$/.test(relative(dirname(root),v.applying.backup)));
+      // Parse and retain the durable intent with no dependency on whether
+      // its backup can be opened. The original byte spelling is not updated.
+      check(/^tesseract-drive-recovery-[A-Za-z0-9_-]+$/.test(relative(
+        dirname(driveLocalPathSpelling(root)),driveLocalPathSpelling(v.applying.backup))));
     }
     // Re-build the folder DTO so even an altered local settings file cannot leak credentials.
     v.folder={id:v.folder.id,name:v.folder.name};
@@ -128,6 +131,7 @@ export class DriveSync {
   readonly #calendarLinked:()=>boolean;
   #settings:Saved|null=null;
   #storageError=false;
+  #blockedRecovery=false;
   #started=false;
   #checkingFolder=false;
   #job:Promise<void>|null=null;
@@ -145,20 +149,35 @@ export class DriveSync {
     this.#provider=options.provider??createDriveProvider(this.#dir);
     this.#calendarLinked=options.calendarLinked??(()=>false);
     try {
-      const rel=relative(this.#root,this.#dir);
+      const rel=relative(driveLocalPathSpelling(this.#root),driveLocalPathSpelling(this.#dir));
       if(!(rel===".." || rel.startsWith(".."+sep) || isAbsolute(rel))) throw new DriveProviderError("setup");
       this.#settings=readSettings(this.#dir,this.#root);
-      this.#recovery=this.#settings?.applying?.backup??null;
+      this.#resolveDurableRecovery();
     } catch(e) {this.#storageError=true; this.#fail(e);}
   }
 
+  #resolveDurableRecovery() {
+    const backup=this.#settings?.applying?.backup;
+    this.#recovery=null;
+    this.#blockedRecovery=false;
+    if(!backup)return;
+    try {
+      this.#recovery=process.platform==="win32"?checkedDriveRecoverySibling(this.#root,backup):backup;
+    } catch {
+      // Preserve the parsed intent. Do not access, expose, or silently
+      // administratively clear an absent/redirected local backup.
+      this.#blockedRecovery=true;
+    }
+  }
   status() {
     let info:ReturnType<DriveProvider["state"]>={configured:false,account:null};
     try {info=this.#provider.state();} catch(e){this.#fail(e);}
     const {account,configured}=info;
     const settings=this.#settings;
     const mismatch=settings && settings.owner!==account?.id;
-    const error=mismatch && account ? driveIssue(new DriveProviderError("auth")) : this.#error;
+    const error=mismatch && account ? driveIssue(new DriveProviderError("auth")) : this.#blockedRecovery
+      ? {code:"local-path",message:"The interrupted restore is protected, but its recovery folder could not be verified. No sync was attempted."}
+      : this.#error;
     const folder=mismatch ? null : settings?.folder??null;
     const busy=!!this.#job;
     const phase:Phase=busy ? "syncing" : error ? "error" : !account ? "disconnected" : !folder ? "choose-folder" : this.#phase;
@@ -168,10 +187,11 @@ export class DriveSync {
       ...(folder && this.#checkingFolder ? {checkingFolder:true} : {}),
       ...(folder && settings && firstUploadPending(settings) && phase==="idle"
         ? {initialUploadPending:true} : {}),
-      restorePending:!mismatch && !!settings?.applying, lastSync:mismatch ? null : settings?.lastSync??null,error,
+      restorePending:(!account || !mismatch) && !!settings?.applying, lastSync:mismatch ? null : settings?.lastSync??null,error,
       incoming:mismatch ? [] : this.#incoming,recovery:mismatch ? null : this.#recovery,canUse:phase==="review" && !!this.#previewDigest};
   }
   #save(v:Saved|null) {
+    if(this.#storageError || this.#blockedRecovery)throw new DriveProviderError("setup");
     // Previous builds cannot serialize new study records. Make old builds
     // refuse a reused Drive profile instead of publishing a lossy rollback.
     const current=v?{...v,version:2 as const}:null;
@@ -184,7 +204,7 @@ export class DriveSync {
   }
   #clearReview() { this.#incoming=[];this.#previewDigest=null;this.#phase="idle";this.#error=null; }
   #owner() {
-    if(this.#storageError) throw new DriveProviderError("setup");
+    if(this.#storageError || this.#blockedRecovery) throw new DriveProviderError("setup");
     const {account,configured}=this.#provider.state();
     if(!configured) throw new DriveProviderError("setup");
     if(!account || this.#settings && account.id!==this.#settings.owner) throw new DriveProviderError("auth");
@@ -206,7 +226,7 @@ export class DriveSync {
   start() {
     if(this.#started) return;
     this.#started=true;
-    if(!this.#settings) return;
+    if(!this.#settings || this.#blockedRecovery) return;
     try {
       // A disconnected interrupted restore retains only its local safety
       // barrier. Do not start any synchronization until the owner reconnects.
@@ -243,7 +263,7 @@ export class DriveSync {
   }
   async connect(pick=false):Promise<{url:string}> {
     if(this.#job) throw new DriveChangeConflict();
-    if(this.#storageError) throw new DriveProviderError("setup");
+    if(this.#storageError || this.#blockedRecovery) throw new DriveProviderError("setup");
     return new Promise((resolve,reject)=>{
       void this.#run(async()=>{
         try {
@@ -271,7 +291,7 @@ export class DriveSync {
       this.#transfers={lists:0,downloads:0,uploads:0};
       // Do not discard an interrupted transaction on sign-out. Otherwise a
       // fresh link could accidentally publish a mixed workspace as a new root.
-      if(!this.#settings?.applying) {this.#save(null);this.#recovery=null;}
+      if(!this.#settings?.applying && !this.#storageError) {this.#save(null);this.#recovery=null;}
       this.#clearReview();
     });
   }
@@ -294,7 +314,7 @@ export class DriveSync {
     conflictUnless(!prior?.applying || prior.folder.id===folder.id);
     this.#save(prior?.folder.id===folder.id?{...prior,folder}:{version:1,owner,folder,baseline:null,lastSync:null,applying:null,initialUploadPending:true});
     if(prior?.folder.id!==folder.id) this.#transfers={lists:0,downloads:0,uploads:0};
-    this.#clearReview();this.#recovery=this.#settings?.applying?.backup??null;
+    this.#clearReview();this.#resolveDurableRecovery();
   }
   async #list(saved:Saved) {
     if(this.#selected().owner!==saved.owner) throw new DriveProviderError("auth");
@@ -435,6 +455,7 @@ export class DriveSync {
   }
   recover(id:string) {
     return this.#run(async()=>{
+      if(this.#storageError || this.#blockedRecovery) throw new DriveProviderError("setup");
       let copy:DriveSnapshot;
       if(id==="local") copy=await captureDriveSnapshot(this.#root);
       else {
