@@ -1,0 +1,12 @@
+[package]
+name = "tesseract-sidecar"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+
+[features]
+# Inert review build only. No picker, journal publication, or extra public mode.
+workspace-relocation-integration = []
+workspace-enrolled-launcher = ["workspace-relocation-integration"]

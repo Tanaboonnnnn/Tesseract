@@ -1,4 +1,4 @@
-name: Tesseract hosted Windows tool inventory only
+name: Tesseract sealed launcher native unit tests
 on:
   push:
     branches: [qa/windows-inert-workspace-parented-20261217]
@@ -7,107 +7,68 @@ concurrency:
   group: tesseract-native-preflight-one-shot-20261217
   cancel-in-progress: false
 jobs:
-  observe:
+  native-unit-only:
     if: >-
       github.repository_id == '1471748703' &&
       github.repository == 'Tanaboonnnnn/Tesseract' &&
       github.event_name == 'push' &&
       github.run_attempt == 1 &&
       github.ref == 'refs/heads/qa/windows-inert-workspace-parented-20261217' &&
-      github.event.before == 'bdf3b510cb2d44fad91cc034941fa136c010c1a5' &&
+      github.event.before == 'fbb7550c89faf26a21c5a602e2ff128e2b966c10' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
       github.event.forced == false
     runs-on: windows-2025-vs2026
-    timeout-minutes: 3
+    timeout-minutes: 7
+    env:
+      GIT_CONFIG_NOSYSTEM: '1'
+      GIT_TERMINAL_PROMPT: '0'
+      GCM_INTERACTIVE: Never
     steps:
-      - name: Observe actual hosted image and installed inputs only
+      - name: Verify sealed source and run only native unit tests
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           $PSNativeCommandUseErrorActionPreference=$true
-          if($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$'){ throw 'Not the authorized standard hosted runner family' }
-          Write-Output ('Observation nonce 45de852b7b923d15b1bc0aeaa0553935 ' + $env:GITHUB_SHA)
-          Write-Output ('Hosted image observation: ' + (@{ imageOS=$env:ImageOS; imageVersion=$env:ImageVersion; hostBuild=[Environment]::OSVersion.Version.Build; family='windows-2025-vs2026'; arch=$env:RUNNER_ARCH } | ConvertTo-Json -Compress))
-          $expectedNode = switch ($env:ImageVersion) {
-            '20261207.335.1' { '22.23.5' }
-            '20261213.340.1' { '22.24.0' }
-            default { $null }
+          if($env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:ImageOS -cne 'win25-vs2026'){throw 'Unreviewed runner family or commit'}
+          if((Get-Volume -DriveLetter C).FileSystem -cne 'NTFS'){throw 'Expected disposable NTFS volume'}
+          Write-Output ('Reviewed unit-only nonce f3386184e530eb43048429bc309a242b ' + $env:GITHUB_SHA)
+          $parent='fbb7550c89faf26a21c5a602e2ff128e2b966c10'
+          $env:GIT_CONFIG_GLOBAL = 'NUL'
+          git init --quiet
+          git -c credential.helper= fetch --no-tags --depth=2 'https://github.com/Tanaboonnnnn/Tesseract.git' $env:GITHUB_SHA
+          if((git rev-parse FETCH_HEAD) -cne $env:GITHUB_SHA -or (git rev-list --parents -n 1 FETCH_HEAD) -cne ($env:GITHUB_SHA+' '+$parent) -or (git show -s --format=%T $parent) -cne 'eaaeb600c5ac6ad4f320345d1a5ed47463aab3a1'){throw 'Wrong exact QA transition'}
+          $sealed = [ordered]@{
+            'qa-native-compile-20261217/hosted-inventory-50113349301-observed-only.json' = 'c13b655fb73d0a9e8c80d67043ff8e02d6dee6e86e7ec11f980f79342d17f8f2'
+            'qa-native-compile-20261217/launcher-input.sha256' = '71f3bc35ff76d46daed340f3b5142d9fd1171d5a942cdef3338610b89c53757d'
+            'qa-native-compile-20261217/launcher/Cargo.lock' = '5395f1f47ed5303504b588db8bca0e041454c299de24035543c17689e6330a02'
+            'qa-native-compile-20261217/launcher/Cargo.toml' = '63b90df5ebf5bf395631079a5a946e29a4dd7a4df35340b12d4e4d21aa2646c5'
+            'qa-native-compile-20261217/launcher/src/drive_dpapi.rs' = 'ec2d7192b5fa67337055816996b1c2773abaeb862a7862ee10e0bf9590a4f6e4'
+            'qa-native-compile-20261217/launcher/src/installed_writer_command.rs' = 'd8cda85ddddd930ccf1156beb8cfad584a75b67ffed2b5b9eeece6024959f2ed'
+            'qa-native-compile-20261217/launcher/src/linux.rs' = '5b0a9ebd4c3aed239b6d37237946752947ab57b5eb49149f729d6287ec03e731'
+            'qa-native-compile-20261217/launcher/src/main.rs' = '958cc561479761fb95906b2ee71b73e82a5f12f8a878ef2ba740982d8c2e391d'
+            'qa-native-compile-20261217/launcher/src/windows.rs' = '308863a947a655f51caeada58317f4efdb39ccd5307717fc4e953db445e528e5'
+            'qa-native-compile-20261217/launcher/src/workspace_admission.rs' = 'b93c0704f75dc14e67ced95a64bcf46de35d888f56367013abd0dd6931827d7b'
+            'qa-native-compile-20261217/launcher/src/workspace_drain.rs' = 'ce4af2bcb4a626e0f90e56c98bea681612dba08f3279e00d27236fe32d87613b'
+            'qa-native-compile-20261217/launcher/src/workspace_drain_tests.rs' = 'b20eb536b8dea895a2bb3ef4d311b2fc2c2872aedc890f8eb9feac5bce8d23fd'
+            'qa-native-compile-20261217/launcher/src/workspace_drain_windows.rs' = '7f4e8b3130a51f539ebb722fa7d1377b405903c6a3d3d4fa17fcdb05eaff5e81'
+            'qa-native-compile-20261217/launcher/src/workspace_gate.rs' = '52220a5f8ac8be62d65475ebd7b510e776f35f17d5523ad25cbd6472d193734a'
+            'qa-native-compile-20261217/launcher/src/workspace_gate_tests.rs' = '42880f78813bef251774747b4b15d3baabd0160d9723d464dee409cb7faab52e'
+            'qa-native-compile-20261217/launcher/src/workspace_native_location.rs' = '683135f9877b2604959a6e8769ed9f8a729836e16c5d9b5c589032d2479cc5a7'
+            'qa-native-compile-20261217/launcher/src/workspace_private_drain.rs' = '59a543c32593c3f3a9a7e3ca877e737e92115436a34d8900c24f149753232481'
+            'qa-native-compile-20261217/native-unit-only-v1.mjs' = '414026e88f6caef734651bd530b00c9e24332b22a04b36d523e34ede93b6ac26'
           }
-          function Info([string]$p) {
-            $f=Get-Item -LiteralPath $p
-            if($f.PSIsContainer -or $f.FullName -notmatch '^[A-Za-z]:\\' -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)){ throw 'Observed tool path not a regular non-reparse file' }
-            return [ordered]@{ path=$f.FullName; bytes=$f.Length; sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash.ToLowerInvariant(); version=$f.VersionInfo.ProductVersion }
+          $changed=@(git diff-tree --no-commit-id -r --no-renames --name-status $parent FETCH_HEAD)
+          $allowed=@(('M'+[char]9+'.github/workflows/tesseract-native-preflight-20261217.yml')) + @($sealed.Keys | ForEach-Object { 'A'+[char]9+$_ })
+          if($changed.Count -ne 19 -or (Compare-Object -ReferenceObject $allowed -DifferenceObject $changed -CaseSensitive)){throw 'Unexpected QA diff'}
+          $paths = @($sealed.Keys)
+          git -c core.autocrlf=false checkout FETCH_HEAD -- @paths
+          foreach($key in $sealed.Keys){
+            if((Get-FileHash -LiteralPath $key -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sealed[$key]){throw 'Exact added input drift'}
           }
-          $zroot='C:\Program Files\7-Zip'
-          if((Get-Item -LiteralPath $zroot).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Extractor folder unexpectedly reparse' }
-          $zexe=Info (Join-Path $zroot '7z.exe')
-          $zdll=Info (Join-Path $zroot '7z.dll')
-          $seven=[ordered]@{ console=$zexe; codec=$zdll }
-          Write-Output ('Observed 7-Zip pair metadata: ' + ($seven | ConvertTo-Json -Depth 4 -Compress))
-          if($null -eq $expectedNode){
-             Write-Output 'Unknown rolling image revision: passive 7-Zip file metadata only; no tools invoked, archive untouched and compilation blocked.'
-             exit 0
-          }
-          $nodePath=(Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
-          $rhome=if($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
-          if($rhome -notmatch '^(?:C|D):\\' -or ((Get-Item -LiteralPath $rhome).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Unexpected Rust package location'}
-          $known=Join-Path $rhome 'toolchains\stable-x86_64-pc-windows-msvc'
-          $rust=Info (Join-Path $known 'bin\rustc.exe')
-          $cargo=Info (Join-Path $known 'bin\cargo.exe')
-          $node=Info $nodePath
-          $sysroot=(& $rust.path --print sysroot).Trim()
-          $libroot=(& $rust.path --target x86_64-pc-windows-msvc --print target-libdir).Trim()
-          if($sysroot -ine $known -or $libroot -ine (Join-Path $known 'lib\rustlib\x86_64-pc-windows-msvc\lib')){throw 'Active Rust sysroot differs from observed installed tool'}
-          $std=@(Get-ChildItem -LiteralPath $libroot -File -Filter 'libstd-*.rlib')
-          if($std.Count -ne 1){throw 'Expected one selected Rust std'}
-          $stdDetails=Info $std[0].FullName
-          $rustVersion=((& $rust.path -vV) -join "`n")
-          $cargoVersion=((& $cargo.path -V -v) -join "`n")
-          $nodeVersion=(& $node.path --version).Trim()
-          $versionsOk=$rustVersion -match '(?m)^release: 1\.100\.1$' -and $cargoVersion -match '(?m)^release: 1\.100\.1$' -and $nodeVersion -ceq ('v'+$expectedNode)
-          $pairVersion=(Get-Item -LiteralPath $zexe.path).VersionInfo
-          $codecVersion=(Get-Item -LiteralPath $zdll.path).VersionInfo
-          $pairOk=$pairVersion.ProductMajorPart -eq 26 -and $pairVersion.ProductMinorPart -eq 6 -and $codecVersion.ProductMajorPart -eq 26 -and $codecVersion.ProductMinorPart -eq 6
-          # Vendor documents this full console and sibling DLL as all-format. Its
-          # live format inventory is not invoked or considered approved here.
-          Write-Output ('Observed toolchain, not trust authorization: ' + (@{
-             rust=$rust; cargo=$cargo; node=$node; standardLibrary=$stdDetails; rustSysroot=$sysroot; rustTargetLibDir=$libroot; rustVersion=$rustVersion; cargoVersion=$cargoVersion; nodeVersion=$nodeVersion; publicInventoryVersionMatch=$versionsOk; documentedFull7ZipPairVersionMatch=$pairOk
-          } | ConvertTo-Json -Depth 4 -Compress))
-          $vs='C:\Program Files\Microsoft Visual Studio\18\Enterprise'
-          $vcDefault=Join-Path $vs 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt'
-          if(Test-Path -LiteralPath $vcDefault -PathType Leaf){
-            $marker=Info $vcDefault
-            $vcVersion=(Get-Content -Raw -LiteralPath $vcDefault).Trim()
-            if($vcVersion -notmatch '^\d{1,2}\.\d{1,2}\.\d{4,6}$'){throw 'Unrecognized Visual Studio default tools file'}
-            $linkerDir=Join-Path $vs "VC\Tools\MSVC\$vcVersion\bin\Hostx64\x64"
-            if((Get-Item -LiteralPath $linkerDir).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Default linker directory reparse' }
-            $link=Info (Join-Path $linkerDir 'link.exe')
-            $companions=@(foreach($name in @('cvtres.exe','mspdbcore.dll','mspdb140.dll')){
-              $file=Join-Path $linkerDir $name
-              if(Test-Path -LiteralPath $file -PathType Leaf){ Info $file }
-            })
-            Write-Output ('Observed VS default linker candidate (not active LIB proof): ' + (@{
-               visualStudio=$vs; defaultToolsMarker=$marker; defaultToolsVersion=$vcVersion; linker=$link; adjacentCandidates=$companions
-            } | ConvertTo-Json -Depth 4 -Compress))
-          } else { Write-Output 'Canonical VS 2026 Enterprise default tools marker not observed; no substitute path assumed.' }
-          $sdk='C:\Program Files (x86)\Windows Kits\10\Lib'
-          if(Test-Path -LiteralPath $sdk -PathType Container){
-            if((Get-Item -LiteralPath $sdk).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Windows SDK root reparse' }
-            $kits=@(Get-ChildItem -LiteralPath $sdk -Directory | Where-Object { $_.Name -match '^10\.0\.[0-9]+\.[0-9]+$' -and !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 2)
-            foreach($kit in $kits){
-              $um=Join-Path $kit.FullName 'um\x64'
-              if(!(Test-Path -LiteralPath $um -PathType Container)){ continue }
-              if((Get-Item -LiteralPath $um).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Windows SDK x64 library directory reparse' }
-              $libs=@(foreach($name in @('kernel32.lib','advapi32.lib','bcrypt.lib','crypt32.lib','ole32.lib','shell32.lib')){
-                $file=Join-Path $um $name
-                if(Test-Path -LiteralPath $file -PathType Leaf){ Info $file }
-              })
-              Write-Output ('Observed installed SDK x64 candidates (not linker selection): ' + (@{
-                version=$kit.Name; path=$um; libraries=$libs
-              } | ConvertTo-Json -Depth 4 -Compress))
-            }
-          } else { Write-Output 'Canonical Windows SDK library directory not observed.' }
-          if(!$versionsOk -or !$pairOk){ Write-Output 'Observed versions differ from public inventory; defer further review.' }
-          Write-Output 'Observation only. No release installer fetched or parsed, no extraction/compile/test/app, and no archives/observations uploaded as artifacts.'
+          $node='C:\Program Files\nodejs\node.exe'
+          if((Get-FileHash -LiteralPath $node -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'f691be7921d1e32d13307f3ed4ef16958d2ea36b69586c5a51043cbd220ca825'){throw 'Running Node does not match independently observed hash'}
+          Remove-Item Env:NODE_OPTIONS,Env:NODE_PATH,Env:NODE_EXTRA_CA_CERTS -ErrorAction SilentlyContinue
+          $base=(Resolve-Path -LiteralPath 'qa-native-compile-20261217').Path
+          & $node (Join-Path $base 'native-unit-only-v1.mjs') (Join-Path $base 'launcher') (Join-Path $base 'launcher-input.sha256') (Join-Path $base 'hosted-inventory-50113349301-observed-only.json')

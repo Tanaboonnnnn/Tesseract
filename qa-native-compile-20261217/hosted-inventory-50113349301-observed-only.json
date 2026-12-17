@@ -1,0 +1,143 @@
+{
+  "run": 50113349301,
+  "job": 154515890057,
+  "head": "fbb7550c89faf26a21c5a602e2ff128e2b966c10",
+  "attempt": 1,
+  "conclusion": "success",
+  "artifacts": 0,
+  "scope": "Observations only; not independently approved compiler or package qualification",
+  "facts": {
+    "runner": {
+      "hostBuild": 26100,
+      "family": "windows-2025-vs2026",
+      "imageVersion": "20261213.340.1",
+      "arch": "X64",
+      "imageOS": "win25-vs2026"
+    },
+    "sevenZip": {
+      "console": {
+        "path": "C:\\Program Files\\7-Zip\\7z.exe",
+        "bytes": 574464,
+        "sha256": "dc0493429fe28136fcb177a0e77c9875cbb3b0bff5f2f8eeba4df302e98cef76",
+        "version": "26.06"
+      },
+      "codec": {
+        "path": "C:\\Program Files\\7-Zip\\7z.dll",
+        "bytes": 1897984,
+        "sha256": "500db9eb17f3c21b729ba41dd02ecfe1823da05028c7e4ba129084cc74cc364e",
+        "version": "26.06"
+      }
+    },
+    "hostedTools": {
+      "nodeVersion": "v22.24.0",
+      "node": {
+        "path": "C:\\Program Files\\nodejs\\node.exe",
+        "bytes": 87428936,
+        "sha256": "f691be7921d1e32d13307f3ed4ef16958d2ea36b69586c5a51043cbd220ca825",
+        "version": "22.24.0"
+      },
+      "rustTargetLibDir": "C:\\Users\\runneradmin\\.rustup\\toolchains\\stable-x86_64-pc-windows-msvc\\lib\\rustlib\\x86_64-pc-windows-msvc\\lib",
+      "rustVersion": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.1\nLLVM version: 23.1.5",
+      "documentedFull7ZipPairVersionMatch": true,
+      "rust": {
+        "path": "C:\\Users\\runneradmin\\.rustup\\toolchains\\stable-x86_64-pc-windows-msvc\\bin\\rustc.exe",
+        "bytes": 111104,
+        "sha256": "f541bdcfb8aa8d620aaefd9d61ef2766261e8aac163f63e210935093d72f92d2",
+        "version": "1.100.1 (20ddd0171 2026-11-25)"
+      },
+      "cargoVersion": "cargo 1.100.1 (3acc79c0c 2026-11-05)\nrelease: 1.100.1\ncommit-hash: 3acc79c0c841844675bc53a605922dbfc441e750\ncommit-date: 2026-11-05\nhost: x86_64-pc-windows-msvc\nlibgit2: 1.9.6 (sys:0.21.0 vendored)\nlibcurl: 8.21.0-DEV (sys:0.4.90+curl-8.21.0 vendored ssl:Schannel)\nos: Windows 10.0.26100 (Windows 11 ServerDatacenter) [64-bit]",
+      "cargo": {
+        "path": "C:\\Users\\runneradmin\\.rustup\\toolchains\\stable-x86_64-pc-windows-msvc\\bin\\cargo.exe",
+        "bytes": 27369472,
+        "sha256": "2f6ad610878d6bfcb3440ec9164f4260a009527446dde776917dd5d15ce01786",
+        "version": null
+      },
+      "rustSysroot": "C:\\Users\\runneradmin\\.rustup\\toolchains\\stable-x86_64-pc-windows-msvc",
+      "standardLibrary": {
+        "path": "C:\\Users\\runneradmin\\.rustup\\toolchains\\stable-x86_64-pc-windows-msvc\\lib\\rustlib\\x86_64-pc-windows-msvc\\lib\\libstd-1f187c4060916d30.rlib",
+        "bytes": 6049828,
+        "sha256": "508ce284672c8c3836f5376f0c6957abefe0c3fe454503dde1c7daae2d2253e5",
+        "version": null
+      },
+      "publicInventoryVersionMatch": true
+    },
+    "linkerCandidate": {
+      "defaultToolsVersion": "14.52.37025",
+      "linker": {
+        "path": "C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise\\VC\\Tools\\MSVC\\14.52.37025\\bin\\Hostx64\\x64\\link.exe",
+        "bytes": 3592544,
+        "sha256": "5aaf9365fabd86eb2a7f3fccd85c835e1453c462a93d44270058ba583414c276",
+        "version": "14.52.37032.0"
+      },
+      "visualStudio": "C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise",
+      "adjacentCandidates": [
+        {
+          "path": "C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise\\VC\\Tools\\MSVC\\14.52.37025\\bin\\Hostx64\\x64\\cvtres.exe",
+          "bytes": 46536,
+          "sha256": "3ff5863a972cfffd3761161d1ae70c2f663723e84c8c37b3a66661c765207c97",
+          "version": "14.52.37032.0"
+        },
+        {
+          "path": "C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise\\VC\\Tools\\MSVC\\14.52.37025\\bin\\Hostx64\\x64\\mspdbcore.dll",
+          "bytes": 1528632,
+          "sha256": "b0c5a6f7ada4aa2e282d6107970b466051493297525aeddb5a0dbb8ab302f496",
+          "version": "14.52.37032.0"
+        },
+        {
+          "path": "C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise\\VC\\Tools\\MSVC\\14.52.37025\\bin\\Hostx64\\x64\\mspdb140.dll",
+          "bytes": 394552,
+          "sha256": "5c9ff582676e863ce621c03c38fe7da512de6e57d4e2a5662c96bfa5dc30af65",
+          "version": "14.52.37032.0"
+        }
+      ],
+      "defaultToolsMarker": {
+        "path": "C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise\\VC\\Auxiliary\\Build\\Microsoft.VCToolsVersion.default.txt",
+        "bytes": 11,
+        "sha256": "ffd7b8b8e9100069d8c64df4984d8c6fef2087958dd4b91b7cc71d8468e46e8f",
+        "version": null
+      }
+    },
+    "sdkCandidate": {
+      "version": "10.0.26100.0",
+      "path": "C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\um\\x64",
+      "libraries": [
+        {
+          "path": "C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\um\\x64\\kernel32.lib",
+          "bytes": 311908,
+          "sha256": "842f5ce7ad8cf5aab7491b791e7968d2be510ae93f4019d3311797289399d221",
+          "version": null
+        },
+        {
+          "path": "C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\um\\x64\\advapi32.lib",
+          "bytes": 178306,
+          "sha256": "ecafe89a632a35b183c2129d2d8612b31a4d43a9cda78c4b2e3bc6b130ae3c6f",
+          "version": null
+        },
+        {
+          "path": "C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\um\\x64\\bcrypt.lib",
+          "bytes": 14576,
+          "sha256": "9fe31df255d17b0339391ff80a71bf2c5d442cc301bd2fe6eeea00b626f10785",
+          "version": null
+        },
+        {
+          "path": "C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\um\\x64\\crypt32.lib",
+          "bytes": 60088,
+          "sha256": "eccee5cb58221f1d9eabecd38f7eb66f323b7e63e756593d403475ac71fd4a04",
+          "version": null
+        },
+        {
+          "path": "C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\um\\x64\\ole32.lib",
+          "bytes": 118864,
+          "sha256": "f7b6d1e4a2f2a16c6a78ed821c8aa7f0b488112bb4da778285086e4588ca197a",
+          "version": null
+        },
+        {
+          "path": "C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\um\\x64\\shell32.lib",
+          "bytes": 272252,
+          "sha256": "c6a7ee4c2f67832d9d73700ff778cddd818c57f5b5355195e0dea00b79d2fe8e",
+          "version": null
+        }
+      ]
+    }
+  }
+}
