@@ -1,0 +1,148 @@
+name: Tesseract archive and runner preflight
+on:
+  push:
+    branches: [qa/windows-inert-workspace-parented-20261217]
+permissions: {}
+concurrency:
+  group: tesseract-native-preflight-one-shot-20261217
+  cancel-in-progress: false
+jobs:
+  observe:
+    if: >-
+      github.repository_id == '1471748703' &&
+      github.repository == 'Tanaboonnnnn/Tesseract' &&
+      github.event_name == 'push' &&
+      github.run_attempt == 1 &&
+      github.ref == 'refs/heads/qa/windows-inert-workspace-parented-20261217' &&
+      github.event.before == 'addb521b9643f6b8fa5439c22a70edbc07c498b5' &&
+      github.event.after == github.sha &&
+      github.event.created == false &&
+      github.event.deleted == false &&
+      github.event.forced == false
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Read exact official installer without launching it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:ImageVersion -ne '20261213.363.1' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') { throw 'Unreviewed runner image or architecture' }
+          $head = $env:GITHUB_SHA
+          if ($head -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid commit' }
+          $revision = Invoke-RestMethod -TimeoutSec 20 -Uri "https://api.github.com/repos/Tanaboonnnnn/Tesseract/commits/$head"
+          if ($revision.sha -cne $head -or @($revision.parents).Count -ne 1 -or $revision.parents[0].sha -cne 'addb521b9643f6b8fa5439c22a70edbc07c498b5') { throw 'Unexpected tested HEAD parent' }
+          if (@($revision.files).Count -ne 1 -or $revision.files[0].filename -cne '.github/workflows/tesseract-native-preflight-20261217.yml' -or $revision.files[0].status -ne 'added') { throw 'Preflight revision is not the single reviewed workflow addition' }
+          $root = 'C:\Program Files\7-Zip'
+          $exe = Get-Item -LiteralPath (Join-Path $root '7z.exe')
+          $dll = Get-Item -LiteralPath (Join-Path $root '7z.dll')
+          foreach ($item in @((Get-Item -LiteralPath $root),$exe,$dll)) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Tool path is reparse' }
+          }
+          if ($exe.VersionInfo.ProductMajorPart -ne 26 -or $exe.VersionInfo.ProductMinorPart -ne 6 -or $dll.VersionInfo.ProductMajorPart -ne 26 -or $dll.VersionInfo.ProductMinorPart -ne 6) { throw 'Unreviewed installed 7-Zip version' }
+          $exeSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe.FullName).Hash
+          $dllSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $dll.FullName).Hash
+          $sigExe = (Get-AuthenticodeSignature -LiteralPath $exe.FullName).Status
+          $sigDll = (Get-AuthenticodeSignature -LiteralPath $dll.FullName).Status
+          if (@('HashMismatch','NotTrusted','UnknownError') -contains "$sigExe" -or @('HashMismatch','NotTrusted','UnknownError') -contains "$sigDll") { throw '7-Zip Authenticode negative trust result' }
+          Write-Output ('Observed installed image/extractor inventory (not approval): ' + (@{
+            image=$env:ImageVersion; archiveTool=$exe.VersionInfo.ProductVersion; x64=$env:RUNNER_ARCH
+            sevenZipSha=$exeSha; dllSha=$dllSha; toolSignature="$sigExe"; dllSignature="$sigDll"
+          } | ConvertTo-Json -Compress))
+          $rustup = Get-Command rustup.exe -CommandType Application | Select-Object -First 1
+          if (!$rustup) { throw 'No Rust toolchain inventory' }
+          $realRust = (& $rustup.Source which --toolchain stable-x86_64-pc-windows-msvc rustc).Trim()
+          $realCargo = (& $rustup.Source which --toolchain stable-x86_64-pc-windows-msvc cargo).Trim()
+          $realNode = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+          foreach ($p in @($realRust,$realCargo,$realNode)) {
+            if ($p -notmatch '^[A-Za-z]:\\' -or ((Get-Item -LiteralPath $p).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected observed tool path' }
+          }
+          $rustVersion = ((& $realRust -vV) -join "`n")
+          $cargoVersion = ((& $realCargo -V -v) -join "`n")
+          if ($rustVersion -notmatch '(?m)^release: 1\.100\.1$' -or $rustVersion -notmatch '(?m)^host: x86_64-pc-windows-msvc$' -or $cargoVersion -notmatch '(?m)^release: 1\.100\.1$' -or (& $realNode --version) -cne 'v22.24.0') { throw 'Image tool versions differ from validated inventory' }
+          $sysroot = (& $realRust --print sysroot).Trim()
+          $targetLib = (& $realRust --target x86_64-pc-windows-msvc --print target-libdir).Trim()
+          if ((Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\lib') -ine $targetLib) { throw 'Observed unexpected Rust std path' }
+          $stdlib = @(Get-ChildItem -LiteralPath $targetLib -File -Filter 'libstd-*.rlib')
+          if ($stdlib.Count -ne 1) { throw 'Ambiguous observed Rust std' }
+          $inventory = @{
+            rustcSha=(Get-FileHash -Algorithm SHA256 -LiteralPath $realRust).Hash
+            cargoSha=(Get-FileHash -Algorithm SHA256 -LiteralPath $realCargo).Hash
+            nodeSha=(Get-FileHash -Algorithm SHA256 -LiteralPath $realNode).Hash
+            libstdSha=(Get-FileHash -Algorithm SHA256 -LiteralPath $stdlib[0].FullName).Hash
+            rustcIdentity=$rustVersion; cargoIdentity=$cargoVersion; nodeVersion='22.24.0'
+          }
+          Write-Output ('Observed native compiler inventory only: ' + ($inventory | ConvertTo-Json -Compress))
+          # Absolute preinstalled image tool; do not copy it elsewhere or allow new DLL candidates.
+          $formats = (& $exe.FullName i) -join "`n"
+          if ($formats -notmatch '(?m)^7-Zip 26\.06(?:\s|$)' -or $formats -notmatch '(?im)^.*\bNsis\b.*$') { throw 'Current image extractor lacks NSIS' }
+          $ntfs = Get-Volume -DriveLetter C
+          if ($ntfs.FileSystem -cne 'NTFS') { throw 'Expected NTFS scratch' }
+          $scratchParent = Join-Path $env:LOCALAPPDATA 'Temp'
+          $scratch = Join-Path $scratchParent ('tess-archive-preflight-' + [Guid]::NewGuid().ToString('N'))
+          if (-not $scratch.StartsWith('C:\',[StringComparison]::OrdinalIgnoreCase) -or ((Get-Item -LiteralPath $scratchParent).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected scratch' }
+          $null = New-Item -ItemType Directory -Path $scratch
+          try {
+            Push-Location -LiteralPath $scratch
+            $installer = Join-Path $scratch 'Tesseract-1.0.2-Windows-x64-Setup.exe'
+            $approvedInstaller = '8fdd17c971d5b871cf28ab9e7bd0f1a9b7fd37b3e8dbb479eebe93a5ea261212'
+            Invoke-WebRequest -TimeoutSec 45 -MaximumRedirection 3 -Uri 'https://github.com/Tanaboonnnnn/Tesseract/releases/download/v1.0.2/Tesseract-1.0.2-Windows-x64-Setup.exe' -OutFile $installer
+            if ((Get-Item -LiteralPath $installer).Length -ne 27896794 -or (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant() -cne $approvedInstaller) { throw 'Official installer bytes differ' }
+            $raw = ((& $exe.FullName l -slt -tNsis $installer) -join "`n")
+            $parts = [regex]::Split($raw, '(?m)^----------\s*$')
+            if ($parts.Length -ne 2) { throw 'Unrecognized NSIS listing' }
+            $listed = [Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
+            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach($record in [regex]::Split($parts[1].Trim(), '\n\n+')) {
+              $found = [regex]::Match($record,'(?m)^Path = (.+)$')
+              if(!$found.Success) { continue }
+              $name = $found.Groups[1].Value.Replace('\','/')
+              if($name -inotmatch '^p5/') { continue }
+              if($name -cnotmatch '^p5/(?:[a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+$' -or $record -match '(?im)^(?:.*Link|Reparse) = ') { throw 'Unsafe p5 entry' }
+              foreach($part in $name.Split('/')) {
+                if($part -in @('.','..') -or $part.EndsWith('.') -or $part -match '^(con|prn|aux|nul|lpt[1-9]|com[1-9])(\.|$)') { throw 'Unsafe p5 name' }
+              }
+              if(!$seen.Add($name)) { throw 'Duplicate p5 path or alias' }
+              if($record -match '(?m)^(Folder = \+|Attributes = D)') { continue }
+              $size = [regex]::Match($record,'(?m)^Size = ([0-9]{1,10})$')
+              if(!$size.Success) { throw 'Unknown member size' }
+              $listed.Add($name,[long]$size.Groups[1].Value)
+            }
+            foreach($entry in @('p5/node/node.exe','p5/backend/server.mjs','p5/backend/mcp-stdio.mjs','p5/web/index.html')) {
+              if(!$listed.ContainsKey($entry)) { throw 'Release layout does not match p5' }
+            }
+            if($listed.Count -gt 1000 -or ($listed.Values | Measure-Object -Sum).Sum -gt 268435456) { throw 'Archive beyond allowed scope' }
+            $list = Join-Path $scratch 'p5-manifest.txt'
+            [string[]]$names = $listed.Keys | Sort-Object -CaseSensitive
+            [IO.File]::WriteAllLines($list,($names | ForEach-Object { $_.Replace('/','\') }),[Text.UTF8Encoding]::new($false))
+            $out = New-Item -ItemType Directory -Path (Join-Path $scratch 'out')
+            $ignoredListing = & $exe.FullName x -y -aos -spd -scsUTF-8 -tNsis ('-o'+$out.FullName) $installer ('@'+$list)
+            $todo = [Collections.Generic.Stack[string]]::new()
+            $todo.Push($out.FullName)
+            $observed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            while($todo.Count) {
+              foreach($item in Get-ChildItem -LiteralPath ($todo.Pop()) -Force){
+                if($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Extractor returned reparse'}
+                $rel = [IO.Path]::GetRelativePath($out.FullName,$item.FullName).Replace('\','/')
+                if($item.PSIsContainer){
+                  if(!($names | Where-Object { $_.StartsWith($rel+'/',[StringComparison]::Ordinal) } | Select-Object -First 1)) { throw 'Unlisted output directory' }
+                  $todo.Push($item.FullName)
+                }else{
+                  if(!$listed.ContainsKey($rel) -or $listed[$rel] -ne $item.Length -or !$observed.Add($rel)) { throw 'Listed and extracted members differ' }
+                }
+              }
+            }
+            if($observed.Count -ne $listed.Count) { throw 'Missing extracted files' }
+            if((Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant() -cne $approvedInstaller -or
+               (Get-FileHash -Algorithm SHA256 -LiteralPath $exe.FullName).Hash -cne $exeSha -or
+               (Get-FileHash -Algorithm SHA256 -LiteralPath $dll.FullName).Hash -cne $dllSha) { throw 'Extractor or release installer changed' }
+            $observations = foreach($name in $names) {
+              @{ name=$name; n=$listed[$name]; sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $out.FullName $name)).Hash.ToLowerInvariant() } | ConvertTo-Json -Compress
+            }
+            Write-Output "Verified archived p5 files: $($observed.Count). No app/test executed and no artifacts uploaded."
+            $observations | ForEach-Object { Write-Output $_ }
+            Write-Output 'Compile intentionally not permitted: no independently pinned compile toolchain record exists.'
+          } finally {
+            Pop-Location
+            Remove-Item -LiteralPath $scratch -Recurse -Force
+          }
