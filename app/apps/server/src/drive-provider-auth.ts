@@ -4,6 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, 
 import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { protectNativeDrive } from "./drive-dpapi-native.ts";
 import { openDriveBrowserPicker } from "./drive-picker-local.ts";
 import { API, DriveProviderError, json, object, request, TOKEN, type JsonObject } from "./drive-provider-http.ts";
 import {
@@ -65,10 +66,14 @@ function accountIdentity(id: unknown, email: unknown): Account {
   return { id, email };
 }
 
-// A packaged Windows sidecar has no keychain binding. Use CurrentUser DPAPI via stdin,
-// never a command argument. Asynchronous so cold PowerShell cannot block offline startup.
+// Production desktop keeps the same CurrentUser ciphertext but avoids loading
+// PowerShell in its intentionally private profile. Source/CLI callers still
+// use PowerShell; a broken supervisor must never fall back to it silently.
 function protect(value: string, encrypt: boolean): Promise<string> {
   if (process.platform !== "win32") return Promise.resolve(value);
+  if (process.env.TESSERACT_SUPERVISED === "1") {
+    return protectNativeDrive(process.env.TESSERACT_DRIVE_DPAPI_EXE, value, encrypt);
+  }
   const executable = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = '$ErrorActionPreference="Stop"; Add-Type -AssemblyName System.Security; ' +
     '$v=[Console]::In.ReadToEnd(); $s=[System.Security.Cryptography.DataProtectionScope]::CurrentUser; ' +

@@ -363,6 +363,16 @@ async function install(binary=installer, transition=false) {
   await checkRegistration();
   for (const file of [app, launcher, runtime, path.join(resources, 'node', 'provenance.json'),
     path.join(resources, 'backend', 'server.mjs'), path.join(resources, 'web', 'index.html')]) await ownedNative(file);
+  if (isCandidate && binary===installer) {
+    // The app's backend fingerprint does not cover the external native DPAPI helper.
+    // Match the exact launcher preflighted by this job, never either old released installer.
+    const stagedHelper=fileURLToPath(new URL('../../src-tauri/binaries/tesseract-sidecar-x86_64-pc-windows-msvc.exe',import.meta.url));
+    const stagedInfo=await fs.lstat(stagedHelper);
+    assert(stagedInfo.isFile() && !stagedInfo.isSymbolicLink() && stagedInfo.nlink===1 &&
+      equalPath(await physicalPath(stagedHelper),stagedHelper),'Expected a regular preflighted Windows launcher');
+    assert.equal(await hashes(launcher),await hashes(stagedHelper),'Installed Windows DPAPI launcher differs from preflighted staging');
+    console.log('Installed Candidate launcher matches its preflighted Windows DPAPI helper SHA-256.');
+  }
   await verifyGuiBinary(app);
   assert(!(await exists(path.join(special.CommonPrograms, linkName))) && !(await exists(path.join(special.CommonDesktopDirectory, linkName))),
     'Preview must not create a system-wide shortcut');

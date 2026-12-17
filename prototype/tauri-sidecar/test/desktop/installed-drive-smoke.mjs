@@ -1,13 +1,13 @@
 // Exercise the exact installed Node/backend/assets on isolated profiles.
 // Transport-only preload replaces Google fetch; this does not prove live Google or native Picker.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const [payload, arg2, arg3, extra] = process.argv.slice(2);
@@ -23,6 +23,7 @@ assert(shortProbe || /^[a-f0-9]{64}$/.test(suppliedBuild ?? ""));
 assert(sourceSmoke || (mode === undefined || preflight) && nativeAllowed,
        "Native smoke requires the explicitly enabled disposable CI runner");
 assert(!preflight || process.platform === "win32", "DPAPI preflight requires a Windows hosted runner");
+assert(!sourceSmoke || process.platform !== "win32", "Windows requires the hosted staged or installed DPAPI helper");
 const runtime = sourceSmoke ? process.execPath : join(payload, "node", process.platform === "win32" ? "node.exe" : "node");
 const backend = join(payload, "backend", "server.mjs"), webIndex = join(payload, "web", "index.html");
 for (const file of [runtime, backend, webIndex]) assert((await lstat(file)).isFile());
@@ -64,7 +65,7 @@ const lessonFixture = {
       { id: "explain", type: "explain", prompt: "Explain this.", rubric: ["Uses an example"], model_answer: "One example." },
     ] }],
 };
-let step = "fixture", lastIssue = null, lastCallback = null;
+let step = "fixture", lastIssue = null, lastCallback = null, nativeHelper;
 const setMode = value => writeFile(modeFile, value);
 const safeIssues = new Set(["setup", "auth", "auth-cancelled", "picker", "offline", "folder", "quota", "corrupt",
   "unavailable", "local-space", "local-permission", "local-busy", "local-limit", "local-visual", "local-asset",
@@ -80,7 +81,7 @@ const defaultProfile = process.platform === "win32" ? "launcher-profile" : "lega
 
 async function sterileEnv(home, launchId, profile) {
   if (profile === "legacy-collapsed") {
-    // Reproduce the prior harness exactly, for differential diagnostics only on Windows.
+    // Retain the prior private profile shape for comparison, using the same native helper.
     const env = { HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, PATH: "",
       TMPDIR: root, TEMP: root, TMP: root, XDG_DATA_HOME: home, XDG_CONFIG_HOME: home };
     for (const name of ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT"]) if (process.env[name]) env[name] = process.env[name];
@@ -105,6 +106,73 @@ async function sterileEnv(home, launchId, profile) {
     await mkdir(env[name], { recursive: true, mode: 0o700 });
   }
   return { ...env, TESSERACT_SUPERVISED: "1", TESSERACT_LAUNCH_ID: launchId, TESSERACT_WEB_DIR: join(payload, "web") };
+}
+
+async function resolveNativeHelper() {
+  if (process.platform !== "win32" || sourceSmoke) return;
+  // An installed launch resolves the exact private sibling that the production
+  // supervisor would inject. Before bundling, alias the exact staged executable
+  // under its installed basename in the private synthetic fixture.
+  assert.equal(basename(payload).toLowerCase(), preflight ? "staged" : "p5");
+  const stagedOrInstalled = preflight
+    ? join(dirname(payload), "binaries", "tesseract-sidecar-x86_64-pc-windows-msvc.exe")
+    : join(dirname(payload), "tesseract-sidecar.exe");
+  assert((await lstat(stagedOrInstalled)).isFile(), "Missing verified native credential helper");
+  if (!preflight) return stagedOrInstalled;
+
+  const stagedBytes = await readFile(stagedOrInstalled);
+  const helper = join(root, "tesseract-sidecar.exe");
+  await copyFile(stagedOrInstalled, helper);
+  const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+  assert.equal(digest(await readFile(helper)), digest(stagedBytes), "Staged helper did not match its fixture copy");
+  return helper;
+}
+
+async function verifyDpapiLegacyInterop() {
+  step = "CurrentUser DPAPI legacy compatibility";
+  const exe = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const fixture = Buffer.from("synthetic-refresh-dpapi-interop");
+  // Use the original .NET codec with a synthetic string and inherited hosted
+  // account environment, as in the passing source DPAPI tests. No live token.
+  const ownEnv = await sterileEnv(root, randomUUID(), "launcher-profile");
+  const legacyArgs = encrypt => ["-NoProfile", "-NonInteractive", "-Command",
+    '$ErrorActionPreference="Stop"; Add-Type -AssemblyName System.Security; ' +
+    '$v=[Console]::In.ReadToEnd(); $s=[System.Security.Cryptography.DataProtectionScope]::CurrentUser; ' +
+    (encrypt
+      ? '$b=[Text.Encoding]::UTF8.GetBytes($v); [Console]::Out.Write([Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Protect($b,$null,$s)))'
+      : '$b=[Convert]::FromBase64String($v); [Console]::Out.Write([Text.Encoding]::UTF8.GetString([System.Security.Cryptography.ProtectedData]::Unprotect($b,$null,$s)))')];
+  function result(binary, args, input, env, label, expectFail = false) {
+    const proc = spawnSync(binary, args, { input, env, cwd: root, windowsHide: true, timeout: 12_000, maxBuffer: 16_384 });
+    assert(!proc.error && (expectFail ? proc.status === 1 : proc.status === 0), label);
+    assert(!proc.stderr?.length || expectFail && !sensitive.test(proc.stderr.toString()), "Unexpected native credential diagnostics");
+    return proc.stdout;
+  }
+  function native(operation, value, label) {
+    const frame = Buffer.alloc(value.length + 4);
+    frame.writeUInt32LE(value.length);
+    value.copy(frame, 4);
+    return result(nativeHelper, ["drive-dpapi", operation], frame, ownEnv, label);
+  }
+  const legacy = result(exe, legacyArgs(true), fixture, undefined, "Old .NET protector did not complete");
+  const encoded = legacy.toString("ascii"), decoded = Buffer.from(encoded, "base64");
+  assert(decoded.length > 32 && decoded.toString("base64") === encoded, "Legacy test blob was not canonical");
+  assert(native("unprotect", decoded, "Native could not read legacy DPAPI").equals(fixture), "Old DPAPI envelope did not round trip through native code");
+  const protectedBytes = native("protect", fixture, "Native protector failed");
+  assert(protectedBytes.length > 32 && !protectedBytes.includes(fixture), "Native produced no valid ciphertext");
+  const restored = result(exe, legacyArgs(false), Buffer.from(protectedBytes.toString("base64")), undefined, "Old .NET could not read native DPAPI");
+  assert(restored.equals(fixture), "Native DPAPI envelope did not round trip through old code");
+  for (const malformed of [Buffer.from([1, 32, 0, 0]), Buffer.from([5, 0, 0, 0, 1])]) {
+    const output = result(nativeHelper, ["drive-dpapi", "protect"], malformed, ownEnv, "Native accepted a malformed frame", true);
+    assert.equal(output.length, 0, "Malformed frame exposed native output");
+  }
+  for (const [operation, bytes] of [["protect", Buffer.from("invalid newline\n")], ["unprotect", Buffer.alloc(128, 7)]]) {
+    const frame = Buffer.alloc(bytes.length + 4);
+    frame.writeUInt32LE(bytes.length);
+    bytes.copy(frame, 4);
+    const output = result(nativeHelper, ["drive-dpapi", operation], frame, ownEnv, "Native accepted malformed credential bytes", true);
+    assert.equal(output.length, 0, "Malformed credential exposed native output");
+  }
+  return { legacyToNative: true, nativeToLegacy: true, malformedRejected: 4 };
 }
 
 async function until(read, budget) {
@@ -136,6 +204,7 @@ async function launch(name, test, profile = defaultProfile, budget) {
   await new Promise(resolve => socket.close(resolve));
   const origin = "http://127.0.0.1:" + port, launchId = randomUUID();
   const env = await sterileEnv(home, launchId, profile);
+  if (nativeHelper) env.TESSERACT_DRIVE_DPAPI_EXE = nativeHelper;
   const child = spawn(runtime, ["--import", transport, backend, "--desktop", "--port", String(port),
     "--data", workspace], { cwd: root, env, windowsHide: true });
   const closed = once(child, "close");
@@ -252,6 +321,7 @@ async function probeDpapi(profile) {
 }
 
 try {
+  nativeHelper = await resolveNativeHelper();
   await freshRemote();
   await setMode("healthy");
   if (preflight) {
@@ -261,9 +331,10 @@ try {
       liveProvider: false, installedPayloadQualification: false };
     const matched = await probeDpapi("launcher-profile");
     console.log(JSON.stringify({ ...label, matched }));
+    assert(matched.passed, "Windows launcher-profile DPAPI preflight failed");
+    console.log(JSON.stringify({ ...label, interop: await verifyDpapiLegacyInterop() }));
     const legacy = await probeDpapi("legacy-collapsed");
     console.log(JSON.stringify({ ...label, legacy, informational: true }));
-    assert(matched.passed, "Windows launcher-profile DPAPI preflight failed");
   } else {
   let revision, firstSync, publishedRevision, quizRevision;
   const quizRoute = "quizzes/" + quizId + "/draft";

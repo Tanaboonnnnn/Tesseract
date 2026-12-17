@@ -9,6 +9,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(any(windows, test))]
+mod drive_dpapi;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "windows")]
@@ -76,6 +78,18 @@ fn run() -> io::Result<i32> {
     let mode = args
         .next()
         .ok_or_else(|| invalid("expected server or mcp-stdio"))?;
+    #[cfg(windows)]
+    if mode == "drive-dpapi" {
+        let encrypt = match args.next().as_deref().and_then(|arg| arg.to_str()) {
+            Some("protect") => true,
+            Some("unprotect") => false,
+            _ => return Err(invalid("invalid Drive credential operation")),
+        };
+        if args.next().is_some() {
+            return Err(invalid("invalid Drive credential arguments"));
+        }
+        return drive_dpapi::run(encrypt).map(|()| 0);
+    }
     let server = mode == "server";
     if !server && mode != "mcp-stdio" {
         return Err(invalid("unknown mode"));
@@ -180,6 +194,9 @@ fn run() -> io::Result<i32> {
     }
     #[cfg(target_os = "windows")]
     {
+        // This exact packaged executable implements the private DPAPI mode.
+        // Override any inherited helper value; there is no external path option.
+        cmd.env("TESSERACT_DRIVE_DPAPI_EXE", env::current_exe()?);
         windows::own_job()?;
         supervise(cmd, || false)
     }
