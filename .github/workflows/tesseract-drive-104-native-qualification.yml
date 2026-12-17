@@ -1,0 +1,260 @@
+name: Tesseract 1.0.4 Windows and Ubuntu Drive hotfix qualification only
+on:
+  push:
+    branches: ['qa/tesseract-drive-1.0.4-native']
+permissions:
+  contents: read
+concurrency:
+  group: tesseract-drive-v104-native-one-shot
+  cancel-in-progress: false
+jobs:
+  build-and-windows:
+    name: ${{ matrix.os }} exact binaries and native qualification
+    if: >-
+      github.repository == 'Tanaboonnnnn/Tesseract' &&
+      github.repository_id == '1471748703' &&
+      github.event_name == 'push' && github.run_attempt == '1' &&
+      github.ref == 'refs/heads/qa/tesseract-drive-1.0.4-native' &&
+      github.event.before == '172933884ef078018aa90a05bffc0d5e731e8e5d' &&
+      github.event.after == github.sha &&
+      github.event.created == false && github.event.deleted == false && github.event.forced == false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 38
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    env:
+      TESSERACT_PUBLIC_DRIVE_CONFIG: ''
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Exact source transition
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          reviewed='172933884ef078018aa90a05bffc0d5e731e8e5d'
+          base='f3a0959e1bcf87ef32718ff4d92d6a6b222b17d3'
+          workflow='.github/workflows/tesseract-drive-104-native-qualification.yml'
+          test "$(git show -s --format=%P HEAD)" = "$reviewed"
+          test "$(git show -s --format=%P "$reviewed")" = "$base"
+          test "$(git diff --name-only "$reviewed" HEAD)" = "$workflow"
+      - name: Install Ubuntu build-only libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Use exact target Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+          rustc --version
+      - name: Locked application dependencies and type checking
+        working-directory: app
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+      - name: Drive namespace, account and durable interrupted-state tests
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Serial suites avoid simultaneous filesystem contention on hosted Windows.
+          # Keep a finite timeout for each assertion; qualification still has its job ceiling.
+          node node_modules/vitest/vitest.mjs run --no-file-parallelism --maxWorkers=1 --testTimeout=20000 --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/tess-native-tests.json" packages/core/test/drive-windows-workspace-path.test.ts packages/core/test/drive-apply.test.ts packages/core/test/drive-snapshot.test.ts apps/server/test/drive-sync.test.ts apps/server/test/drive-provider.test.ts apps/web/test/drive-access.test.tsx
+          node --input-type=module - "$RUNNER_TEMP/tess-native-tests.json" <<'JS_QA'
+          import assert from 'node:assert/strict';import {readFileSync} from 'node:fs';
+          const r=JSON.parse(readFileSync(process.argv[2],'utf8')),windows=process.platform==='win32';
+          const allowedSkips=new Set(['uses the same real directory and snapshots without modifying the source, on Windows','preserves the existing namespace-keyed link and interruption guard across actual Windows restarts','retains a durable blocked restore across lost or redirected Windows recovery paths']);
+          assert(r.success&&r.numFailedTests===0&&r.numTodoTests===0&&r.testResults.length===6);
+          const tests=r.testResults.flatMap(s=>s.assertionResults);assert.equal(tests.length,r.numTotalTests);
+          for(const t of tests)assert.equal(t.status,!windows&&allowedSkips.has(t.title)?'skipped':'passed',t.title);
+          assert.equal(r.numPendingTests,windows?0:3);
+          assert(r.numPassedTests>=70);
+          JS_QA
+      - name: Existing audited shipped-runtime staging
+        run: node prototype/tauri-sidecar/stage.mjs
+      - name: Build Windows release NSIS and prove installed 1.0.3 to 1.0.4 and rollback
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          node prototype/tauri-sidecar/build-candidate.mjs
+          if($LASTEXITCODE){throw 'Windows release package build failed'}
+          & prototype/tauri-sidecar/test/desktop/windows-drive-v104-qualification.ps1
+      - name: Retain this exact Windows installer and qualification only for one day
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Tesseract-1.0.4-Windows-x64-qualified
+          path: |
+            ${{ runner.temp }}/tesseract-v104-windows-qualified/Tesseract-1.0.4-Windows-x64-Setup.exe
+            ${{ runner.temp }}/tesseract-v104-windows-qualified/windows-proof.json
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+      - name: Build exact unsigned Ubuntu 24.04 package for a separate no-dev runtime runner
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node prototype/tauri-sidecar/build-candidate-linux.mjs
+          out="$RUNNER_TEMP/tesseract-v104-ubuntu-transfer"
+          mkdir "$out"
+          name='Tesseract-Desktop-Candidate-ubuntu-24.04-amd64.deb'
+          original="prototype/tauri-sidecar/src-tauri/target/candidate-linux/x86_64-unknown-linux-gnu/release/bundle/deb/$name"
+          cp -- "$original" "$out/$name"
+          cmp -- "$original" "$out/$name"
+          (cd "$out"; sha256sum -- "$name" > SHA256SUMS.txt)
+      - name: Transfer only Ubuntu package and digest to the separate runtime runner
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Tesseract-1.0.4-Ubuntu-24.04-amd64-pending-native-test
+          path: ${{ runner.temp }}/tesseract-v104-ubuntu-transfer/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+
+  ubuntu-runtime:
+    name: Ubuntu 24.04 installed identity, Drive and same-package rollback
+    needs: build-and-windows
+    # A failed matrix cannot authorize a downstream artifact attempt.
+    if: ${{ success() && needs.build-and-windows.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: Tesseract-1.0.4-Ubuntu-24.04-amd64-pending-native-test
+          path: ${{ runner.temp }}/tesseract-v104-ubuntu-transfer
+      - name: Install existing accessibility harness without build SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth x11-utils openbox wmctrl desktop-file-utils dbus-x11 libglib2.0-bin at-spi2-core gir1.2-atspi-2.0 gir1.2-gtk-3.0 python3-gi xdotool xclip
+      - name: Locked comparator dependencies (not a package input)
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+      - name: Pinned RC3 comparator and exact previously published Ubuntu assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin tag v0.6.8-rc.3
+          mkdir "$RUNNER_TEMP/qa-import-comparator"
+          node prototype/tauri-sidecar/test/migration/build-legacy-import-probe.mjs "$RUNNER_TEMP/qa-import-comparator/rc3.mjs"
+          /usr/bin/python3 -I prototype/tauri-sidecar/test/desktop/fetch-upgrade-reference.py ubuntu
+      - name: Prove Ubuntu 24.04 install / upgrade / rollback and exact ownership
+        shell: bash
+        env:
+          TESSERACT_INSTALLER_SMOKE: '1'
+          TESSERACT_RC3_COMPARATOR: ${{ runner.temp }}/qa-import-comparator/rc3.mjs
+        run: |
+          set -euo pipefail
+          transfer="$RUNNER_TEMP/tesseract-v104-ubuntu-transfer"
+          pkg='Tesseract-Desktop-Candidate-ubuntu-24.04-amd64.deb'
+          [[ "$(find "$transfer" -mindepth 1 -maxdepth 1 | wc -l)" == 2 ]]
+          [[ "$(wc -l < "$transfer/SHA256SUMS.txt")" == 1 ]]
+          read -r sha name < "$transfer/SHA256SUMS.txt"
+          [[ "$sha" =~ ^[0-9a-f]{64}$ && "$name" == "$pkg" ]]
+          (cd "$transfer" && sha256sum --strict -c SHA256SUMS.txt)
+          xvfb-run -a -s '-screen 0 1440x1000x24' dbus-run-session --             /usr/bin/python3 prototype/tauri-sidecar/test/desktop/ubuntu-installer-smoke.py "$transfer/$pkg" "$sha"
+          out="$RUNNER_TEMP/tesseract-v104-ubuntu-qualified"
+          mkdir "$out"
+          final="Tesseract-1.0.4-Ubuntu-24.04-amd64.deb"
+          cp -- "$transfer/$pkg" "$out/$final"
+          python3 - "$out" "$sha" "$final" "$TESSERACT_UPGRADE_RECEIPT" <<'PY_QA'
+          import hashlib, json, os, pathlib, sys
+          root, digest, filename, receipt = sys.argv[1:]
+          package=pathlib.Path(root)/filename
+          with package.open('rb') as f:
+              assert hashlib.file_digest(f,'sha256').hexdigest()==digest
+          r=json.loads(pathlib.Path(receipt).read_text())
+          assert r['platform']=='ubuntu' and r['to']=='1.0.4' and r['sha256']==digest and r['commit']==os.environ['GITHUB_SHA']
+          assert r['retainedWorkspace'] is True and r['retainedProfile'] is True and r['installedDrivePayloadSynthetic'] is True and r['installedDriveVisibilityMatrix'] is True
+          assert r['baselines']['1.0.3']['rollback'] is True and r['baselines']['1.0.3']['sha256']=='3910771cbcad71a3558a704fb3c35edb4b799f98466b90c6dd5484dc01fac56c'
+          (pathlib.Path(root)/'ubuntu-proof.json').write_text(json.dumps({'source':os.environ['GITHUB_SHA'],'run':os.environ['GITHUB_RUN_ID'],
+            'attempt':1,'platform':'ubuntu-24.04-amd64','sha256':digest,'bytes':package.stat().st_size,'evidence':r},sort_keys=True)+'\n')
+          PY_QA
+      - name: Retain only exact qualified Ubuntu package and receipt for one day
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Tesseract-1.0.4-Ubuntu-24.04-amd64-qualified
+          path: |
+            ${{ runner.temp }}/tesseract-v104-ubuntu-qualified/Tesseract-1.0.4-Ubuntu-24.04-amd64.deb
+            ${{ runner.temp }}/tesseract-v104-ubuntu-qualified/ubuntu-proof.json
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+
+  qualify:
+    name: Exact Windows and Ubuntu bytes, no release authorization
+    needs: [build-and-windows, ubuntu-runtime]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: Tesseract-1.0.4-Windows-x64-qualified
+          path: ${{ runner.temp }}/qualified/windows
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: Tesseract-1.0.4-Ubuntu-24.04-amd64-qualified
+          path: ${{ runner.temp }}/qualified/ubuntu
+      - name: Independently hash both approved installers and qualification receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY_QA'
+          import hashlib, json, os, pathlib, shutil
+          temp=pathlib.Path(os.environ['RUNNER_TEMP'])
+          out=temp/'tesseract-v104-final-qualification';out.mkdir()
+          checks=[]
+          summaries={}
+          for folder, artifact, platform in (
+           ('windows','Tesseract-1.0.4-Windows-x64-Setup.exe','windows-x64'),
+           ('ubuntu','Tesseract-1.0.4-Ubuntu-24.04-amd64.deb','ubuntu-24.04-amd64')):
+              loc=temp/'qualified'/folder
+              name=f'{folder}-proof.json'
+              assert {p.name for p in loc.iterdir()}=={artifact,name}
+              assert all(p.is_file() and not p.is_symlink() for p in loc.iterdir())
+              receipt=json.loads((loc/name).read_text())
+              assert receipt['source']==os.environ['GITHUB_SHA'] and receipt['run']==os.environ['GITHUB_RUN_ID']
+              assert receipt['attempt']==1 and receipt['platform']==platform
+              with (loc/artifact).open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+              assert receipt['sha256']==digest and receipt['bytes']==(loc/artifact).stat().st_size
+              if folder=='windows':
+                  expected={'oldFailure':'corrupt','pendingRollbackFenced':True,'matrixPassed':True,'newSync':'current','oldProfileKeyPreserved':True,'priorCiphertextAndSettingsRetained':True,
+                            'reauthorized':False,'duplicateUpload':False,'interruptedPreservedWithoutUpload':True,'rollbackPreserved':True,'liveProvider':False}
+                  assert all(receipt['evidence'].get(k)==v for k,v in expected.items())
+              else:
+                  assert receipt['evidence']['baselines']['1.0.3']['rollback'] is True and receipt['evidence']['installedDriveVisibilityMatrix'] is True
+              for f in (artifact,name): shutil.copyfile(loc/f,out/f)
+              checks.append(f"{digest}  {artifact}\n")
+              summaries[folder]=digest
+          (out/'SHA256SUMS.txt').write_bytes(''.join(sorted(checks,key=lambda row:row.split('  ')[1])).encode('ascii'))
+          print(json.dumps({'accepted':summaries,'liveProvider':False,'releasePublished':False},sort_keys=True))
+          PY_QA
+      - name: Retain exact two assets, checksum and synthetic native proof for one day
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Tesseract-1.0.4-native-qualification
+          path: ${{ runner.temp }}/tesseract-v104-final-qualification/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
