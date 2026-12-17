@@ -1,0 +1,101 @@
+name: QA inert workspace fences on isolated ref (Windows x64)
+
+on:
+  push:
+    branches:
+      - qa/windows-inert-workspace-parented-20261217
+
+permissions: {}
+
+jobs:
+  windows-inert:
+    if: >-
+      github.event_name == 'push' &&
+      github.repository_id == '1471748703' &&
+      github.repository == 'Tanaboonnnnn/Tesseract' &&
+      github.ref == 'refs/heads/qa/windows-inert-workspace-parented-20261217' &&
+      github.run_attempt == '1' &&
+      github.event.created == false &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.event.before == 'cd6067b53375005dcf259490d2b1278a6bcb3a59' &&
+      github.event.after == github.sha
+    runs-on: windows-2025
+    timeout-minutes: 8
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      GCM_INTERACTIVE: Never
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch only the exact public inert QA tree (no credentials)
+        run: |
+          if ($env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid Git object ID' }
+          git init --quiet
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -c credential.helper= fetch --no-tags --depth=2 'https://github.com/Tanaboonnnnn/Tesseract.git' $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -c core.autocrlf=false checkout --quiet --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Checked-out object ID differs' }
+          $parent = 'cd6067b53375005dcf259490d2b1278a6bcb3a59'
+          if ((git rev-list --parents -n 1 HEAD) -cne ($env:GITHUB_SHA + ' ' + $parent)) {
+            throw 'QA commit does not have exactly the reviewed parent'
+          }
+          if ((git show -s --format=%T $parent) -cne 'fa6c6287064512c62e1f26c51e025ae945529d27') {
+            throw 'Base tree changed'
+          }
+          $changed = @(git diff --no-ext-diff --no-renames --name-status $parent HEAD)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Workflow itself is pinned by the independently reviewed commit and resulting tree.
+          $sourceHashes = @{
+            'qa-native-workspace-20261217/qa_workspace_fences.rs' = '04a48da0fd28976e65735f1dce37241c6ec9c7ee24896583987184cc03b74a36'
+            'qa-native-workspace-20261217/workspace_activation.rs' = '97fb790561d465f4246d98b9d5ed1d40ebf581d6bef7a05136d3db534e7bfeb3'
+            'qa-native-workspace-20261217/workspace_activation_tests.rs' = '5f6c0441ff0b8459b44be16870601fb889ad94ce979584405938e282cf6596e5'
+            'qa-native-workspace-20261217/workspace_drain.rs' = '4f0684d64bf90dd83d77983522c5d486c1d93c49dcd6b02564b59f444c290dc7'
+            'qa-native-workspace-20261217/workspace_drain_tests.rs' = 'b20eb536b8dea895a2bb3ef4d311b2fc2c2872aedc890f8eb9feac5bce8d23fd'
+            'qa-native-workspace-20261217/workspace_drain_windows.rs' = '69680b5d847722469f9e2373921aa9350fa5c084cd83e2817fbf23bb5cbd172e'
+            'qa-native-workspace-20261217/workspace_gate.rs' = '250230423925e85b3ad2a3dea3c9f1cb4a9728bb3e996373d1f087393a6de7c3'
+            'qa-native-workspace-20261217/workspace_gate_tests.rs' = 'f388ed22bf80181c09855f5533de394d9ffa6ecea938450e3aae1c5af340a5ad'
+            'qa-native-workspace-20261217/workspace_native_location.rs' = 'da084f2c1ea3ab8b1629c86b77d6f7a95d898c168aa880350fc8708e71554aa3'
+          }
+          $expected = @('.github/workflows/qa-inert-workspace-windows.yml') + @($sourceHashes.Keys)
+          $added = @($expected | ForEach-Object { 'A' + [char]9 + $_ })
+          if (Compare-Object -ReferenceObject $added -DifferenceObject $changed -CaseSensitive) {
+            throw 'QA commit changed something other than its ten newly introduced files'
+          }
+          foreach ($source in $sourceHashes.GetEnumerator()) {
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $source.Key).Hash.ToLowerInvariant()
+            if ($actual -cne $source.Value) { throw 'Reviewed source SHA-256 mismatch' }
+          }
+
+      - name: Compile sealed primitives with runner-provided stable Rust
+        run: |
+          $version = (& rustc +stable --version --verbose | Out-String)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($version -notmatch '(?m)^host: x86_64-pc-windows-msvc\s*$') { throw 'Expected Windows x64 MSVC' }
+          Write-Output $version
+          $bin = Join-Path $env:RUNNER_TEMP 'tesseract-inert-workspace-fences.exe'
+          rustc +stable --edition=2021 --target=x86_64-pc-windows-msvc --test qa-native-workspace-20261217/qa_workspace_fences.rs -o $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run only synthetic tests in a fresh disposable runner directory
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP 'tesseract-inert-workspace-fences.exe'
+          $fixture = Join-Path $env:RUNNER_TEMP ([Guid]::NewGuid().ToString('N'))
+          [void][IO.Directory]::CreateDirectory($fixture)
+          Remove-Item Env:TESSERACT_TEST_LEASE_CONTROL_V1 -ErrorAction SilentlyContinue
+          $env:TMP = $fixture
+          $env:TEMP = $fixture
+          $lines = @(& $bin --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
+          $testExit = $LASTEXITCODE
+          $lines | Write-Output
+          if ($testExit -ne 0) { exit $testExit }
+          $counts = @($lines -cmatch '^running 28 tests$')
+          $summary = @($lines -cmatch '^test result: ok\. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9.]+s$')
+          $crossProcess = @($lines -cmatch '^test workspace_gate::tests::two_independent_processes_hold_shared_lease_until_each_owned_child_exits \.\.\. ok$')
+          if ($counts.Count -ne 1 -or $summary.Count -ne 1 -or $crossProcess.Count -ne 1) {
+            throw 'Expected exact 28 passes and the real two-child fixture result'
+          }
+          Write-Output 'Exact 28 passed: two independently spawned children completed pipe lease handshakes and verified parent lock exclusion.'
