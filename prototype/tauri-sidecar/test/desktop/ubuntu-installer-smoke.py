@@ -230,16 +230,20 @@ def installed():
 def run_lifecycle(deb, want):
     assert os.geteuid() != 0, "Native launch must be non-root"
     assert not any(p.exists() for p in (BIN, DESKTOP, PAYLOAD)) and not installed(), "Not a clean runtime runner"
-    verify_package(deb, "1.0.2~rc.2")
-    assert os.environ.get("GITHUB_REF_NAME") == "feature/drive-sync-rc2"
+    verify_package(deb, "1.0.2")
+    assert os.environ.get("GITHUB_REF_NAME") == "fix/drive-stable"
     baseline_dir=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)/"qa-release-reference"
     old=(baseline_dir/"Tesseract-1.0.1-Ubuntu-24.04-amd64.deb").resolve(strict=True)
     old_digest="7343b9b7e1ac9add1c8b0e67031c184b26a40a22c3cde8bb0581e247bf1d86b9"
     assert old.parent==baseline_dir and Path(os.environ["TESSERACT_UPGRADE_FROM"]).resolve(strict=True)==old
     assert old.stat().st_size==52030394 and file_hash(old)==old_digest
     verify_package(old, "1.0.1")
-    command("dpkg","--compare-versions","1.0.1","lt","1.0.2~rc.2")
-    command("dpkg","--compare-versions","1.0.2~rc.1","lt","1.0.2~rc.2")
+    rc2=(baseline_dir/"Tesseract-1.0.2-rc.2-Ubuntu-24.04-amd64.deb").resolve(strict=True)
+    rc2_digest="eed6d50e6dad585dba18e7288d2cf7030a267c1aaefb7a962561ac445de5a092"
+    assert rc2.parent==baseline_dir and Path(os.environ["TESSERACT_UPGRADE_FROM_RC2"]).resolve(strict=True)==rc2
+    assert rc2.stat().st_size==52083558 and file_hash(rc2)==rc2_digest
+    verify_package(rc2, "1.0.2~rc.2")
+    command("dpkg","--compare-versions","1.0.1","lt","1.0.2")
     command("dpkg","--compare-versions","1.0.2~rc.2","lt","1.0.2")
     active_release = None
     upgrade_receipt = None
@@ -344,15 +348,22 @@ def run_lifecycle(deb, want):
                 command("/usr/bin/gdbus", "call", "--session", "--dest", "org.a11y.Bus",
                         "--object-path", "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress", env=env)
 
-                def install(package=deb):
+                def install(package=deb, *, downgrade=False):
                     nonlocal install_attempted, active_release
-                    assert package in (old,deb)
-                    active_release = "1.0.2-rc.2" if package == deb else "1.0.1"
-                    assert file_hash(package) == (want if package==deb else old_digest), "Package bytes changed before apt install"
+                    active_release, deb_version, digest = {
+                        old: ("1.0.1", "1.0.1", old_digest),
+                        rc2: ("1.0.2-rc.2", "1.0.2~rc.2", rc2_digest),
+                        deb: ("1.0.2", "1.0.2", want),
+                    }[package]
+                    if downgrade:
+                        assert package != deb and installed()
+                        assert command("dpkg-query","-W","-f=${Version}",PKG) == "1.0.2"
+                    assert file_hash(package) == digest, "Package bytes changed before apt install"
                     install_attempted = True
-                    command("sudo", "-n", "apt-get", "-y", "--no-install-recommends", "install",
+                    command("sudo", "-n", "apt-get", "-y", "--no-install-recommends",
+                            *(("--allow-downgrades",) if downgrade else ()), "install",
                             package, timeout=150)
-                    assert command("dpkg-query","-W","-f=${Version}",PKG) == ("1.0.2~rc.2" if package == deb else "1.0.1")
+                    assert command("dpkg-query","-W","-f=${Version}",PKG) == deb_version
                     assert installed(), "apt did not install the Candidate"
                     verify_install()
 
@@ -517,22 +528,50 @@ def run_lifecycle(deb, want):
                 oracle_step("offline", workspace)
                 oracle_step("reopen", NODE, reference)
                 assert port_closed() and not windows(env) and not fixture_shells()
-                old_build=build_fingerprint()
                 cold=workspace/".classroom"/"classroom.sqlite"
-                disk_before=file_hash(cold)
                 marker=candidate/"sidecar-profile"/"test-only-retained-session-marker.txt"
                 marker.write_bytes(b"only a disposable test marker; not an account/session token")
                 remembered=marker.read_bytes()
-                install(deb)  # unchanged Debian identity: no purge, no uninstall, no copied profile
-                assert file_hash(cold)==disk_before and marker.read_bytes()==remembered
-                new_build=build_fingerprint();assert old_build!=new_build
-                assert workspace.is_dir(), "Retained data disappeared; skipping setup is required"
-                start();oracle_step("online",workspace,new_build)
-                command(NODE,Path(__file__).with_name("installed-studio-contract.mjs"), new_build, timeout=20)
-                command(NODE,Path(__file__).with_name("installed-stdio-studio.mjs"), SIDECAR, PAYLOAD, base, timeout=100)
-                stop();oracle_step("offline",workspace);oracle_step("source")
-                assert marker.read_bytes()==remembered
-                upgrade_receipt={"platform":"ubuntu","from":"1.0.1","to":"1.0.2-rc.2","mode":"same-package apt upgrade no purge","debVersion":"1.0.2~rc.2","installedNewModelPreview":True,"installedStdioReopen":True,"installedDriveDisconnected":True,"retainedWorkspace":True,"retainedProfile":True,"oldSha256":old_digest,"oldBuild":old_build,"newBuild":new_build,"sha256":want,"commit":os.environ["GITHUB_SHA"]}
+                def switch_build(package, *, downgrade=False):
+                    assert port_closed() and not windows(env) and not fixture_shells()
+                    disk_before = file_hash(cold)
+                    install(package, downgrade=downgrade)  # never purge in a transition
+                    assert file_hash(cold)==disk_before and marker.read_bytes()==remembered
+                    assert workspace.is_dir(), "Retained data disappeared; skipping setup is required"
+                    start()
+                    current_build = build_fingerprint()
+                    oracle_step("online",workspace,current_build)
+                    return current_build
+
+                def stop_and_verify():
+                    stop();oracle_step("offline",workspace);oracle_step("source")
+                    assert marker.read_bytes()==remembered
+
+                baselines = {}
+                new_build = None
+                for package, version, digest in ((old, "1.0.1", old_digest), (rc2, "1.0.2-rc.2", rc2_digest)):
+                    if package != old:
+                        switch_build(package)
+                        stop_and_verify()
+                    old_build = build_fingerprint()
+                    current_build = switch_build(deb)
+                    if new_build is None:
+                        new_build = current_build
+                        command(NODE,Path(__file__).with_name("installed-studio-contract.mjs"), new_build, timeout=20)
+                        command(NODE,Path(__file__).with_name("installed-stdio-studio.mjs"), SIDECAR, PAYLOAD, base, timeout=100)
+                        stop_and_verify()
+                        print(command(NODE,Path(__file__).with_name("installed-drive-smoke.mjs"),
+                                      PAYLOAD, new_build, timeout=240), flush=True)
+                    else:
+                        stop_and_verify()
+                    assert current_build == new_build != old_build
+                    assert switch_build(package, downgrade=True) == old_build
+                    stop_and_verify()
+                    baselines[version] = {"sha256": digest, "build": old_build, "rollback": True}
+                assert baselines["1.0.1"]["build"] != baselines["1.0.2-rc.2"]["build"]
+                assert switch_build(deb) == new_build
+                stop_and_verify()
+                upgrade_receipt={"platform":"ubuntu","to":"1.0.2","mode":"same-package apt upgrade no purge","debVersion":"1.0.2","baselines":baselines,"installedNewModelPreview":True,"installedStdioReopen":True,"installedDriveDisconnected":True,"installedDrivePayloadSynthetic":True,"retainedWorkspace":True,"retainedProfile":True,"newBuild":new_build,"sha256":want,"commit":os.environ["GITHUB_SHA"]}
                 # Retain the imported account in this private temporary tree while
                 # independently exercising first-run "Start fresh" and original lifecycle gates.
                 candidate.rename(profile / "qa-imported-candidate")

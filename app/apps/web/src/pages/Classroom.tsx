@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { Trash2 } from "lucide-react";
@@ -9,6 +9,7 @@ import { Markdown } from "../components/Markdown.tsx";
 import { ExternalReference } from "../components/ExternalReference.tsx";
 import { chapterWindow, classroomOutline, classroomTitle } from "../lib/classroom-layout.ts";
 import { rememberFieldbookLesson, usesReadingLayout } from "../lib/fieldbook-workspace.ts";
+import { useStudyDraft } from "../lib/study-draft.ts";
 import { useLayout } from "../lib/theme.ts";
 import classroomMark from "./classroom-mark.svg";
 import "@fontsource/ibm-plex-sans-thai/400.css";
@@ -193,35 +194,50 @@ export function RelatedTasks({id}: {id:string}) {
 // Serialize lesson changes within the desktop window so a slower save for an
 // earlier chapter cannot overwrite a more recent navigation.
 let resumeWrites: Promise<unknown> = Promise.resolve();
+export function classroomResumeCandidate<T extends {id:string}>(lessons:readonly T[], hash:string, hasSavedCursor:boolean) {
+  if (hash) return lessons.find(lesson => lesson.id === hash.slice(1));
+  // Opening the course landing page merely displays its first lesson. It
+  // must not replace an existing cursor, especially after a Drive restore.
+  return hasSavedCursor ? undefined : lessons[0];
+}
+
 export function ClassroomPage({draft=false}:{draft?:boolean}) {
   const [layout]=useLayout();
   const {id=""} = useParams();
-  const localReader=useQuery({queryKey:["session"],queryFn:api.session}).data?.local===true;
-  const query = useQuery({queryKey:[draft?"classroom-draft":"classroom-course",id],queryFn:()=>draft?api.courseDraft(id):api.publishedCourse(id)});
+  const localReader=useQuery({queryKey:["session"],queryFn:api.session,networkMode:"always"}).data?.local===true;
+  const query = useQuery({queryKey:[draft?"classroom-draft":"classroom-course",id],queryFn:()=>draft?api.courseDraft(id):api.publishedCourse(id),networkMode:"always"});
   const { hash, search } = useLocation();
   const qc=useQueryClient();
-  const resumeEnabled=useQuery({queryKey:["classroom-resume"],queryFn:api.classroomResume}).data?.enabled;
+  const resume=useQuery({queryKey:["classroom-resume"],queryFn:api.classroomResume,networkMode:"always"});
+  const rememberedVisit=useRef<string|null>(null);
   const requested = new URLSearchParams(search).get("tab");
   const tab = requested === "lab" || requested === "check" ? requested : "learn";
   useEffect(()=>{
-    if(draft||!usesReadingLayout(layout)||!query.data)return;
-    const lessons=query.data.bundle.lessons;
-    const lesson=lessons.find(l=>l.id===hash.slice(1))??lessons[0];
-    if (!lesson) return;
+    if(draft||!usesReadingLayout(layout)||!query.data||resume.isPending)return;
     const course = query.data.course_id;
+    const visit = course + "#" + hash;
+    if (rememberedVisit.current === visit) return;
+    rememberedVisit.current = visit;
+    const resumeEnabled = resume.data?.enabled === true;
+    const lesson=classroomResumeCandidate(query.data.bundle.lessons,hash,resumeEnabled && !!resume.data?.resume);
+    if (!lesson) return;
     rememberFieldbookLesson({course,lesson:lesson.id,title:classroomTitle(lesson.title)});
     if (resumeEnabled) {
       resumeWrites = resumeWrites.then(async () => {
+        // A restore may finish while an implicit first-page visit is waiting
+        // for earlier writes. Re-read the local cursor before initializing it.
+        if (!hash && (await api.classroomResume()).resume) return;
         const state = await api.saveClassroomResume(course, lesson.id);
         qc.setQueryData(["classroom-resume"], state);
       }).catch(() => { /* never disrupt an open lesson; a later visit can retry */ });
     }
-  },[draft,layout,query.data,hash,resumeEnabled,qc]);
+  },[draft,layout,query.data,hash,resume.data,resume.isPending,qc]);
   const revision = query.data?.revision_id ?? "";
   const progress = useQuery({
     queryKey:["classroom-progress",id,revision],
     queryFn:()=>api.courseProgress(id,revision),
     enabled:!draft && tab==="check" && !!revision,
+    networkMode:"always",
   });
   const nav=useNavigate();
   const action=useMutation({
@@ -338,9 +354,9 @@ export function ClassroomPage({draft=false}:{draft?:boolean}) {
           {!draft && lesson.questions.length>0 && (progress.error ? <ErrorNote error={progress.error}/> :
             progress.isPending ? <Loading/> : <p className="text-sm muted">{saved.size} {label.saved}</p>)}
           {lesson.questions.length===0 && <p>{label.noQuestions}</p>}
-          {lesson.questions.map(q=>draft ? <details key={q.id} className="classroom-reading__panel"><summary>{q.prompt}</summary>{q.type==="explain" ? <><p>{q.model_answer}</p><ul className="list-disc ml-5">{q.rubric.map((r,i)=><li key={i}>{r}</li>)}</ul></> :
-            <><ul className="list-disc ml-5">{q.choices.map((choice,i)=><li key={i}>{choice}{q.correct.includes(i) ? " (correct)" : ""}</li>)}</ul><p>{q.explanation}</p></>}</details> :
-            progress.isSuccess ? <Answer key={d.revision_id+":"+lesson.id+":"+q.id} course={d} lesson={lesson.id} q={q} saved={saved.get(q.id)}/> : null)}
+          {draft ? lesson.questions.map(q=><details key={q.id} className="classroom-reading__panel"><summary>{q.prompt}</summary>{q.type==="explain" ? <><p>{q.model_answer}</p><ul className="list-disc ml-5">{q.rubric.map((r,i)=><li key={i}>{r}</li>)}</ul></> :
+            <><ul className="list-disc ml-5">{q.choices.map((choice,i)=><li key={i}>{choice}{q.correct.includes(i) ? " (correct)" : ""}</li>)}</ul><p>{q.explanation}</p></>}</details>) :
+            progress.isSuccess && lesson.questions.length>0 && <ClassroomChecks key={d.revision_id+":"+lesson.id} course={d} lesson={lesson} saved={saved}/>}
         </div>}
         {tab !== "check" && sources.length>0 && <details className="classroom-reading__sources">
           <summary>{label.sources}</summary>
@@ -411,23 +427,116 @@ function PracticeLab({labs,downloads,thai,empty}:{
   </section>;
 }
 
-function Answer({course,lesson,q,saved}:{course:CourseDetail;lesson:string;q:Bundle["lessons"][number]["questions"][number];saved?:CourseProgress|undefined}) {
-  const label=lessonLabels(course.bundle.language);
-  const [written,write]=useState("");
-  const [choices,choose]=useState<number[]>([]);
-  const [attempt]=useState(()=>crypto.randomUUID());
+type StudyAnswer = string | number[];
+type CheckLesson = Bundle["lessons"][number];
+const isChoices=(value:unknown):value is number[]=>Array.isArray(value) && value.every(i=>Number.isSafeInteger(i) && i>=0);
+export function readableClassroomAnswer(type:CheckLesson["questions"][number]["type"], saved:CourseProgress|undefined, draft:StudyAnswer|undefined):StudyAnswer {
+  if (type==="explain") return saved ? saved.answer : typeof draft==="string"?draft:"";
+  if (!saved) return isChoices(draft)?draft:[];
+  try {const value:unknown=JSON.parse(saved.answer);return isChoices(value)?value:[];} catch {return [];}
+}
+
+function ClassroomChecks({course,lesson,saved}:{course:CourseDetail;lesson:CheckLesson;saved:Map<string,CourseProgress>}) {
   const qc=useQueryClient();
-  const save=useMutation({mutationFn:()=>api.submitCourseAnswer(course.course_id,{
-    revision_id:course.revision_id, attempt_id:attempt, lesson_id:lesson, question_id:q.id, answer:q.type==="explain"?written:choices
-  }),onSuccess:()=>{void qc.invalidateQueries({queryKey:["classroom-progress",course.course_id,course.revision_id]});}});
-  const submitted=!!saved||save.isSuccess;
-  const selectedChoices: number[]=saved&&q.type!=="explain"?JSON.parse(saved.answer):choices;
-  return <div className="classroom-reading__panel space-y-2">
-    <p className="font-semibold">{q.prompt}</p>
-    {q.type==="explain" ? <textarea aria-label={label.entry} className={inputClass} maxLength={4000} disabled={submitted||save.isPending} value={saved?.answer??written} onChange={e=>write(e.target.value)}/> :
-      q.choices.map((s,i)=><label className="classroom-reading__choice" key={i}><input type={q.type==="single"?"radio":"checkbox"} name={attempt} disabled={submitted||save.isPending} checked={selectedChoices.includes(i)} onChange={()=>choose(xs=>q.type==="single"?[i]:xs.includes(i)?xs.filter(x=>x!==i):[...xs,i])}/> {s}</label>)}
-    <ErrorNote error={save.error}/>
-    {!submitted && <Button className="classroom-reading__action" disabled={save.isPending || (q.type==="explain"?!written.trim():!choices.length)} onClick={()=>save.mutate()}>{label.submit}</Button>}
-    {submitted && <div aria-live="polite">{q.type==="explain" ? <><p>{q.model_answer}</p><ul className="list-disc ml-5">{q.rubric.map((r,i)=><li key={i}>{r}</li>)}</ul></> : <p>{(saved?.score??save.data?.score)===1?label.correct:label.incorrect}{q.explanation}</p>}</div>}
+  const label=lessonLabels(course.bundle.language), thai=isThaiLesson(course.bundle.language);
+  const {course_id:id,revision_id:revision}=course;
+  const draftKey=["classroom-answer-draft",id,revision,lesson.id] as const;
+  const progressKey=["classroom-progress",id,revision] as const;
+  const draft=useStudyDraft({key:draftKey,load:signal=>api.classroomAnswerDraft(id,revision,lesson.id,signal),
+    save:record=>api.storeClassroomAnswerDraft(id,record)});
+  const section=useRef<HTMLDivElement|null>(null), restored=useRef(false), lock=useRef(false);
+  const [clearing,setClearing]=useState(false);
+  const [attempts]=useState(()=>new Map<string,{id:string;answer:StudyAnswer}>());
+  const index=draft.draft?.index;
+  const canResume=typeof index==="number" && Number.isInteger(index) && index>=0 && index<lesson.questions.length;
+  const jump=(i:number)=>section.current?.querySelector('[data-check-index="'+i+'"]')?.scrollIntoView?.({block:"start"});
+  useEffect(()=>{
+    if (!draft.ready||restored.current) return;
+    restored.current=true;
+    if (canResume) jump(index);
+  },[draft.ready,canResume,index]);
+  const grade=useMutation({
+    networkMode:"always",
+    mutationFn:async ({question,answer,attempt}:{question:string;answer:StudyAnswer;attempt:string})=>{
+      if (!await draft.flush()) throw new Error(thai?"กรุณาบันทึกร่างก่อนตรวจคำตอบ":"Save your draft before checking the answer.");
+      const latest=draft.readLatest();
+      if (!latest || latest.revision!==revision || JSON.stringify(latest.answers[question])!==JSON.stringify(answer)) {
+        throw new Error(thai?"ร่างคำตอบเปลี่ยนไป กรุณาตรวจสอบอีกครั้ง":"The saved draft changed. Review it before checking the answer.");
+      }
+      return api.submitCourseAnswer(id,{revision_id:revision,lesson_id:lesson.id,question_id:question,attempt_id:attempt,answer,
+        draftToken:latest.token,draftRevision:latest.revision});
+    },
+    onSuccess:async ({score},{question,attempt,answer})=>{
+      await qc.cancelQueries({queryKey:progressKey,exact:true});
+      qc.setQueryData<CourseProgress[]>(progressKey,old=>[...(old??[]).filter(a=>a.lesson_id!==lesson.id||a.question_id!==question),
+        {attempt_id:attempt,revision_id:revision,lesson_id:lesson.id,question_id:question,score,
+          answer:typeof answer==="string"?answer.trim():JSON.stringify([...answer].sort((a,b)=>a-b))}]);
+    },
+    onSettled:async ()=>{
+      // An uncertain response can still have committed the attempt. Both
+      // caches must reflect the host before an older draft may be edited.
+      await Promise.all([qc.invalidateQueries({queryKey:progressKey,exact:true}),qc.invalidateQueries({queryKey:draftKey,exact:true})]);
+    },
+  });
+  const blocked=!draft.ready||clearing||grade.isPending||!!draft.problem;
+  const editable=(question:string)=>!blocked&&!lock.current&&!saved.has(question);
+  const ungraded=(answers:Record<string,StudyAnswer>)=>Object.fromEntries(Object.entries(answers).filter(([q])=>!saved.has(q)));
+  const edit=(question:string,i:number,change:(previous:StudyAnswer|undefined)=>StudyAnswer)=>{
+    if (!editable(question)) return;
+    draft.update(prior=>{
+      const answers=ungraded(prior.answers), answer=change(answers[question]);
+      if (answer.length) answers[question]=answer; else delete answers[question];
+      return {...prior,clear:undefined,index:i,answers};
+    });
+  };
+  const submit=(question:string,answer:StudyAnswer)=>{
+    if (!editable(question)) return;
+    let attempt=attempts.get(question);
+    if (!attempt || JSON.stringify(attempt.answer)!==JSON.stringify(answer)) {
+      attempt={id:crypto.randomUUID(),answer}; attempts.set(question,attempt);
+    }
+    lock.current=true;
+    void grade.mutateAsync({question,answer,attempt:attempt.id}).catch(()=>{}).finally(()=>{lock.current=false;});
+  };
+  const clear=()=>{
+    if (blocked||lock.current||!window.confirm(thai?"ล้างเฉพาะคำตอบที่ยังไม่ได้ตรวจในบทนี้ใช่ไหม?":"Clear only unfinished answers in this lesson?")) return;
+    lock.current=true; setClearing(true);
+    draft.update(prior=>({...prior,clear:true,index:null,answers:{}}));
+    void draft.flush().finally(()=>{setClearing(false);lock.current=false;});
+  };
+  const hasUnfinished=Object.keys(draft.draft?.answers??{}).some(q=>!saved.has(q));
+  return <div className="classroom-reading__panel-stack" ref={section}>
+    {draft.loadFailed ? <div role="alert"><p>{thai?"โหลดร่างคำตอบไม่ได้":"Could not load unfinished answers."}</p>
+      <Button variant="ghost" onClick={draft.checkAgain}>{thai?"ลองใหม่":"Try again"}</Button></div> :
+      !draft.ready ? <Loading/> : <div className="flex flex-wrap items-center gap-2 text-sm muted">
+        <p role="status">{draft.saving ? (thai?"กำลังบันทึกร่าง…":"Saving unfinished answers…") :
+          hasUnfinished&&!draft.problem ? (thai?"บันทึกร่างในเครื่องแล้ว ยังไม่ได้ตรวจคำตอบ":"Draft saved on this device. Not graded.") : null}</p>
+        {canResume && <Button variant="ghost" onClick={()=>jump(index)}>{thai?"กลับไปข้อ ":"Resume question "}{index+1}</Button>}
+        {(hasUnfinished||canResume) && <Button variant="ghost" disabled={blocked} onClick={clear}>{thai?"ล้างร่างคำตอบ":"Clear unfinished answers"}</Button>}
+      </div>}
+    {draft.problem==="save" && <div role="alert"><p>{thai?"บันทึกร่างไม่สำเร็จ คำตอบยังอยู่บนหน้าจอนี้":"Draft not saved. Keep this app open and retry."}</p>
+      <Button variant="ghost" disabled={draft.saving} onClick={draft.retry}>{thai?"ลองบันทึกอีกครั้ง":"Retry save"}</Button></div>}
+    {draft.problem==="conflict" && <div role="alert"><p>{thai?"มีร่างอีกฉบับ คำตอบที่ยังไม่ได้บันทึกยังอยู่บนหน้าจอนี้":"A saved copy changed. Your unsaved edits are still shown here."}</p>
+      <Button variant="ghost" onClick={()=>{if(window.confirm(thai?"ใช้ร่างที่บันทึกไว้แทนคำตอบที่ยังไม่ได้บันทึกใช่ไหม?":"Discard these unsaved edits and load the saved copy?")) void draft.useSaved();}}>
+        {thai?"ใช้ร่างที่บันทึกไว้":"Use saved draft"}</Button></div>}
+    {(draft.ready||saved.size>0) && lesson.questions.map((q,i)=>{
+      const record=saved.get(q.id), answer=readableClassroomAnswer(q.type,record,draft.draft?.answers[q.id]);
+      return <div key={q.id} data-check-index={i} className="classroom-reading__panel space-y-2">
+        <p className="font-semibold">{q.prompt}</p>
+        {q.type==="explain" ? <textarea aria-label={label.entry} className={inputClass} maxLength={4000} disabled={!!record||blocked}
+          value={typeof answer==="string"?answer:""} onChange={e=>{const value=e.target.value;edit(q.id,i,()=>value);}}/> :
+          q.choices.map((choice,j)=><label className="classroom-reading__choice" key={j}><input type={q.type==="single"?"radio":"checkbox"}
+            name={"check-"+q.id} disabled={!!record||blocked} checked={isChoices(answer)&&answer.includes(j)}
+            onChange={()=>edit(q.id,i,previous=>{
+              const choices=isChoices(previous)?previous:[];
+              return q.type==="single"?[j]:choices.includes(j)?choices.filter(x=>x!==j):[...choices,j];
+            })}/> {choice}</label>)}
+        {grade.variables?.question===q.id && <ErrorNote error={grade.error}/>}
+        {!record && <Button className="classroom-reading__action" disabled={blocked||(typeof answer==="string"?!answer.trim():!answer.length)}
+          onClick={()=>submit(q.id,answer)}>{label.submit}</Button>}
+        {record && <div aria-live="polite">{q.type==="explain" ? <><p>{q.model_answer}</p><ul className="list-disc ml-5">{q.rubric.map((r,j)=><li key={j}>{r}</li>)}</ul></> :
+          <p>{record.score===1?label.correct:label.incorrect}{q.explanation}</p>}</div>}
+      </div>;
+    })}
   </div>;
 }

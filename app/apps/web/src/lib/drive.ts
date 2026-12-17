@@ -35,9 +35,13 @@ export function useDriveUpdates(enabled: boolean) {
 }
 
 /** Only allow the desktop Drive grant to leave this window. Never persist a login URL. */
-export function driveAuthUrl(value: string, mode: "connect" | "pick" = "connect"): string | null {
+export function driveAuthUrl(value: string, mode: "connect" | "pick" = "connect", appOrigin?: string): string | null {
   try {
     const url = new URL(value);
+    // The browser Picker uses a one-use loopback handoff. The fragment isn't
+    // sent to the server in a GET and no Google credentials are in the URL.
+    if (mode === "pick" && /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/drive-picker#[A-Za-z0-9_-]{43}$/.test(value) &&
+        url.href === value && url.origin !== appOrigin && Number(url.port) >= 1024 && Number(url.port) <= 65535) return value;
     const params = url.searchParams;
     if (url.origin !== "https://accounts.google.com" || url.pathname !== "/o/oauth2/v2/auth" ||
         url.username || url.password || url.hash || new Set(params.keys()).size !== params.size ||

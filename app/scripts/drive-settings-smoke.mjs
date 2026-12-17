@@ -69,7 +69,7 @@ async function launch(name, test) {
       assert(child.exitCode === null && child.signalCode === null);
       return api("session").catch(() => null);
     });
-    assert(info.local && info.desktop?.launchId === launchId && info.desktop.release === "1.0.2-rc.2");
+    assert(info.local && info.desktop?.launchId === launchId && info.desktop.release === "1.0.2");
     context = await browser.newContext({ serviceWorkers: "block", reducedMotion: "reduce" });
     let violations = 0;
     await context.route("**/*", route => {
@@ -84,7 +84,7 @@ async function launch(name, test) {
     page.setDefaultTimeout(12_000);
     const card = page.locator(".panel").filter({ has: page.getByRole("heading", { name: /^Google Drive$/i }) });
     const button = name => card.getByRole("button", { name, exact: true });
-    const connect = async (picker = false) => {
+    const connect = async (picker = false, cancelPicker = false) => {
       step = name + (picker ? ": folder Picker handoff" : ": desktop OAuth handoff");
       await page.evaluate(() => { window.testLogin = null; });
       await button(picker ? "Choose from Google Drive" : "Connect Google Drive").click();
@@ -103,10 +103,11 @@ async function launch(name, test) {
       const callback = new URL(query.get("redirect_uri"));
       assert(callback.protocol === "http:" && callback.hostname === "127.0.0.1" && Number(callback.port) > 0 &&
         callback.pathname === "/callback" && !callback.username && !callback.password && !callback.hash && !callback.search);
-      callback.search = new URLSearchParams({ code: "synthetic-code", state: query.get("state") }).toString();
-      if (picker) callback.searchParams.set("picked_file_ids", "folder_A");
+      callback.search = new URLSearchParams({ state: query.get("state"),
+        ...(cancelPicker ? { error: "access_denied" } : { code: "synthetic-code" }) }).toString();
+      if (picker && !cancelPicker) callback.searchParams.set("picked_file_ids", "folder_A");
       const response = await fetch(callback, { signal: AbortSignal.timeout(5000), redirect: "error" });
-      assert.equal(response.status, 200);
+      assert.equal(response.status, cancelPicker ? 400 : 200);
       await response.text();
       await card.getByText("learner@example.invalid", { exact: true }).waitFor();
     };
@@ -136,17 +137,26 @@ try {
     await button("Check setup").click();
     await connect();
     step = "create a private folder, waiting for explicit sync";
-    await card.getByLabel("Drive folder").selectOption("new");
+    await button("Create a new folder").click();
     await card.getByLabel("New folder name in My Drive").fill("Study on both");
     await button("Create folder").click();
     await button("Sync now").waitFor();
     await api("drive/sync", {}, "https://invalid.example", 403);
+    await card.getByText(/no study data has been uploaded/i).waitFor();
+    assert.equal((await api("drive")).initialUploadPending, true);
+    assert.equal((await counters()).files.length, 0);
+  });
+  await launch("sender", async ({ page, card, button, api, base }) => {
+    step = "reopening a newly linked folder does not upload before first Sync now";
+    await page.goto(base + "/settings");
+    await card.getByText(/no study data has been uploaded/i).waitFor();
+    assert.equal((await api("drive")).initialUploadPending, true);
     assert.equal((await counters()).files.length, 0);
     step = "manual upload";
     await button("Sync now").click();
     await card.getByText(/Last sync:/).waitFor();
     const status = await api("drive");
-    assert(!status.busy && !status.error && status.folder?.id === "folder_A" && status.lastSync);
+    assert(!status.busy && !status.error && status.folder?.id === "folder_A" && status.lastSync && !status.initialUploadPending);
     lastSync = status.lastSync;
     if (capture) {
       for (const [theme, width] of [["light", 1280], ["dark", 390]]) {
@@ -175,15 +185,21 @@ try {
     await install();
     await page.goto(base + "/settings");
     await connect();
+    step = "dismissed Picker leaves normal folder choices available";
+    await connect(true, true);
+    await button("Choose from Google Drive").waitFor();
+    assert(await button("Create a new folder").isEnabled());
+    assert.equal(await button("Reconnect Google Drive").count(), 0);
+    assert.equal((await api("drive")).folder, null);
     step = "choose an existing authorized folder";
-    await card.getByLabel("Drive folder").selectOption("id:folder_A");
-    await button("Choose folder").click();
-    await button("Sync now").click();
-    step = "preview before first restore";
-    await button("Use on this PC").waitFor();
+    await card.getByRole("combobox", { name: "Drive folder", exact: true }).selectOption("id:folder_A");
     assert.equal((await api("notes")).length, 0);
-    await button("Use on this PC").click();
+    await button("Choose folder").click();
+    step = "new workspace loads the verified copy without manual transfer";
     await until(async () => (await api("notes")).some(n => n.id === note.id && n.title === note.title));
+    await card.getByText(/Last sync:/).waitFor();
+    assert.equal(await button("Use on this PC").count(), 0);
+    assert.deepEqual((await counters()).files, sent.files, "Choosing the existing folder must not upload");
     step = "disconnect this computer";
     await button("Disconnect").click();
     await button("Connect Google Drive").waitFor();
@@ -196,8 +212,9 @@ try {
     assert.equal((await api("drive")).folder?.id, "folder_A");
   });
   assert.deepEqual((await counters()).files, sent.files);
-  console.log(JSON.stringify({ transport: "synthetic", desktopProfiles: 2, create: true, choose: true, picker: true, manual: true,
-    startup: true, unchangedPayload: 0, preview: true, restoredNotes: 1, disconnect: true }));
+  console.log(JSON.stringify({ transport: "synthetic", desktopProfiles: 2, create: true, choose: true, picker: true,
+    cancelledPickerPreservesChoices: true, manual: true,
+    firstUploadRequiresManualSync: true, startup: true, unchangedPayload: 0, autoRestore: true, restoredNotes: 1, disconnect: true }));
 } catch (error) {
   // Never let a URL, OAuth code, request body, account, path, or trace escape into the job log.
   const line = String(error.stack).match(/drive-settings-smoke\.mjs:(\d+)/)?.[1];

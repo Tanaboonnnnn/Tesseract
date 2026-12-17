@@ -2,9 +2,9 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync, readFileSync, existsSync,
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { Store, captureDriveSnapshot } from "@tesseract/core";
+import { DriveWorkspaceError, Store, captureDriveSnapshot } from "@tesseract/core";
 import { createApp } from "../src/app.ts";
-import { DriveSync } from "../src/drive-sync.ts";
+import { DriveSync, driveIssue } from "../src/drive-sync.ts";
 import { DriveProviderError, type DriveProvider } from "../src/drive-provider.ts";
 import { sha256 } from "../src/drive-protocol.ts";
 
@@ -13,6 +13,28 @@ const owner={id:"owner-id",email:"example@example.invalid"};
 let root:string;
 beforeEach(()=>{root=mkdtempSync(join(realpathSync.native(tmpdir()),"tesseract-sync-"));});
 afterEach(()=>rmSync(root,{recursive:true,force:true}));
+describe("safe Drive diagnostics",()=>{
+  it("separates blocked active content, schema, reference and permission causes",()=>{
+    for(const [reason,expected] of [["ACTIVE_VISUALS_UNSUPPORTED","local-visual"],["INVALID_RECORD_ID","local-invalid"],
+      ["UNSUPPORTED_CLASSROOM_JOURNAL","local-classroom"],["MISSING_REFERENCE","local-reference"],
+      ["INVALID_PATH","local-path"],["ACCESS_DENIED","local-permission"],["NOT_ENOUGH_SPACE","local-space"],
+      ["SOURCE_BUSY","local-busy"],["UNKNOWN-DO-NOT-EXPOSE","local"]] as const) {
+      const issue=driveIssue(new DriveWorkspaceError(reason));
+      expect(issue.code).toBe(expected);
+      expect(JSON.stringify(issue)).not.toContain("DO-NOT-EXPOSE");
+    }
+  });
+  it("does not blame disk for an unrelated failure or disclose native error content",()=>{
+    const raw=new Error("DONOTPRINT secret/path");
+    expect(driveIssue(raw).code).toBe("internal");
+    expect(JSON.stringify(driveIssue(raw))).not.toContain("DONOTPRINT");
+    for(const [system,expected] of [["ENOSPC","local-space"],["EDQUOT","local-space"],["EACCES","local-permission"],["EPERM","local-permission"],["EBUSY","local-busy"]]) {
+      const issue=driveIssue(Object.assign(new Error("DONOTPRINT"),{code:system}));
+      expect(issue.code).toBe(expected);
+      expect(JSON.stringify(issue)).not.toContain("DONOTPRINT");
+    }
+  });
+});
 function cloud() {
   const files=new Map<string,{name:string;bytes:Buffer}>();
   const io={read:0,sent:0,listed:0};
@@ -48,6 +70,109 @@ function cloud() {
   return {files,provider,io,faults,device,changeAccount:(id:string)=>{account={...owner,id};}};
 }
 describe("desktop Drive synchronization",()=>{
+  it("identifies unsupported assets, missing targets, invalid data and locks without sending a single byte",async()=>{
+    const {device,io}=cloud();
+    for(const [name,error] of [["secret.exe","local-asset"],["absent.pdf","local-reference"],["malformed","local-invalid"],["pending","local-busy"],["huge","local-limit"]] as const) {
+      const a=device(name);a.store.createNote({id:"a",title:"Private",body:"[link](../attachments/"+name+")"});
+      if(name==="malformed")writeFileSync(join(a.dataDir,"notes/a.md"),"DONOTPRINT invalid note");
+      if(name==="pending") writeFileSync(join(a.dataDir,".activity/log.jsonl.pending"),"DONOTPRINT");
+      if(name==="huge") writeFileSync(join(a.dataDir,"notes/a.md"),"a".repeat(2*1024*1024+1));
+      await a.service.choose({id:folder.id});
+      a.service.sync();await a.service.settled();
+      const result=a.service.status();
+      expect(result.error?.code,name).toBe(error);
+      expect(result.lastSync).toBeNull();
+      expect(JSON.stringify(result)).not.toMatch(/DONOTPRINT|secret\.exe|absent\.pdf/);
+      expect(io.sent).toBe(0);
+    }
+  });
+  it("reports only anonymous in-memory object counts, distinguishing an unchanged restart from inactivity", async()=>{
+    const {device,io,provider}=cloud();
+    const a=device("win");
+    expect(a.service.status().transfers).toBeNull();
+    a.store.createNote({id:"doc",title:"DO NOT REPORT",body:"sensitive note"});
+    await a.service.choose({id:folder.id});
+    a.service.sync();await a.service.settled();
+    expect(a.service.status().transfers).toEqual({lists:io.listed,downloads:0,uploads:io.sent});
+    expect(io.sent).toBeGreaterThan(0);
+    const restarted=device("win").service;
+    expect(restarted.status().transfers).toEqual({lists:0,downloads:0,uploads:0});
+    restarted.start();await restarted.settled();
+    expect(restarted.status()).toMatchObject({phase:"current",transfers:{lists:1,downloads:0,uploads:0}});
+    const b=device("other").service;await b.choose({id:folder.id});
+    b.sync();await b.settled();await b.use(b.status().incoming[0]!.id);
+    expect(b.status().transfers?.downloads).toBeGreaterThan(0);
+    expect(b.status().transfers?.uploads).toBe(0);
+    expect(JSON.stringify(b.status().transfers)).toMatch(/^\{"lists":\d+,"downloads":\d+,"uploads":0\}$/);
+    await provider.disconnect();
+    expect(b.status().transfers).toBeNull();
+  });
+  it("does not upload automatically on upgrade when old RC2 settings only selected a folder",async()=>{
+    const {device,io}=cloud(),old=device("rc2");
+    old.store.createNote({id:"my-lesson",title:"Local content",body:"Not yet selected for upload"});
+    await old.service.choose({id:folder.id});
+    const settingsPath=join(old.profile,"drive-sync.json");
+    const saved=JSON.parse(readFileSync(settingsPath,"utf8"));
+    saved.version=1;
+    delete saved.initialUploadPending; // older versions did not record an explicit first sync
+    writeFileSync(settingsPath,JSON.stringify(saved));
+    const upgraded=device("rc2").service;
+    upgraded.start();await upgraded.settled();
+    expect(upgraded.status()).toMatchObject({phase:"idle",initialUploadPending:true,lastSync:null});
+    expect(io.sent).toBe(0);
+    upgraded.sync();await upgraded.settled();
+    expect(upgraded.status().phase).toBe("current");
+    expect(io.sent).toBeGreaterThan(0);
+  });
+  it("sets a rollback barrier before publishing from an upgraded linked workspace",async()=>{
+    const {device,io,faults}=cloud(),old=device("rc2");
+    old.store.createNote({id:"done",title:"First verified snapshot",body:"Before the upgrade"});
+    await old.service.choose({id:folder.id});
+    old.service.sync();await old.service.settled();expect(old.service.status().phase).toBe("current");
+    const pathname=join(old.profile,"drive-sync.json");
+    const prefs=JSON.parse(readFileSync(pathname,"utf8"));
+    prefs.version=1;delete prefs.initialUploadPending;
+    writeFileSync(pathname,JSON.stringify(prefs));
+    old.store.createNote({id:"new",title:"New study state",body:"Hold the rollback barrier"});
+    const before=io.sent, revisions:number[]=[];
+    faults.put=async()=>{revisions.push(JSON.parse(readFileSync(pathname,"utf8")).version);};
+    const upgraded=device("rc2").service;upgraded.start();await upgraded.settled();
+    expect(upgraded.status().phase).toBe("current");
+    expect(io.sent).toBeGreaterThan(before);
+    expect(revisions.length).toBeGreaterThan(0);
+    expect(revisions.every(v=>v===2)).toBe(true);
+    expect(device("rc2").service.status()).toMatchObject({folder,lastSync:expect.any(String)});
+  });
+  it("links and restores one existing verified folder automatically only on a fresh second desktop",async()=>{
+    const {device,io}=cloud(),a=device("sender"),b=device("empty"),c=device("existing"),d=device("picked");
+    a.store.createNote({id:"lecture",title:"Lecture",body:"Windows source"});
+    c.store.createNote({id:"local",title:"Independent",body:"Ubuntu local"});
+    const host="127.0.0.1:4320", origin="http://"+host;
+    const post=(dest:typeof a,action:string,body:object={})=>createApp(dest.store,{drive:dest.service,allowedHosts:[host],
+      remoteAddress:()=>"127.0.0.1"}).request("/api/drive/"+action,{method:"POST",headers:{host,origin,
+        "content-type":"application/json"},body:JSON.stringify(body)});
+    expect((await post(a,"folder",{name:folder.name})).status).toBe(200);
+    expect(a.service.status()).toMatchObject({phase:"idle",initialUploadPending:true});
+    const beforeFirst=device("sender").service;beforeFirst.start();await beforeFirst.settled();
+    expect(io.sent).toBe(0);expect(beforeFirst.status().lastSync).toBeNull();
+    beforeFirst.sync();await beforeFirst.settled();expect(beforeFirst.status().phase).toBe("current");
+    const sent=io.sent;expect(sent).toBeGreaterThan(0);
+    for(const dest of [b,c,d]){
+      expect((await (dest===d?post(dest,"pick"):post(dest,"folder",{id:folder.id}))).status).toBe(200);
+      await dest.service.settled();
+      if(dest===c){
+        expect(dest.service.status()).toMatchObject({phase:"conflict",canUse:false});
+        expect(c.store.getNote("local").body).toBe("Ubuntu local");
+        expect(c.store.listNotes()).toHaveLength(1);
+      } else {
+        expect(dest.service.status()).toMatchObject({phase:"current",busy:false});
+        expect(dest.store.getNote("lecture").body).toBe("Windows source");
+      }
+      expect(io.sent).toBe(sent);
+    }
+    const reopened=device("empty").service;reopened.start();await reopened.settled();
+    expect(reopened.status()).toMatchObject({phase:"current",transfers:{lists:1,uploads:0,downloads:0}});
+  });
   it("is opt-in, coalesces startup with manual requests and transfers no file content on unchanged launches",async()=>{
     const {device,io,faults,files}=cloud();
     const a=device("win");a.service.start();await a.service.settled();expect(io.listed).toBe(0);
@@ -73,7 +198,7 @@ describe("desktop Drive synchronization",()=>{
     const a=device("win"), b=device("ubuntu");
     a.store.createNote({id:"one",title:"First note",body:"Original"});
     await a.service.choose({id:folder.id}); a.service.sync();await a.service.settled();
-    await b.service.choose({id:folder.id});b.service.start();await b.service.settled();
+    await b.service.choose({id:folder.id});b.service.sync();await b.service.settled();
     expect(b.service.status()).toMatchObject({phase:"review",canUse:true});
     expect(b.store.listNotes()).toEqual([]);
     const id=b.service.status().incoming[0]!.id;
@@ -214,6 +339,39 @@ describe("desktop Drive synchronization",()=>{
     relinked.sync();await relinked.settled();
     expect(relinked.status().phase).toBe("conflict");expect(io.sent).toBe(sent);
   });
+  it("authorizes only this live isolated picker URL and origin for the native shell",async()=>{
+    const {device,provider,changeAccount}=cloud(),a=device("pc");
+    const host="127.0.0.1:4320", origin="http://"+host;
+    const picker="http://127.0.0.1:43211/drive-picker#"+"a".repeat(43);
+    const client=(peer="127.0.0.1")=>createApp(a.store,{drive:a.service,allowedHosts:[host],token:"peer",remoteAddress:()=>peer});
+    const app=client();
+    const post=(url:string,local=app,headers:Record<string,string>={origin},extra={})=>local.request("/api/drive/picker/handoff",{method:"POST",
+      headers:{host,"content-type":"application/json",authorization:"Bearer peer",...headers},body:JSON.stringify({url,...extra})});
+    expect((await post(picker)).status).toBe(403);
+    let finish!:(f:typeof folder)=>void;
+    provider.pickFolder=async()=>({url:picker,done:new Promise<typeof folder>(r=>{finish=r;}),cancel:()=>finish(folder)});
+    const result=await a.service.connect(true);
+    expect(result.url).toBe(picker);
+    expect((await post(picker)).status).toBe(204);
+    expect(JSON.stringify(a.service.status())).not.toContain(picker);
+    for(const request of [post(picker.slice(0,-1)+"b"), post("http://127.0.0.1:1234/drive-picker#"+ "a".repeat(43)),
+        post(picker,client("192.168.1.2")),post(picker,app,{}),post(picker,app,{origin:"https://example.invalid"}),
+        post(picker,app,{origin},{more:true}),post(picker,app,{origin,"sec-fetch-site":"cross-site"})]) {
+      const rejected=await request;
+      expect(rejected.status).toBe(403);expect(await rejected.text()).not.toContain(picker);
+    }
+    changeAccount("other");
+    expect((await post(picker)).status).toBe(403);
+    changeAccount(owner.id);finish(folder);await a.service.settled();
+    expect((await post(picker)).status).toBe(403);
+    for(const wrong of ["https://accounts.google.com/o/oauth2/v2/auth","http://localhost:43211/drive-picker#"+"a".repeat(43),
+        "http://127.0.0.1:65536/drive-picker#"+"a".repeat(43),picker+"?leak=1",picker.replace("43211","80")]) {
+      provider.pickFolder=async()=>({url:wrong,done:new Promise<typeof folder>(r=>{finish=r;}),cancel:()=>finish(folder)});
+      await a.service.connect(true);
+      expect((await post(wrong)).status).toBe(403);
+      await a.service.cancel();
+    }
+  });
   it("keeps local controls private and ignores malformed/non-JSON, forged or paired requests",async()=>{
     const {device,io}=cloud(),a=device("a");
     const host="localhost:4320";
@@ -230,7 +388,7 @@ describe("desktop Drive synchronization",()=>{
     expect((await post("pick",{})).status).toBe(200);await a.service.settled();
     expect(a.service.status().folder).toEqual(folder);
     expect((await post("folder",{id:folder.id})).status).toBe(200);
-    expect(io.listed).toBe(0);
+    await a.service.settled();expect(io.listed).toBeGreaterThan(0);expect(io.sent).toBe(0);
     expect((await post("sync",{})).status).toBe(200);await a.service.settled();
     expect(JSON.stringify(await(await get(true,a.service)).json())).not.toContain(owner.id);
     expect((await post("connect",{})).status).toBe(200);expect(a.service.status().pendingAuth).toBe(true);

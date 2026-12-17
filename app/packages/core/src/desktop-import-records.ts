@@ -2,10 +2,15 @@
 import { requireImport as check } from "./desktop-import-db.ts";
 import type { Adjustment, Assessment, Domain, Goal, Learning, Note, Project, ProjectMap, Quiz, ScheduleEvent, Task, Topic } from "./schemas.ts";
 import type { Visual } from "./visuals.ts";
+import { studyDraftPath, studyDraftPattern, type StudyDraftRecord } from "./study-draft-format.ts";
 export class ManagedLinks {
   readonly available=new Set<string>();
   readonly wanted=new Set<string>();
   add(rel:string,value:unknown){
+    if(studyDraftPattern.test(rel)){
+      check(studyDraftPath(value as StudyDraftRecord)===rel,"INVALID_RECORD_ID");
+      return;
+    }
     const [kind,key]=rel.split("/");
     const id=key?.replace(/\.(md|yaml)$/,"");
     const provides=(v:string)=>{this.available.add(v);};
@@ -17,7 +22,10 @@ export class ManagedLinks {
       if(rel.endsWith("/project.md")){const p=value as Project;entity(p.id);if(p.goal)needs("goals/"+p.goal);
         p.phases.forEach(v=>provides("projects/"+id+"#phase:"+v));}
       if(rel.endsWith("/tasks.yaml"))for(const t of value as Task[]){
-        provides("projects/"+id+"#task:"+t.id); t.topic_refs.forEach(needs);if(t.phase)needs("projects/"+id+"#phase:"+t.phase);}
+        // Task lesson references may link to the separate Classroom DB or
+        // outlive a replaced/trashed lesson. They are metadata, not file paths.
+        provides("projects/"+id+"#task:"+t.id);
+        if(t.phase)needs("projects/"+id+"#phase:"+t.phase);}
       if(rel.endsWith("/map.yaml"))for(const n of (value as ProjectMap).nodes) for(const t of n.tasks)needs("projects/"+id+"#task:"+t);
     }
     if(kind==="learning"){
@@ -36,10 +44,14 @@ export class ManagedLinks {
       provides("skills/"+d.id);d.skills.forEach(s=>provides("skills/"+s.id));
     }
     if(rel==="skills/adjustments.yaml") for(const a of value as Adjustment[]){
-      needs("skills/"+a.skill);a.evidence.forEach(needs);
+      // The store preserves historical evidence citations after deletion.
+      needs("skills/"+a.skill);
     }
     if(kind==="assessments"||kind==="quizzes"){
-      const item=value as Assessment|Quiz; entity(item.id);item.topic_refs.forEach(needs);
+      const item=value as Assessment|Quiz; entity(item.id);
+      // Store.deleteEntity keeps graded work and its original topic references.
+      // Only an open quiz needs a topic to update on later submission.
+      if("status" in item&&item.status==="open")item.topic_refs.forEach(needs);
       for(const s of Object.keys(item.skills))needs("skills/"+s);
       if("assessment" in item&&item.assessment)needs("assessments/"+item.assessment);
     }

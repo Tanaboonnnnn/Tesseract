@@ -1,9 +1,11 @@
-import { createHash } from "node:crypto";
+import { createDecipheriv, createECDH, createHash, createHmac, hkdfSync, type ECDH } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { afterEach, describe, expect, it } from "vitest";
 import { createDriveProvider, DriveProviderError, type DriveProvider } from "../src/drive-provider.ts";
+import { parseReleaseDriveConfig, type DriveReleaseConfig } from "../src/drive-release-config.ts";
 
 const scope = "https://www.googleapis.com/auth/drive.file";
 const client = { client_id: "000000000000-demo.apps.googleusercontent.com", client_secret: "fake-secret" };
@@ -12,6 +14,10 @@ const token = { access_token: "fake-access", refresh_token: "fake-refresh", scop
 const folder = {
   id: "folder_A", name: "Study", mimeType: "application/vnd.google-apps.folder",
   ownedByMe: true, shared: false, trashed: false, capabilities: { canAddChildren: true },
+};
+const released: DriveReleaseConfig = {
+  installed: { ...client, client_id: "987654321000-published.apps.googleusercontent.com", client_secret: "fake-release-secret" },
+  picker: { projectNumber: "987654321000", apiKey: "AIza" + "a".repeat(35) },
 };
 const binary = Buffer.from("sample data");
 const file = {
@@ -53,8 +59,8 @@ function fixture() {
     if (url.href === session && req.method === "PUT") return Response.json(file);
     throw new Error("unexpected request");
   };
-  function open(timeoutMs?: number) {
-    const provider = createDriveProvider(dir, { clientPath, fetchFn, timeoutMs });
+  function open(timeoutMs?: number, releaseConfig?: DriveReleaseConfig) {
+    const provider = createDriveProvider(dir, { clientPath, fetchFn, timeoutMs, releaseConfig });
     providers.push(provider);
     return provider;
   }
@@ -87,7 +93,7 @@ describe("Drive desktop OAuth (loopback + synthetic Google responses)", () => {
   });
   it("protects the callback, binds PKCE, requests drive.file only and reconnects after restart", async () => {
     const { p, dir, open, calls } = fixture();
-    expect(p.state()).toEqual({ configured: true, account: null });
+    expect(p.state()).toEqual({ configured: true, account: null, pickerMode: "native" });
     const auth = await p.connect();
     const url = new URL(auth.url);
     expect(url.origin + url.pathname).toBe("https://accounts.google.com/o/oauth2/v2/auth");
@@ -112,7 +118,7 @@ describe("Drive desktop OAuth (loopback + synthetic Google responses)", () => {
     expect(params.get("redirect_uri")).toBe(url.searchParams.get("redirect_uri"));
     expect(createHash("sha256").update(params.get("code_verifier")!).digest("base64url")).toBe(url.searchParams.get("code_challenge"));
     expect(calls[1]!.url.pathname).toBe("/drive/v3/about");
-    expect(p.state()).toEqual({ configured: true, account });
+    expect(p.state()).toEqual({ configured: true, account, pickerMode: "native" });
     const saved = join(dir, "drive-credential.json");
     expect(readFileSync(saved, "utf8")).not.toContain(token.access_token);
     if (process.platform === "win32") expect(readFileSync(saved, "utf8")).not.toContain(token.refresh_token);
@@ -152,15 +158,15 @@ describe("Drive desktop OAuth (loopback + synthetic Google responses)", () => {
     const auth = await p.connect();
     await expect(p.connect()).rejects.toBeInstanceOf(DriveProviderError);
     auth.cancel();
-    await expect(auth.done).rejects.toMatchObject({ code: "auth" });
+    await expect(auth.done).rejects.toMatchObject({ code: "auth-cancelled" });
     const denial = await p.connect();
     const denied = callback(denial.url);
     denied.searchParams.delete("code");
     denied.searchParams.set("error", "access_denied");
     expect((await fetch(denied)).ok).toBe(false);
-    await expect(denial.done).rejects.toMatchObject({ code: "auth" });
+    await expect(denial.done).rejects.toMatchObject({ code: "auth-cancelled" });
     const abandoned = await open(30).connect();
-    await expect(abandoned.done).rejects.toMatchObject({ code: "auth" });
+    await expect(abandoned.done).rejects.toMatchObject({ code: "auth-cancelled" });
     expect(calls).toHaveLength(0);
     expect(p.state().account).toBeNull();
   });
@@ -181,7 +187,7 @@ describe("Drive desktop OAuth (loopback + synthetic Google responses)", () => {
     const { p, open, calls, overrides } = fixture();
     const cancelled = await p.connect();
     await p.disconnect();
-    await expect(cancelled.done).rejects.toMatchObject({ code: "auth" });
+    await expect(cancelled.done).rejects.toMatchObject({ code: "auth-cancelled" });
     expect(calls).toHaveLength(0);
     await authorize(p);
     const reopened = open();
@@ -343,7 +349,7 @@ describe("Desktop Google Picker folder authorization", () => {
     for (const ids of ["folder_A,folder_B", "root", "", "not/valid"]) {
       const picker = await p.pickFolder();
       expect((await fetch(selected(picker.url, ids))).ok).toBe(false);
-      await expect(picker.done).rejects.toMatchObject({ code: "folder" });
+      await expect(picker.done).rejects.toMatchObject({ code: ids ? "folder" : "picker" });
     }
     const picker = await p.pickFolder();
     const repeated = selected(picker.url);
@@ -363,7 +369,7 @@ describe("Desktop Google Picker folder authorization", () => {
     denied.searchParams.delete("code");
     denied.searchParams.set("error", "access_denied");
     expect((await fetch(denied)).ok).toBe(false);
-    await expect(denial.done).rejects.toMatchObject({ code: "auth" });
+    await expect(denial.done).rejects.toMatchObject({ code: "picker" });
     expect(calls).toHaveLength(2);
 
     overrides.respond = u => u.pathname.endsWith("/about")
@@ -383,4 +389,196 @@ describe("Desktop Google Picker folder authorization", () => {
     expect(p.state().account).toEqual(account);
     expect(readFileSync(saved)).toEqual(before);
   }, 30_000);
+});
+
+describe("Release identity and isolated browser Drive Picker (synthetic Google)", () => {
+  const proofContext = "Tesseract Drive Picker v1 handoff", keyContext = "Tesseract Drive Picker v1 access envelope";
+  const capability = (url: URL) => Buffer.from(url.hash.slice(1), "base64url");
+  function browserKey() {
+    const pair = createECDH("prime256v1");
+    const key = pair.generateKeys("base64url", "uncompressed");
+    return { pair, body: { browserKey: key } };
+  }
+  function unseal(blob: { sidecarKey: string; iv: string; sealed: string }, url: URL, pair: ECDH) {
+    const data = Buffer.from(blob.sealed, "base64url");
+    const secret = Buffer.from(hkdfSync("sha256", pair.computeSecret(blob.sidecarKey, "base64url"), capability(url), keyContext, 32));
+    const decipher = createDecipheriv("aes-256-gcm", secret, Buffer.from(blob.iv, "base64url"));
+    decipher.setAAD(Buffer.from(keyContext));
+    decipher.setAuthTag(data.subarray(-16));
+    return Buffer.concat([decipher.update(data.subarray(0, -16)), decipher.final()]).toString("utf8");
+  }
+  function sign(url: URL, mode: "session" | "result", payload: object) {
+    return createHmac("sha256", capability(url)).update(proofContext + "\n" + url.pathname + "/" + mode + "\n" + JSON.stringify(payload)).digest("base64url");
+  }
+  function call(url: URL, mode: "session" | "result", payload: object = {}, overrides: Record<string, string> = {}) {
+    const proof = sign(url, mode, payload);
+    return fetch(new URL(url.pathname + "/" + mode, url), {
+      method: "POST", headers: { Origin: url.origin, "Content-Type": "application/json", "X-Tesseract-Picker": proof, ...overrides },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  it("only accepts dedicated public installed-client and restricted Picker config fields", () => {
+    expect(parseReleaseDriveConfig(released)).toEqual(released);
+    for (const bad of [
+      { ...released, refresh_token: "user-token" },
+      { web: released.installed, picker: released.picker },
+      { ...released, installed: { ...released.installed, redirect_uris: ["https://example.invalid"] } },
+      { ...released, picker: { ...released.picker, projectNumber: "none" } },
+      { ...released, picker: { ...released.picker, apiKey: "arbitrary" } },
+    ]) expect(parseReleaseDriveConfig(bad)).toBeNull();
+  });
+
+  it("defaults clean installs to the bundled choice without migrating a connected BYO identity", async () => {
+    const one = fixture();
+    rmSync(one.clientPath);
+    const packaged = one.open(undefined, released);
+    expect(packaged.state()).toEqual({ configured: true, account: null, pickerMode: "browser" });
+    const bundle = await authorize(packaged);
+    expect(new URL(bundle).searchParams.get("client_id")).toBe(released.installed.client_id);
+    writeFileSync(one.clientPath, JSON.stringify({ installed: client }));
+    const retainedBundle = one.open(undefined, released);
+    expect(await retainedBundle.folder(folder.id)).toEqual({ id: folder.id, name: folder.name });
+    expect(new URLSearchParams(String(one.calls.at(-3)!.req.body)).get("client_id")).toBe(released.installed.client_id);
+
+    const two = fixture();
+    await authorize(two.p);
+    const existing = two.open(undefined, released);
+    expect(existing.state().pickerMode).toBe("native");
+    await existing.folder(folder.id);
+    expect(new URLSearchParams(String(two.calls.at(-3)!.req.body)).get("client_id")).toBe(client.client_id);
+  }, 45_000);
+
+  it("opens a bounded private Picker, verifies its callback via Drive, and never emits a refresh token", async () => {
+    const { clientPath, calls, open, dir } = fixture();
+    rmSync(clientPath);
+    const p = open(undefined, released);
+    await authorize(p);
+    const saved = readFileSync(join(dir, "drive-credential.json"));
+    const auth = await p.pickFolder();
+    const url = new URL(auth.url);
+    expect(url.origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(url.pathname).toBe("/drive-picker");
+    expect(url.search).toBe("");
+    expect(url.hash).toMatch(/^#[A-Za-z0-9_-]{43}$/);
+    const page = await fetch(url);
+    expect(page.ok).toBe(true);
+    expect(page.headers.get("cache-control")).toBe("no-store");
+    expect(page.headers.get("content-security-policy")).toContain("connect-src 'self'");
+    const html = await page.text();
+    expect(html).toContain("setSelectFolderEnabled(true)");
+    for (const privateValue of [released.installed.client_secret, token.access_token, token.refresh_token, url.hash.slice(1)]) {
+      expect(auth.url.includes(privateValue)).toBe(privateValue === url.hash.slice(1));
+      expect(html).not.toContain(privateValue);
+    }
+    expect((await call(url, "result", { id: folder.id })).status).toBe(403);
+    expect((await call(url, "session", {}, { Origin: "https://example.invalid" })).status).toBe(403);
+    expect((await call(url, "session", {}, { "X-Tesseract-Picker": "x".repeat(43) })).status).toBe(403);
+    const browser = browserKey();
+    expect((await call(url, "session", browser.body, { "X-Tesseract-Picker": url.hash.slice(1) })).status).toBe(403);
+    expect((await call(url, "session", { browserKey: Buffer.alloc(65).toString("base64url") })).status).toBe(403);
+    const proof = sign(url, "session", browser.body);
+    expect((await call(url, "session", browserKey().body, { "X-Tesseract-Picker": proof })).status).toBe(403);
+    expect((await call(url, "result", { cancel: true }, { "X-Tesseract-Picker": proof })).status).toBe(403);
+    expect(calls).toHaveLength(2);
+    const bootstrap = await call(url, "session", browser.body);
+    expect(bootstrap.headers.get("cache-control")).toBe("no-store");
+    const wire = await bootstrap.text();
+    for (const hidden of [token.access_token, token.refresh_token, released.installed.client_secret, url.hash.slice(1)]) expect(wire).not.toContain(hidden);
+    const sealed = JSON.parse(wire);
+    expect(Object.keys(sealed).sort()).toEqual(["apiKey", "iv", "mimeType", "projectNumber", "sealed", "sidecarKey"]);
+    expect(sealed).toMatchObject({ ...released.picker, mimeType: folder.mimeType });
+    expect(Buffer.from(sealed.iv, "base64url")).toHaveLength(12);
+    expect(unseal(sealed, url, browser.pair)).toBe(token.access_token);
+    expect(() => unseal(sealed, url, browserKey().pair)).toThrow();
+    expect((await call(url, "session", browser.body)).status).toBe(403);
+    expect((await call(url, "result", { id: folder.id })).status).toBe(200);
+    await expect(auth.done).resolves.toEqual({ id: folder.id, name: folder.name });
+    expect(calls.map(x => x.url.pathname)).toEqual(["/token", "/drive/v3/about", api + "/" + folder.id]);
+    expect(readFileSync(join(dir, "drive-credential.json"))).toEqual(saved);
+  }, 45_000);
+
+  it("supports an explicitly configured BYO Browser Picker, preserving the credential after denial or cancel", async () => {
+    const { clientPath, overrides, p } = fixture();
+    await authorize(p);
+    writeFileSync(clientPath, JSON.stringify({ installed: client, picker: released.picker }));
+    expect(p.state().pickerMode).toBe("browser");
+    const auth = await p.pickFolder();
+    const url = new URL(auth.url);
+    expect((await call(url, "session", browserKey().body)).ok).toBe(true);
+    overrides.respond = u => u.pathname === api + "/" + folder.id ? Response.json({ ...folder, shared: true }) : undefined;
+    expect((await call(url, "result", { id: folder.id })).ok).toBe(false);
+    await expect(auth.done).rejects.toMatchObject({ code: "folder" });
+    const attempt = await p.pickFolder();
+    expect((await call(new URL(attempt.url), "result", { cancel: true })).ok).toBe(true);
+    await expect(attempt.done).rejects.toMatchObject({ code: "picker" });
+    expect(p.state().account).toEqual(account);
+    overrides.respond = undefined;
+    await expect(p.createFolder("New private folder")).resolves.toEqual({ id: folder.id, name: folder.name });
+  }, 45_000);
+
+  it("executes the isolated browser JS Web Crypto and renders Google’s folder-only selection contract", async () => {
+    const { clientPath, open } = fixture();
+    rmSync(clientPath);
+    const p = open(undefined, released);
+    await authorize(p);
+    const auth = await p.pickFolder();
+    const location = new URL(auth.url);
+    const html = await (await fetch(location)).text();
+    const source = html.match(/<script nonce="[^"]+">([\s\S]+)<\/script>/)?.[1];
+    expect(source).toBeTypeOf("string");
+    type Callback = () => unknown;
+    const controls = new Map<string, { disabled: boolean; textContent: string; addEventListener(name: string, callback: Callback): void }>();
+    const callbacks = new Map<string, Callback>();
+    for (const id of ["open", "cancel", "status"]) controls.set(id, {
+      disabled: true, textContent: "", addEventListener(name, callback) { if (name === "click") callbacks.set(id, callback); },
+    });
+    class DocsView {
+      constructor(view: string) { expect(view).toBe("folders"); }
+      setIncludeFolders(b: boolean) { expect(b).toBe(true); return this; }
+      setSelectFolderEnabled(b: boolean) { expect(b).toBe(true); return this; }
+      setOwnedByMe(b: boolean) { expect(b).toBe(true); return this; }
+      setMimeTypes(m: string) { expect(m).toBe(folder.mimeType); return this; }
+      setMode(m: string) { expect(m).toBe("list"); return this; }
+    }
+    class PickerBuilder {
+      private cb!: (value: object) => void;
+      setOrigin(origin: string) { expect(origin).toBe(location.origin); return this; }
+      setAppId(project: string) { expect(project).toBe(released.picker.projectNumber); return this; }
+      setDeveloperKey(key: string) { expect(key).toBe(released.picker.apiKey); return this; }
+      setOAuthToken(value: string) { expect(value).toBe(token.access_token); return this; }
+      setSelectableMimeTypes(m: string) { expect(m).toBe(folder.mimeType); return this; }
+      addView(view: DocsView) { expect(view).toBeInstanceOf(DocsView); return this; }
+      setCallback(cb: (value: object) => void) { this.cb = cb; return this; }
+      build() { return { setVisible: (active: boolean) => {
+        expect(active).toBe(true);
+        this.cb({ action: "picked", docs: [{ id: folder.id }] });
+      } }; }
+    }
+    const gapi = { load(name: string, receiver: Callback) { expect(name).toBe("picker"); void receiver(); } };
+    const document = {
+      getElementById: (id: string) => controls.get(id),
+      createElement(tag: string) { expect(tag).toBe("script"); return {}; },
+      head: { append(script: { src: string; onload: Callback }) {
+        expect(script.src).toBe("https://apis.google.com/js/api.js");
+        void script.onload();
+      } },
+    };
+    const browserFetch = (path: string, init: RequestInit) => {
+      const headers = new Headers(init.headers);
+      headers.set("Origin", location.origin);
+      headers.set("Sec-Fetch-Site", "same-origin");
+      return fetch(new URL(path, location), { ...init, headers });
+    };
+    runInNewContext(source!, {
+      crypto, atob, btoa, Uint8Array, TextEncoder, TextDecoder, setTimeout, clearTimeout,
+      history: { replaceState() { location.hash = ""; } }, location, document,
+      window: { gapi }, gapi, google: { picker: { DocsView, ViewId: { FOLDERS: "folders" }, DocsViewMode: { LIST: "list" },
+        PickerBuilder, Action: { PICKED: "picked", CANCEL: "cancel" } } }, fetch: browserFetch,
+    });
+    expect(location.hash).toBe("");
+    expect(controls.get("open")?.disabled).toBe(false);
+    callbacks.get("open")?.();
+    await expect(auth.done).resolves.toEqual({ id: folder.id, name: folder.name });
+  }, 45_000);
 });

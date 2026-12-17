@@ -247,6 +247,37 @@ fn allowed_popup(url: &tauri::Url) -> bool {
         && t.password().is_none()
 }
 
+// The Google Picker page uses a different loopback origin. It executes Google
+// scripts and must not gain the workspace web application's capabilities.
+fn picker_handoff_shape(url: &tauri::Url, app_url: &tauri::Url) -> bool {
+    url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port().is_some_and(|port| port >= 1024)
+        && url.origin() != app_url.origin()
+        && url.path() == "/drive-picker"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_some_and(|nonce| {
+            nonce.len() == 43 && nonce.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+fn verified_pending_picker(
+    agent: &ureq::Agent, origin: &str, url: &tauri::Url, build: &str, workspace: &str, id: &str,
+) -> bool {
+    use std::io::Read;
+    // Shape alone never permits opening an unrelated local port. Ask only the
+    // backend already launched by this window and never follow a redirect.
+    let own_origin = agent.get(&format!("{origin}/api/session")).call().ok()
+        .and_then(|response| serde_json::from_reader::<_, serde_json::Value>(response.into_reader().take(65536)).ok())
+        .is_some_and(|value| owned_session(&value, build, workspace, id));
+    own_origin && agent.post(&format!("{origin}/api/drive/picker/handoff"))
+        .set("Origin", origin)
+        .send_json(serde_json::json!({"url": url.as_str()}))
+        .is_ok_and(|response| response.status() == 204)
+}
+
 const REFERENCE_BRIDGE_PATH: &str = "/.tesseract/open-reference/";
 
 fn reference_target(request: &tauri::Url, bridge_path: &str) -> Option<tauri::Url> {
@@ -480,6 +511,7 @@ fn launch_session(app: &tauri::AppHandle, o: Opts, port: u16,
     eprintln!("verified_session_ms={}", t.elapsed().as_millis());
     let url: tauri::Url = origin.parse()?;
     let expected = url.origin();
+    let popup_app_url = url.clone();
     let bridge_path = format!("{REFERENCE_BRIDGE_PATH}{}", uuid::Uuid::new_v4());
     let bridge_init = format!(
         "({})({}, {});",
@@ -489,6 +521,7 @@ fn launch_session(app: &tauri::AppHandle, o: Opts, port: u16,
     );
     let owner = Arc::new(Mutex::new(Some(lease)));
     let nav_owner = owner.clone();
+    let popup_owner = owner.clone();
     #[cfg(all(windows, debug_assertions, feature = "qa-webview"))]
     let record_qa_citations = o.qa_webview_port.is_some(); // Dedicated synthetic marker already verified.
     #[cfg(any(all(windows, feature = "windows-candidate"), all(target_os = "linux", feature = "linux-candidate")))]
@@ -528,7 +561,17 @@ fn launch_session(app: &tauri::AppHandle, o: Opts, port: u16,
             true
         })
         .on_new_window(move |url, _| {
-            if allowed_popup(&url) {
+            let verified_picker = || {
+                if !picker_handoff_shape(&url, &popup_app_url) {
+                    return false;
+                }
+                let Ok(mut guard) = popup_owner.lock() else { return false; };
+                let Some(lease) = guard.as_mut() else { return false; };
+                matches!(lease.child.try_wait(), Ok(None))
+                    && verified_pending_picker(&agent, &origin, &url, &build, &ws_hash, &id)
+                    && matches!(lease.child.try_wait(), Ok(None))
+            };
+            if allowed_popup(&url) || verified_picker() {
                 system_browser(url);
             }
             tauri::webview::NewWindowResponse::Deny
@@ -718,6 +761,29 @@ mod tests {
         assert!(!is_allowed("https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http://example.com:10000/callback"));
         assert!(!is_allowed("https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http://127.0.0.1:10000/callback&redirect_uri=http://example.com/callback"));
         assert!(!is_allowed("https://accounts.google.com:444/o/oauth2/v2/auth?redirect_uri=http://127.0.0.1:10000/callback"));
+    }
+    #[test]
+    fn picker_handoff_isolated_loopback_shape_does_not_grant_arbitrary_popup() {
+        let app = tauri::Url::parse("http://127.0.0.1:24320").unwrap();
+        let nonce = "A".repeat(43);
+        let candidate = tauri::Url::parse(&format!("http://127.0.0.1:49302/drive-picker#{nonce}")).unwrap();
+        assert!(picker_handoff_shape(&candidate, &app));
+        assert!(!allowed_popup(&candidate));
+        for target in [
+            "http://127.0.0.1:24320/drive-picker", "http://127.0.0.1:0/drive-picker",
+            "http://127.0.0.1/drive-picker", "http://127.0.0.1:443/drive-picker",
+            "https://127.0.0.1:49302/drive-picker", "http://localhost:49302/drive-picker",
+            "http://[::1]:49302/drive-picker", "http://example.invalid:49302/drive-picker",
+            "http://a:b@127.0.0.1:49302/drive-picker", "http://127.0.0.1:49302/drive-picker/",
+            "http://127.0.0.1:49302/callback", "http://127.0.0.1:49302/drive-picker?key=1",
+        ] {
+            let url = tauri::Url::parse(&format!("{target}#{nonce}")).unwrap();
+            assert!(!picker_handoff_shape(&url, &app), "rejected target: {target}");
+        }
+        for token in ["short".into(), "A".repeat(44), ".".repeat(43), "%41".repeat(43)] {
+            let url = tauri::Url::parse(&format!("http://127.0.0.1:49302/drive-picker#{token}")).unwrap();
+            assert!(!picker_handoff_shape(&url, &app));
+        }
     }
     #[test]
     fn reference_bridge_accepts_only_one_safe_http_destination_on_its_exact_path() {

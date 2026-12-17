@@ -1,12 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronRight, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { DeleteRecord } from "../components/DeleteRecord.tsx";
 import { Button, Card, Chip, ErrorNote, Loading } from "../components/ui.tsx";
-import { api, type QuizResult } from "../lib/api.ts";
+import { api, type QuizAnswerDraft, type QuizResult } from "../lib/api.ts";
 import { cn, label } from "../lib/format.ts";
 import { DIFFICULTY_TONE } from "../lib/labels.ts";
+import { useStudyDraft } from "../lib/study-draft.ts";
 
 type Given = number | number[] | string;
 /** A question after grading (or from a quiz taken earlier: no chosen/correct). Old quizzes have no type → single. */
@@ -23,25 +24,54 @@ type Reviewed = {
 };
 type Open = { type?: "single" | "multi" | "short"; q: string; choices?: string[] };
 
-const isAnswered = (v: Given | undefined) => (Array.isArray(v) ? v.length > 0 : typeof v === "string" ? v.trim() !== "" : v !== undefined);
+const isAnswered = (v: Given | null | undefined) => (Array.isArray(v) ? v.length > 0 : typeof v === "string" ? v.trim() !== "" : v != null);
 
 export function QuizTake() {
   const { id = "" } = useParams();
+  return <QuizAttempt key={id} id={id} />;
+}
+
+function QuizAttempt({id}: {id:string}) {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { data: quiz, error, isPending } = useQuery({ queryKey: ["quiz", id], queryFn: () => api.quiz(id) });
-  const list = useQuery({ queryKey: ["quizzes"], queryFn: api.quizzes });
-  const [answers, setAnswers] = useState<(Given | undefined)[]>([]);
-  const setAnswer = (i: number, v: Given) => setAnswers((a) => Object.assign([...a], { [i]: v }));
+  const { data: quiz, error, isPending } = useQuery({ queryKey: ["quiz", id], queryFn: () => api.quiz(id), networkMode: "always" });
+  const list = useQuery({ queryKey: ["quizzes"], queryFn: api.quizzes, networkMode: "always" });
   const [result, setResult] = useState<QuizResult | null>(null);
+  const draft = useStudyDraft<QuizAnswerDraft>({
+    key: ["quiz-answer-draft", id], enabled: !!quiz && quiz.status !== "done" && !result,
+    load: signal => api.quizDraft(id, signal), save: value => api.storeQuizDraft(id, value),
+  });
+  const answers = draft.draft?.answers ?? [];
+  const index = draft.draft?.index ?? null;
+  const restoredCursor = useRef(false);
+  const openQuestion = (i: number) => document.getElementById("quiz-question-" + i)?.scrollIntoView({block: "start"});
+  useEffect(() => {
+    if (!quiz || quiz.status === "done" || !draft.ready || restoredCursor.current) return;
+    restoredCursor.current = true;
+    if (index != null && index >= 0 && index < quiz.questions.length) openQuestion(index);
+  }, [draft.ready, index, quiz]);
+  const rememberQuestion = (i: number) => draft.update(previous =>
+    previous.index === i ? previous : {...previous, index: i, clear: undefined});
+  const setAnswer = (i: number, v: Given) => draft.update(previous => ({
+    ...previous, index: i, answers: previous.answers.map((answer, n) => n === i ? v : answer), clear: undefined,
+  }));
 
   const submit = useMutation({
-    mutationFn: () => api.submitQuiz(id, answers as Given[]),
+    mutationKey: ["grade-quiz", id], networkMode: "always", retry: false,
+    mutationFn: async () => {
+      if (!await draft.flush()) throw new Error("Save your draft before submitting.");
+      const latest = draft.readLatest();
+      if (!latest || latest.answers.length !== quiz?.questions.length || !latest.answers.every(isAnswered)) {
+        throw new Error("Answer every question before submitting.");
+      }
+      return api.submitQuiz(id, latest.answers as Given[], { draftRevision: latest.revision, draftToken: latest.token });
+    },
     onSuccess: (r) => {
       setResult(r);
       qc.invalidateQueries();
       window.scrollTo({ top: 0, behavior: "smooth" });
     },
+    onError: () => void qc.invalidateQueries({queryKey: ["quiz", id]}),
   });
 
   if (isPending) return <Loading />;
@@ -161,23 +191,51 @@ export function QuizTake() {
 
   const answered = answers.filter(isAnswered).length;
   const total = quiz.questions.length;
+  const clearDraft = () => {
+    if (!window.confirm("Clear your unfinished answers and saved position for this quiz?")) return;
+    draft.update(previous => ({...previous, index: null, answers: previous.answers.map(() => null), clear: true}));
+  };
 
   return (
     <>
       {header}
-      <ol className="space-y-4 pb-20">
+      <p role="status" aria-atomic="true" className="muted mb-4 h-5 truncate text-sm">
+        {draft.saving ? "Saving draft…" : draft.problem ? "Draft has unsaved changes" : draft.loadFailed ? "Could not load the draft" :
+          !draft.ready ? "Loading draft…" : draft.draft?.token && (answered > 0 || index != null) ? "Draft saved on this computer" :
+          draft.draft?.token ? "Draft cleared on this computer" : "Unfinished answers save on this computer."}
+      </p>
+      <ol className="space-y-4">
         {quiz.questions.map((item, i) => (
           <Card key={i}>
-            <fieldset>
+            <fieldset id={"quiz-question-" + i} data-quiz-question={i} className="scroll-mt-3"
+              disabled={!draft.ready || submit.isPending} onFocusCapture={() => rememberQuestion(i)}>
               <legend className="mb-3 text-sm font-medium">
                 <span className="mr-2 text-slate-400">{i + 1}.</span>
                 {item.q}
               </legend>
-              <QuestionInput item={item as Open} value={answers[i]} name={`q${i}`} onChange={(v) => setAnswer(i, v)} />
+              <QuestionInput item={item as Open} value={answers[i] ?? undefined} name={`q${i}`} onChange={(v) => setAnswer(i, v)} />
             </fieldset>
           </Card>
         ))}
       </ol>
+      {/* Focus can save a cursor on pointer-down. Growing controls belong
+          below the inputs so the first press still hits its control on release. */}
+      <div className="mt-4 flex flex-wrap items-center gap-2 pb-20 text-sm">
+        {index != null && draft.ready && <Button type="button" variant="ghost" onClick={() => openQuestion(index)}>Go to question {index + 1}</Button>}
+        {draft.ready && (answered > 0 || index != null) && !draft.problem && (
+          <Button type="button" variant="ghost" disabled={draft.saving || submit.isPending} onClick={clearDraft}>Clear draft</Button>
+        )}
+        {draft.loadFailed && <Button type="button" variant="ghost" onClick={draft.checkAgain}>Try again</Button>}
+        {draft.problem === "save" && <Button type="button" variant="ghost" onClick={draft.retry}>Retry save</Button>}
+        {draft.problem === "conflict" && (
+          <div className="w-full space-y-1" role="alert">
+            <p>This quiz draft changed elsewhere. Your unsaved answers are still shown above. Copy anything you need before using the already saved draft.</p>
+            <Button type="button" variant="ghost" onClick={() => {
+              if (window.confirm("Discard only the unsaved edits shown here and load the saved draft?")) void draft.useSaved();
+            }}>Use saved draft</Button>
+          </div>
+        )}
+      </div>
 
       <div className="sb-quiz-submit glass-bar fixed inset-x-0 bottom-14 z-10 border-t lg:bottom-0 lg:left-60">
         <div className="mx-auto flex max-w-6xl items-center gap-3 px-4 py-3 sm:px-6 lg:px-10">
@@ -186,8 +244,10 @@ export function QuizTake() {
           </span>
           <div className="flex-1">{submit.error && <ErrorNote error={submit.error} />}</div>
           <Button
-            disabled={answered < total || submit.isPending}
-            onClick={() => confirm("Submit your answers? You get one attempt.") && submit.mutate()}
+            disabled={!draft.ready || draft.saving || !!draft.problem || answered < total || submit.isPending}
+            onClick={() => {
+              if (!qc.isMutating({mutationKey: ["grade-quiz", id]}) && window.confirm("Submit your answers? You get one attempt.")) submit.mutate();
+            }}
           >
             Submit
           </Button>

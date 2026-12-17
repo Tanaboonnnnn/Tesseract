@@ -20,6 +20,8 @@ import { getCookie, setCookie } from "hono/cookie";
 import {
   BrainError,
   ClassroomStore,
+  StudyDraftStore,
+  STUDY_DRAFT_BYTES,
   COURSE_BYTES_LIMIT,
   readCoursePackage,
   goalSummary,
@@ -120,6 +122,16 @@ async function json(c: Context): Promise<Record<string, unknown>> {
     /* fall through */
   }
   throw new BrainError("VALIDATION", "Request body must be a JSON object");
+}
+
+/** Legacy clients do not send draft guards. Never silently downgrade half a guard. */
+function draftGuard(body: Record<string, unknown>) {
+  if (!Object.hasOwn(body, "draftToken") && !Object.hasOwn(body, "draftRevision")) return undefined;
+  const { draftRevision, draftToken } = body;
+  if (typeof draftRevision !== "string" || !draftRevision.length || draftRevision.length > 128 ||
+      !(draftToken === null || (typeof draftToken === "string" && /^[a-f0-9]{64}$/.test(draftToken))))
+    throw new BrainError("VALIDATION", "Refresh the current draft before submitting.");
+  return { draftRevision, draftToken };
 }
 
 export function createApp(store: Store, options: AppOptions): Hono {
@@ -267,7 +279,13 @@ export function createApp(store: Store, options: AppOptions): Hono {
     return c.json(list.map(({ body: _b, ...a }) => a));
   });
 
-  // Answers never leave the server for open quizzes; grading happens here.
+  // Study drafts contain learner input only. No solution keys or grades travel
+  // to the client before an explicit submission. Same pairing as the quiz.
+  const drafts = new StudyDraftStore(store.dataDir, !!options.recoveryPreview);
+  api.get("/quizzes/:id/draft", (c) => c.json(drafts.quiz(c.req.param("id"))));
+  api.put("/quizzes/:id/draft", bodyLimit({ maxSize: STUDY_DRAFT_BYTES }), async (c) =>
+    c.json(drafts.quiz(c.req.param("id"), await json(c))),
+  );
   api.get("/quizzes", (c) =>
     c.json(
       store.listQuizzes().map((q) => ({
@@ -290,7 +308,10 @@ export function createApp(store: Store, options: AppOptions): Hono {
     store.deleteQuiz(c.req.param("id"));
     return c.body(null, 204);
   });
-  api.post("/quizzes/:id/submit", async (c) => c.json(store.submitQuiz(c.req.param("id"), (await json(c)).answers)));
+  api.post("/quizzes/:id/submit", async (c) => {
+    const body = await json(c);
+    return c.json(store.submitQuiz(c.req.param("id"), body.answers, draftGuard(body)));
+  });
 
   api.get("/notes", (c) => {
     const type = c.req.query("type") as NoteInput["type"] | undefined;
@@ -372,6 +393,16 @@ export function createApp(store: Store, options: AppOptions): Hono {
     try {return c.json({folders:await drive.folders()});}
     catch(e) {const issue=driveIssue(e);return c.json({error:issue.code,message:issue.message},400);}
   });
+  // Native launch check: localhost, exact same Origin, no proxy/LAN and no
+  // durable URL. The isolated Picker consumes its capability on exchange.
+  api.post("/drive/picker/handoff",bodyLimit({maxSize:512}),async c=>{
+    const denied=()=>c.body(null,403);
+    if(!drive || c.req.header("origin")!=="http://"+c.req.header("host") ||
+        !/^application\/json(?:\s*;|$)/i.test(c.req.header("content-type")??"")) return denied();
+    const body=await json(c).catch(()=>null);
+    if(!body || Object.keys(body).length!==1 || typeof body.url!=="string" || !drive.allowsPickerHandoff(body.url)) return denied();
+    return c.body(null,204);
+  });
   api.post("/drive/:action",bodyLimit({maxSize:4096}),async c=>{
     if(!drive) return c.json({error:"UNAVAILABLE",message:"Use the desktop app."},404);
     if(!/^application\/json(?:\s*;|$)/i.test(c.req.header("content-type")??"")) {
@@ -383,7 +414,7 @@ export function createApp(store: Store, options: AppOptions): Hono {
     try {
       if(action==="folder"){
         if(keys.length!==1) return invalid();
-        if(typeof body.id==="string") await drive.choose({id:body.id});
+        if(typeof body.id==="string") {await drive.choose({id:body.id});drive.checkLinkedFolder();}
         else if(typeof body.name==="string") await drive.choose({name:body.name});
         else return invalid();
       } else if(action==="use"||action==="recover"){
@@ -516,6 +547,20 @@ export function createApp(store: Store, options: AppOptions): Hono {
       return c.json(classroom[operation](revision));
     });
   }
+  api.get("/classroom/published/:id/draft", (c) => {
+    const revision = c.req.query("revision"), lesson = c.req.query("lesson");
+    if (!revision || !lesson) throw new BrainError("VALIDATION", "Choose a published lesson and revision.");
+    return c.json(drafts.classroom(c.req.param("id"), revision, lesson));
+  });
+  api.put("/classroom/published/:id/draft", bodyLimit({ maxSize: STUDY_DRAFT_BYTES }), async (c) => {
+    const body = await json(c);
+    const { revision, lesson } = body;
+    if (typeof revision !== "string" || typeof lesson !== "string" || !revision || !lesson)
+      throw new BrainError("VALIDATION", "Choose a published lesson and revision.");
+    if ((c.req.query("revision") ?? revision) !== revision || (c.req.query("lesson") ?? lesson) !== lesson)
+      throw new BrainError("CONFLICT", "The current lesson differs from this draft. Reopen the lesson first.");
+    return c.json(drafts.classroom(c.req.param("id"), revision, lesson, body));
+  });
   api.get("/classroom/published/:id/attempts", (c) => {
     const detail = classroom.getPublished(c.req.param("id"));
     if (!detail) throw new BrainError("NOT_FOUND", "Course not found");
@@ -535,7 +580,7 @@ export function createApp(store: Store, options: AppOptions): Hono {
     if (typeof body.attempt_id !== "string" || typeof body.lesson_id !== "string" || typeof body.question_id !== "string" ||
         !(typeof body.answer === "string" || (Array.isArray(body.answer) && body.answer.every(x => typeof x === "number"))))
       throw new BrainError("VALIDATION", "Enter a valid answer");
-    return c.json(classroom.recordAttempt({ attempt_id: body.attempt_id, lesson_id: body.lesson_id, question_id: body.question_id, revision_id: published.revision_id, answer: body.answer }), 201);
+    return c.json(classroom.recordAttempt({ attempt_id: body.attempt_id, lesson_id: body.lesson_id, question_id: body.question_id, revision_id: published.revision_id, answer: body.answer }, draftGuard(body)), 201);
   });
   api.get("/learning-topic-options", (c) => c.json([
     ...store.listLearning().flatMap(l => {

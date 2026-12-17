@@ -3,21 +3,47 @@ import { Folder, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, ApiError, type DriveAction, type DriveState } from "../lib/api.ts";
 import { driveAuthUrl, driveFolderId, driveStatus } from "../lib/drive.ts";
+import { isSavingStudyDrafts, useStudyDraftActivity } from "../lib/study-draft.ts";
 import { Button, Card, Field, inputClass, SectionTitle } from "./ui.tsx";
 
-// Don't render provider messages, URLs or exception details from an unsuccessful request.
-function explanation(code: string) {
-  switch (code) {
-    case "setup": return "Check the desktop OAuth client file and enable Google Drive API for that project.";
-    case "auth": return "Google access expired or the account changed. Reconnect with the same Google account.";
-    case "offline": return "Drive is offline. Keep working locally and try again when connected.";
-    case "folder": return "Check that the folder is private, still exists and is authorized for Tesseract, or choose another folder.";
-    case "conflict": return "Review the copies below or run Sync now to check for changes.";
-    case "quota": return "Check your free space and Google Drive limits, then try again.";
-    case "corrupt": return "Could not verify the Drive copy. Keep your local workspace and check the source device.";
-    case "local": return "Check this computer’s workspace permissions and free space, then try again.";
-    default: return "Could not reach Google Drive. Check the connection and try again.";
-  }
+// Never render a provider response, thrown exception, URL, file name, or
+// unrecognized error code. These fixed codes are safe to share with support.
+const driveIssues = {
+  setup: "Google Drive setup could not be verified. Check Advanced setup if you use your own client, then check setup again.",
+  auth: "Google access expired or the account changed. Reconnect using the original Google account.",
+  "auth-cancelled": "Sign-in did not finish. Use Connect Google Drive again when ready.",
+  picker: "Google did not confirm a folder. Try the chooser again, use an authorized folder, or create a private folder here.",
+  offline: "Drive is offline. Keep working locally and try again when connected.",
+  folder: "Tesseract could not use this folder. Choose an unshared folder you own in My Drive. A link does not grant access.",
+  conflict: "Review the copies below or run Sync now to check for changes.",
+  quota: "Google Drive reported a storage or request limit. Check your Drive storage, then try again later.",
+  corrupt: "Could not verify the Drive copy. Keep your local workspace and check the source device.",
+  "local-permission": "Sync could not get access to the workspace on this computer. Check that your account can read and write it.",
+  "local-space": "There is not enough writable space on this computer for this sync. Free up space without removing your study files or backup.",
+  "local-busy": "Another program may be using a workspace file. Close the other program if safe, then retry.",
+  "local-invalid": "Sync could not read the local workspace data format. Keep the original data and its backup.",
+  "local-limit": "Some study data exceeds a sync limit. Keep your files and backup, and check the Drive sync size limits.",
+  "local-asset": "Sync could not read or include a local attachment. Check that the original attachment is present. Keep your files.",
+  "local-reference": "Sync found a broken reference in the workspace. Keep your notes and attachments while checking the referenced item.",
+  "local-visual": "Some lesson visuals cannot sync safely. Keep the original workspace and its visual files.",
+  "local-classroom": "Sync could not read the Classroom data. Keep the original workspace and its database. Do not delete the database.",
+  "local-path": "A workspace path is unsupported or conflicts with another path. Keep the original workspace and do not move files in Drive.",
+  local: "The local sync step did not finish. Keep your workspace and retry once. If it still fails, report the code below.",
+  internal: "An unexpected app error stopped sync. Keep your workspace and report the code below if it happens again.",
+  unavailable: "Could not reach Google Drive. Check the connection and try again.",
+} as const;
+function issueDetails(code: string) {
+  const safe = Object.hasOwn(driveIssues, code) ? code as keyof typeof driveIssues : "unavailable";
+  return { code: safe, text: driveIssues[safe] };
+}
+function DriveIssueNote({ code }: { code: string }) {
+  const issue = issueDetails(code);
+  return (
+    <div role="alert" className="space-y-1 border-l-2 border-amber-500 pl-3">
+      <p>{issue.text}</p>
+      <p className="text-xs muted">Error code: <code>{issue.code}</code></p>
+    </div>
+  );
 }
 
 function timestamp(iso: string) {
@@ -50,13 +76,15 @@ function DriveControls({ state, checking, check }: { state: DriveState; checking
   const [editing, setEditing] = useState(false);
   const [login, setLogin] = useState<{ url: string; picking: boolean } | null>(null);
   const { account, folder, busy, pendingAuth, configured, lastSync } = state;
+  const drafts = useStudyDraftActivity();
+  const unsavedDrafts = !!(drafts.saving || drafts.unsaved);
 
   const change = useMutation({
     mutationKey: ["drive-action"], networkMode: "always", retry: false, gcTime: 0,
     mutationFn: async (input: Action) => {
       if (input.action !== "connect" && input.action !== "pick") return api.driveAction(input);
-      const url = driveAuthUrl((await api.driveConnect(input.action)).url, input.action);
-      if (!url) throw new ApiError("auth", "Invalid sign-in address", 400);
+      const url = driveAuthUrl((await api.driveConnect(input.action)).url, input.action, window.location.origin);
+      if (!url) throw new ApiError("internal", "Invalid browser handoff", 400);
       // A popup may be denied by the browser, or handed off to the OS by the desktop shell.
       setLogin({ url, picking: input.action === "pick" });
       window.open(url, "_blank", "noopener,noreferrer");
@@ -81,23 +109,31 @@ function DriveControls({ state, checking, check }: { state: DriveState; checking
   useEffect(() => setEditing(false), [folder?.id]);
   const locked = change.isPending || busy;
   const run = (input: Action) => {
+    if (input.action === "sync" && isSavingStudyDrafts(client)) return;
     if ((locked && input.action !== "cancel") || client.isMutating({ mutationKey: ["drive-action"] })) return;
     change.mutate(input);
   };
   const failed = change.error instanceof ApiError ? change.error.code : change.error ? "unavailable" : state.error?.code;
   const reconnect = configured && (failed === "auth" || state.error?.code === "auth");
   const choosing = account && !state.restorePending && (!folder || editing);
-  const syncing = state.phase === "syncing" || (change.isPending && change.variables.action === "sync");
+  const checkingFolder = !!state.checkingFolder;
+  const syncing = !checkingFolder && (state.phase === "syncing" || (change.isPending && change.variables.action === "sync"));
 
   return (
     <div className="space-y-3">
-      <p>Sync your study data each time Tesseract opens. You can work offline and sync manually before switching computers.</p>
+      <p>When connected, Tesseract checks for changes each time it opens. Sync manually before switching computers. You can keep working offline.</p>
+      {failed && <DriveIssueNote code={failed} />}
+      {folder && unsavedDrafts && (
+        <p role="status" className="text-xs muted">
+          {drafts.unsaved ? "An unfinished quiz has unsaved changes. Only saved work will sync. Return to the quiz to retry saving.": "Saving an unfinished quiz on this computer. Sync now will be available when it’s saved."}
+        </p>
+      )}
       {!configured && (
         <div className="space-y-2">
-          <p>This preview needs a Google OAuth desktop client file on this computer.</p>
+          <p>Google Drive is not configured on this computer. You can still work locally.</p>
           <details>
             <summary className="cursor-pointer py-2 font-medium">Advanced setup</summary>
-            <p>Enable the Google Drive API and save the same desktop OAuth client file on both computers. See docs/DRIVE.md.</p>
+            <p>To use your own client, enable Google Drive API and save your Desktop app OAuth JSON at the location below. Use the same client on both computers. Keep the file private.</p>
             {state.clientFile && <code className="mt-2 block select-all">{state.clientFile}</code>}
           </details>
           <Button variant="ghost" disabled={locked || checking} onClick={check}>{checking ? "Checking…" : "Check setup"}</Button>
@@ -106,13 +142,18 @@ function DriveControls({ state, checking, check }: { state: DriveState; checking
       {pendingAuth ? (
         <div>
           <p role="status">
-            {login?.picking ? "Choose one private folder in your browser." : "Finish signing in to Google in your browser."} This request expires in five minutes.
+            {login?.picking ? "Select one private folder in your browser, confirm the selection, then return here." : "Finish the Google request in your browser."} This request expires in five minutes.
           </p>
+          {login?.picking && state.pickerMode !== "browser" && (
+            <p className="mt-1 text-xs muted">If Google shows no Select or Insert button after highlighting the folder, cancel here. You can use an authorized folder or create a new private folder instead.</p>
+          )}
           <div className="mt-2 flex flex-wrap gap-2">
             {login && <Button variant="ghost" onClick={() => window.open(login.url, "_blank", "noopener,noreferrer")}>
               {login.picking ? "Open folder chooser" : "Open Google sign-in"}
             </Button>}
-            <Button variant="ghost" disabled={change.isPending} onClick={() => run({ action: "cancel" })}>Cancel sign-in</Button>
+            <Button variant="ghost" disabled={change.isPending} onClick={() => run({ action: "cancel" })}>
+              {login?.picking ? "Cancel folder selection" : "Cancel sign-in"}
+            </Button>
           </div>
         </div>
       ) : !account ? configured && (
@@ -128,9 +169,9 @@ function DriveControls({ state, checking, check }: { state: DriveState; checking
               {reconnect && <Button disabled={locked} onClick={() => run({ action: "connect" })}>Reconnect Google Drive</Button>}
               {folder && !choosing && (!reconnect || state.restorePending) && (
                 <>
-                  <Button disabled={locked || !configured} onClick={() => run({ action: "sync" })}>
+                  <Button disabled={locked || !configured || !!drafts.saving} onClick={() => run({ action: "sync" })}>
                     <RefreshCw size={15} aria-hidden className={syncing ? "motion-safe:animate-spin" : ""} />
-                    {syncing ? "Syncing…" : "Sync now"}
+                    {syncing ? "Syncing…" : checkingFolder ? "Checking folder…" : "Sync now"}
                   </Button>
                   {!state.restorePending && <Button variant="ghost" disabled={locked || !configured} onClick={() => setEditing(true)}>Change folder</Button>}
                 </>
@@ -139,9 +180,11 @@ function DriveControls({ state, checking, check }: { state: DriveState; checking
             </div>
           </div>
           <p role="status" aria-atomic="true" className="text-xs muted">
-            {locked && (syncing ? "Syncing… " : "Working… ")}
-            {lastSync ? <>Last sync: {timestamp(lastSync)}</> : folder && !locked && !failed && state.phase === "idle" &&
-              "Not synced yet. Select Sync now or wait for the next launch."}
+            {locked && (checkingFolder ? "Checking the selected folder without uploading…" : syncing ? "Syncing… " : "Working… ")}
+            {lastSync ? <>{failed || locked ? "Last successful sync:" : "Last sync:"} {timestamp(lastSync)}</> :
+              folder && !locked && !failed && state.phase === "idle" && (state.initialUploadPending
+                ? "Folder linked. No study data has been uploaded. Select Sync now to make the first copy."
+                : "Not synced yet.")}
           </p>
           {state.restorePending && !busy && (
             <div role="alert" className="space-y-1 border-l-2 border-amber-500 pl-3">
@@ -151,7 +194,7 @@ function DriveControls({ state, checking, check }: { state: DriveState; checking
           )}
           {choosing && configured && !reconnect && (
             <FolderChoice
-              key={account.email} locked={locked}
+              key={account.email} locked={locked} browserPicker={state.pickerMode === "browser"}
               cancel={folder ? () => { setEditing(false); change.reset(); } : undefined} run={run}
             />
           )}
@@ -161,7 +204,6 @@ function DriveControls({ state, checking, check }: { state: DriveState; checking
           {state.recovery && <p role="status">Separate copy saved on this computer: <code className="select-all">{state.recovery}</code></p>}
         </>
       )}
-      {failed && <p role="alert" className="border-l-2 border-amber-500 pl-3">{explanation(failed)}</p>}
       {!account && !pendingAuth && state.error?.code === "setup" && (
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="ghost" disabled={locked} onClick={() => run({ action: "disconnect" })}>Reset device link</Button>
@@ -172,60 +214,89 @@ function DriveControls({ state, checking, check }: { state: DriveState; checking
   );
 }
 
-function FolderChoice({ locked, cancel, run }: { locked: boolean; cancel?: () => void; run: (input: Action) => void }) {
+function FolderChoice({ locked, cancel, run, browserPicker }: { locked: boolean; cancel?: () => void; run: (input: Action) => void; browserPicker: boolean }) {
   const list = useQuery({
     queryKey: ["drive-folders"], queryFn: ({ signal }) => api.driveFolders(signal),
     networkMode: "always", enabled: !locked, retry: false, gcTime: 0, refetchOnWindowFocus: false,
   });
   const [choice, setChoice] = useState("");
-  const [value, setValue] = useState("");
-  const create = choice === "new";
-  const id = choice === "link" ? driveFolderId(value) : list.data?.folders.find(f => choice === "id:" + f.id)?.id;
-  const name = value.trim();
-  const valid = create ? !!name && !/^(?:\.|\.\.)$|[\\/\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(name) : !!id;
+  const [create, setCreate] = useState(false);
+  const [folderName, setFolderName] = useState("Tesseract");
+  const [link, setLink] = useState("");
+  const id = list.data?.folders.find(f => choice === "id:" + f.id)?.id;
+  const linkId = driveFolderId(link);
+  const name = folderName.trim();
+  const validName = !!name && !/^(?:\.|\.\.)$|[\\/\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(name);
   return (
-    <form className="space-y-3 border-t border-[var(--line)] pt-3" onSubmit={event => {
-      event.preventDefault();
-      if (!locked && valid) run(create ? { action: "folder", name } : { action: "folder", id: id! });
-    }}>
-      <div className="flex flex-wrap items-end gap-2">
-        <div className="min-w-0 flex-[1_1_16rem]">
-          <Field label="Drive folder">
-            <select className={inputClass + " min-h-11 min-w-0"} disabled={locked} value={choice}
-              onChange={e => { setChoice(e.target.value); setValue(""); }}>
-              <option value="">{list.isFetching ? "Looking for folders…" : "Select a folder or create one"}</option>
-              {list.data?.folders.map(f => <option key={f.id} value={"id:" + f.id}>{f.name} · {f.id.slice(-8)}</option>)}
-              <option value="link">Paste a folder link or ID</option>
-              <option value="new">Create a new folder</option>
-            </select>
-          </Field>
-        </div>
-        <Button type="button" variant="ghost" disabled={locked} onClick={() => run({ action: "pick" })}>Choose from Google Drive</Button>
+    <section aria-label="Choose a private Drive folder" className="space-y-3 border-t border-[var(--line)] pt-3">
+      <div>
+        <h3 className="font-medium">Choose a private folder</h3>
+        <p className="mt-1">Use a folder you own in <strong>My Drive</strong> with <strong>General access: Restricted</strong> and no other people with access.</p>
+        <p className="mt-1 text-xs muted">Choose the same folder on each computer. Tesseract checks an existing folder without uploading. On a fresh workspace it can load one verified copy automatically.</p>
       </div>
+      {!!list.data?.folders.length && (
+        <form className="flex flex-wrap items-end gap-2" onSubmit={event => {
+          event.preventDefault();
+          if (!locked && id) run({ action: "folder", id });
+        }}>
+          <div className="min-w-0 flex-[1_1_16rem]">
+            <Field label="Drive folder">
+              <select className={inputClass + " min-h-11 min-w-0"} disabled={locked} value={choice} onChange={e => setChoice(e.target.value)}>
+                <option value="">Select an authorized folder</option>
+                {list.data.folders.map(f => <option key={f.id} value={"id:" + f.id}>{f.name} · {f.id.slice(-8)}</option>)}
+              </select>
+            </Field>
+          </div>
+          <Button type="submit" disabled={locked || !id}>Choose folder</Button>
+        </form>
+      )}
+      {list.isFetching && !list.data && <p role="status" className="text-xs muted">Looking for authorized folders…</p>}
+      {list.data?.folders.length === 0 && <p className="text-xs muted">No authorized folders found yet.</p>}
       {list.error && <div role="alert">
-        {explanation(list.error instanceof ApiError ? list.error.code : "unavailable")}
+        {issueDetails(list.error instanceof ApiError ? list.error.code : "unavailable").text}
         {list.error instanceof ApiError && list.error.code === "auth"
-          ? <Button type="button" disabled={locked} onClick={() => run({ action: "connect" })}>Reconnect Google Drive</Button>
+          ? <Button type="button" variant="ghost" disabled={locked} onClick={() => run({ action: "connect" })}>Reconnect Google Drive</Button>
           : <Button type="button" variant="ghost" disabled={locked || list.isFetching} onClick={() => void list.refetch()}>Retry list</Button>}
       </div>}
-      {(create || choice === "link") && (
-        <Field label={create ? "New folder name in My Drive" : "Google Drive folder link or ID"}>
-          <input className={inputClass + " min-h-11"} disabled={locked} value={value} autoComplete="off" spellCheck={false}
-            required maxLength={create ? 128 : 2048} aria-invalid={!!value && !valid}
-            placeholder={create ? "Tesseract" : "https://drive.google.com/drive/folders/…"} onChange={e => setValue(e.target.value)} />
-        </Field>
-      )}
-      {value && !valid && <p role="alert">{create ? "Use a folder name without slashes or control characters." : "Enter a valid Google Drive folder link or ID."}</p>}
-      <p className="text-xs muted">
-        {list.data?.folders.length === 0 && "No authorized folders found. "}
-        Choose the same private folder on each computer. Select Sync now to transfer study data, including notes and attachments, or wait for the next launch.
-        A link only works if Tesseract already has access. The browser chooser needs Google Picker API in the same project.
-      </p>
       <div className="flex flex-wrap gap-2">
-        <Button type="submit" disabled={locked || !valid}>{create ? "Create folder" : "Choose folder"}</Button>
+        <Button type="button" variant={list.data?.folders.length ? "ghost" : "primary"} disabled={locked} onClick={() => run({ action: "pick" })}>Choose from Google Drive</Button>
+        <Button type="button" variant="ghost" disabled={locked} aria-expanded={create} onClick={() => setCreate(!create)}>Create a new folder</Button>
         {cancel && <Button type="button" variant="ghost" disabled={locked} onClick={cancel}>Cancel</Button>}
       </div>
-    </form>
+      {create && (
+        <form className="space-y-2" onSubmit={event => {
+          event.preventDefault();
+          if (!locked && validName) run({ action: "folder", name });
+        }}>
+          <Field label="New folder name in My Drive">
+            <input className={inputClass + " min-h-11"} disabled={locked} value={folderName} autoComplete="off" spellCheck={false}
+              required maxLength={128} aria-invalid={!!folderName && !validName} onChange={e => setFolderName(e.target.value)} />
+          </Field>
+          {folderName && !validName && <p role="alert">Use a folder name without slashes or control characters.</p>}
+          <p className="text-xs muted">Already synced on another computer? Choose that folder instead of creating a second one.</p>
+          <p className="text-xs muted">A new folder stays empty until you select Sync now.</p>
+          <Button type="submit" disabled={locked || !validName}>Create folder</Button>
+        </form>
+      )}
+      <details>
+        <summary className="min-h-11 cursor-pointer py-2 text-xs font-medium">Use an authorized folder link</summary>
+        <form className="space-y-2" onSubmit={event => {
+          event.preventDefault();
+          if (!locked && linkId) run({ action: "folder", id: linkId });
+        }}>
+          <p className="text-xs muted">
+            A link does not give Tesseract access. Use it only for a private folder Tesseract already has permission to use. Do not change access to “Anyone with the link.”
+            {!browserPicker && " If you use your own OAuth client, the browser chooser requires Google Picker API in that project."}
+          </p>
+          <Field label="Google Drive folder link or ID">
+            <input className={inputClass + " min-h-11"} disabled={locked} value={link} autoComplete="off" spellCheck={false}
+              required maxLength={2048} aria-invalid={!!link && !linkId} placeholder="https://drive.google.com/drive/folders/…" onChange={e => setLink(e.target.value)} />
+          </Field>
+          {link && !linkId && <p role="alert">Enter a valid Google Drive folder link or ID.</p>}
+          <Button type="submit" disabled={locked || !linkId}>Use folder link</Button>
+        </form>
+      </details>
+    </section>
   );
 }
 

@@ -4,12 +4,18 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, 
 import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { openDriveBrowserPicker } from "./drive-picker-local.ts";
 import { API, DriveProviderError, json, object, request, TOKEN, type JsonObject } from "./drive-provider-http.ts";
+import {
+  builtInDriveConfig, parseDriveBrowserPickerConfig, parseDriveDesktopClient, parseReleaseDriveConfig,
+  type DriveBrowserPickerConfig, type DriveDesktopClient, type DriveReleaseConfig,
+} from "./drive-release-config.ts";
 
 const SCOPE = "https://www.googleapis.com/auth/drive.file";
 const CONSENT = "https://accounts.google.com/o/oauth2/v2/auth";
 const privateError = () => new DriveProviderError("setup", "Check this device's private Drive settings directory and account access.");
 const cancelled = () => new DriveProviderError("auth", "Google authorization was cancelled or timed out. Retry in Settings.");
+const consentCancelled = (picker?: unknown) => new DriveProviderError(picker ? "picker" : "auth-cancelled");
 const changedAccount = () => new DriveProviderError("auth", "This is a different Google account. Reconnect the original account or disconnect before switching.");
 const random = () => randomBytes(32).toString("base64url");
 const validText = (s: unknown): s is string => typeof s === "string" && /^[\x21-\x7e]{1,8192}$/.test(s);
@@ -23,8 +29,11 @@ export type DriveOptions = {
   clientPath?: string;
   fetchFn?: typeof fetch;
   timeoutMs?: number;
+  /** Tests can supply a synthetic release identity without publishing real public parameters. */
+  releaseConfig?: DriveReleaseConfig | null;
 };
-type Client = { client_id: string; client_secret: string };
+type Client = DriveDesktopClient;
+type ClientConfig = { installed: Client; picker?: DriveBrowserPickerConfig };
 type Stored = { clientId: string; account: Account; secret: string };
 type Session = { stored: Stored; access: string; expires: number };
 
@@ -35,11 +44,15 @@ function readObject(path: string, sensitive = false): JsonObject {
   return object(JSON.parse(readFileSync(path, "utf8")));
 }
 
-function readClient(path: string): Client | null {
+function readClient(path: string): ClientConfig | null {
   try {
-    const { client_id, client_secret } = object(readObject(path).installed);
-    if (typeof client_id === "string" && /^[a-zA-Z0-9_-]{1,250}\.apps\.googleusercontent\.com$/.test(client_id)
-      && validText(client_secret)) return { client_id, client_secret };
+    const raw = readObject(path);
+    const installed = parseDriveDesktopClient(raw.installed);
+    if (installed) {
+      const picker = parseDriveBrowserPickerConfig(raw.picker);
+      // An insufficient optional browser configuration does not break an existing native link.
+      return picker ? { installed, picker } : { installed };
+    }
   } catch { /* not configured */ }
   return null;
 }
@@ -146,7 +159,9 @@ async function consent<T>(client: Client, timeout: number, exchange: (body: URLS
     if (params.getAll("state").length !== 1 || params.get("state") !== state) return reply(false);
     if (params.has("error")) {
       reply(false);
-      return finish({ error: cancelled() });
+      const denial = params.get("error");
+      // A Picker-only refusal is not evidence that the preserved Drive grant is invalid.
+      return finish({ error: picker || denial === "access_denied" ? consentCancelled(picker) : new DriveProviderError("auth") });
     }
     const code = params.get("code");
     if (params.getAll("code").length !== 1 || !validText(code)) return reply(false);
@@ -163,7 +178,7 @@ async function consent<T>(client: Client, timeout: number, exchange: (body: URLS
   });
   server.setTimeout(60_000);
   server.unref();
-  const timer = setTimeout(() => finish({ error: cancelled() }), timeout);
+  const timer = setTimeout(() => finish({ error: consentCancelled(picker) }), timeout);
   timer.unref();
   function finish(result: { value: T } | { error: DriveProviderError }) {
     if (settled) return;
@@ -203,20 +218,30 @@ async function consent<T>(client: Client, timeout: number, exchange: (body: URLS
     url.searchParams.set("mimetypes", picker.mimeType);
     url.searchParams.set("login_hint", picker.loginHint);
   }
-  return { url: url.href, done, cancel: () => finish({ error: cancelled() }) };
+  return { url: url.href, done, cancel: () => finish({ error: consentCancelled(picker) }) };
 }
 
 export function createDriveAuth(dir: string, options: DriveOptions) {
   const store = createStore(dir);
   const clientPath = options.clientPath ?? join(homedir(), ".tesseract", "google-drive-client.json");
+  const packaged = options.releaseConfig === undefined ? builtInDriveConfig : parseReleaseDriveConfig(options.releaseConfig);
   const fetchFn = options.fetchFn ?? fetch;
   let session: Session | undefined;
   let pending: Promise<Consent<unknown>> | undefined;
   let refreshing: Promise<Session> | undefined;
   let lifetime = new AbortController();
 
-  function requireClient(): Client {
-    const client = readClient(clientPath);
+  function clientConfig(expected: Stored | null) {
+    const local = readClient(clientPath);
+    // An existing account's grant belongs to its original concrete OAuth client.
+    // Never migrate or overwrite an old BYO grant on installer upgrade.
+    if (local && local.installed.client_id === expected?.clientId) return local;
+    if (packaged && packaged.installed.client_id === expected?.clientId) return packaged;
+    return local ?? (!existsSync(clientPath) ? packaged : null);
+  }
+
+  function requireClient(expected: Stored | null): Client {
+    const client = clientConfig(expected)?.installed;
     if (!client) throw new DriveProviderError("setup");
     return client;
   }
@@ -254,7 +279,8 @@ export function createDriveAuth(dir: string, options: DriveOptions) {
     else if ((verify || form.get("grant_type") === "refresh_token") && expected) secret = expected.secret;
     else throw new DriveProviderError("auth", "Offline access was not granted. Reconnect Google Drive and approve access.");
     if (signal.aborted) throw cancelled();
-    if (requireClient().client_id !== client.client_id || store.read()?.secret !== expected?.secret) throw changedAccount();
+    const current = store.read();
+    if (requireClient(current).client_id !== client.client_id || current?.secret !== expected?.secret) throw changedAccount();
     const stored = { clientId: client.client_id, account, secret };
     if (secret !== expected?.secret || expected.account.email !== account.email) store.write(stored);
     session = { stored, access: tokens.access_token, expires: Date.now() + Math.min(3600, tokens.expires_in) * 1000 };
@@ -262,8 +288,8 @@ export function createDriveAuth(dir: string, options: DriveOptions) {
   }
 
   async function access(signal: AbortSignal) {
-    const client = requireClient();
     const saved = store.read();
+    const client = requireClient(saved);
     if (!saved || signal.aborted) throw new DriveProviderError("auth");
     if (client.client_id !== saved.clientId) throw changedAccount();
     if (session && session.stored.secret === saved.secret && session.stored.account.id === saved.account.id
@@ -283,8 +309,8 @@ export function createDriveAuth(dir: string, options: DriveOptions) {
   async function start<T>(execute: (client: Client, body: URLSearchParams, query: URLSearchParams,
     expected: Stored | null, signal: AbortSignal) => Promise<T>, pickMime?: string): Promise<Consent<T>> {
     if (pending || refreshing) throw new DriveProviderError("auth", "Another Google authorization is in progress.");
-    const client = requireClient();
     const expected = store.read();
+    const client = requireClient(expected);
     if (pickMime && !expected) throw new DriveProviderError("auth", "Connect a Google account before choosing a Drive folder.");
     if (expected && client.client_id !== expected.clientId) throw changedAccount();
     const controller = new AbortController();
@@ -294,25 +320,63 @@ export function createDriveAuth(dir: string, options: DriveOptions) {
       if (query.getAll("scope").length > 1 || (scope !== null && scope !== SCOPE)) throw new DriveProviderError("auth");
       return execute(client, body, query, expected, controller.signal);
     }, controller, picker);
+    return track(work);
+  }
+
+  function track<T>(work: Promise<Consent<T>>) {
     pending = work;
     const clear = () => { if (pending === work) pending = undefined; };
     void work.then(auth => auth.done.then(clear, clear), clear);
     return work;
   }
 
+  function withOwnAccount(expected: Stored, sessionLifetime: AbortSignal, pickerSignal: AbortSignal) {
+    const signal = AbortSignal.any([sessionLifetime, pickerSignal]);
+    const sameAccount = () => {
+      const current = store.read();
+      if (signal.aborted || current?.account.id !== expected.account.id || current?.clientId !== expected.clientId
+        || requireClient(current).client_id !== expected.clientId) throw changedAccount();
+    };
+    sameAccount();
+    return { signal, sameAccount };
+  }
+
   return {
     state() {
-      const configured = readClient(clientPath) !== null;
-      return { configured, account: store.read()?.account ?? null };
+      const expected = store.read();
+      const selected = clientConfig(expected);
+      const pickerMode: "browser" | "native" | undefined = selected ? (selected.picker ? "browser" : "native") : undefined;
+      return { configured: selected !== null, account: expected?.account ?? null, ...(pickerMode ? { pickerMode } : {}) } as const;
     },
     connect(): Promise<Consent> {
       return start(async (client, body, _query, expected, signal) => {
         await exchange(client, body, expected, signal);
       });
     },
-    pick<T>(picker: Pick<T>): Promise<Consent<T>> {
+    async pick<T>(picker: Pick<T>): Promise<Consent<T>> {
+      if (pending || refreshing) throw new DriveProviderError("picker", "Another Google authorization is in progress.");
+      const saved = store.read(), selected = clientConfig(saved);
+      if (!selected) throw new DriveProviderError("setup");
+      if (!saved || saved.clientId !== selected.installed.client_id) throw changedAccount();
+      if (selected.picker) {
+        const sessionLifetime = lifetime.signal;
+        const accessForPicker = async (pickerSignal: AbortSignal) => {
+          const { signal, sameAccount } = withOwnAccount(saved, sessionLifetime, pickerSignal);
+          const token = await access(signal);
+          sameAccount();
+          return token;
+        };
+        return track(openDriveBrowserPicker(selected.picker, options.timeoutMs ?? 300_000, accessForPicker, async (id, pickerSignal) => {
+          const { signal, sameAccount } = withOwnAccount(saved, sessionLifetime, pickerSignal);
+          const token = await accessForPicker(pickerSignal);
+          const found = await picker.validate(id, driveWithToken(token, signal));
+          sameAccount();
+          return found;
+        }));
+      }
       return start(async (client, body, query, expected, signal) => {
         const ids = query.getAll("picked_file_ids");
+        if (!ids.length || (ids.length === 1 && !ids[0])) throw new DriveProviderError("picker");
         if (ids.length !== 1 || ids[0] === "root" || !/^[A-Za-z0-9_-]{1,200}$/.test(ids[0]!)) {
           throw new DriveProviderError("folder", "Choose one private writable folder in Google Drive.");
         }

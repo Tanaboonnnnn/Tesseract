@@ -7,7 +7,7 @@ type Folder = { id: string; name: string };
 type Blob = Folder & { size: number; sha256Checksum: string };
 
 export interface DriveProvider {
-  state(): { configured: boolean; account: Account | null };
+  state(): { configured: boolean; account: Account | null; pickerMode?: "browser" | "native" };
   connect(): Promise<Consent>;
   pickFolder(): Promise<Consent<Folder>>;
   disconnect(): Promise<void>;

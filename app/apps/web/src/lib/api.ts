@@ -81,9 +81,12 @@ export type DriveState = {
   available: true;
   configured: boolean;
   clientFile?: string;
+  pickerMode?: "browser" | "native";
   account: { email: string } | null;
   folder: DriveFolder | null;
   busy: boolean;
+  checkingFolder?: boolean;
+  initialUploadPending?: boolean;
   pendingAuth: boolean;
   restorePending: boolean;
   phase: "disconnected" | "choose-folder" | "idle" | "syncing" | "current" | "review" | "conflict" | "error";
@@ -124,13 +127,16 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, finishDraftOnExit = false): Promise<T> {
+  const jsonBody = body === undefined ? undefined : JSON.stringify(body);
   const res = await fetch(`/api${path}`, {
     method,
     cache: "no-store",
     signal,
     headers: body !== undefined ? { "content-type": "application/json" } : undefined,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
+    body: jsonBody,
+    ...(finishDraftOnExit && jsonBody !== undefined && new TextEncoder().encode(jsonBody).byteLength <= 60_000
+      ? { keepalive: true } : {}),
   });
   if (res.status === 204) return undefined as T;
   const data = await res.json().catch(() => ({}));
@@ -146,6 +152,11 @@ export type CourseAttempt = { attempt_id: string; lesson_id: string; question_id
 export type ClassroomResume = {course:string; lesson:string; title:string};
 export type ClassroomResumeState = {enabled:boolean; resume:ClassroomResume|null};
 export type CourseProgress = CourseAttempt & { revision_id: string; answer: string };
+export type QuizAnswer = string | number | number[];
+export type DraftStamp = { revision: string; token: string | null; index: number | null; clear?: true };
+export type QuizAnswerDraft = DraftStamp & { answers: (QuizAnswer | null)[] };
+export type ClassroomAnswerDraft = DraftStamp & { lesson: string; answers: Record<string, string | number[]> };
+export type DraftSubmitStamp = { draftRevision: string; draftToken: string | null };
 
 export const api = {
   overview: () => request<Overview>("GET", "/overview"),
@@ -186,7 +197,11 @@ export const api = {
   courseAttempts: (id: string) => request<CourseAttempt[]>("GET", "/classroom/published/" + id + "/attempts"),
   courseProgress: (id: string, revision: string) => request<CourseProgress[]>(
     "GET", "/classroom/published/" + encodeURIComponent(id) + "/progress?revision=" + encodeURIComponent(revision)),
-  submitCourseAnswer: (id: string, input: { revision_id: string; attempt_id: string; lesson_id: string; question_id: string; answer: string | number[] }) =>
+  classroomAnswerDraft: (id: string, revision: string, lesson: string, signal?: AbortSignal) =>
+    request<ClassroomAnswerDraft>("GET", "/classroom/published/" + encodeURIComponent(id) + "/draft?" + new URLSearchParams({revision, lesson}), undefined, signal),
+  storeClassroomAnswerDraft: (id: string, body: ClassroomAnswerDraft) =>
+    request<ClassroomAnswerDraft>("PUT", "/classroom/published/" + encodeURIComponent(id) + "/draft", body, undefined, true),
+  submitCourseAnswer: (id: string, input: { revision_id: string; attempt_id: string; lesson_id: string; question_id: string; answer: string | number[] } & Partial<DraftSubmitStamp>) =>
     request<{ score: null | number }>("POST", "/classroom/published/" + id + "/attempts", input),
   learning: () => request<LearningSummary[]>("GET", "/learning"),
   deleteImpact: (kind: "projects" | "learning", id: string) => request<DeleteImpact>("GET", `/${kind}/${id}/delete-impact`),
@@ -223,7 +238,10 @@ export const api = {
   quizzes: () => request<QuizSummary[]>("GET", "/quizzes"),
   deleteQuiz: (id: string) => request<void>("DELETE", `/quizzes/${encodeURIComponent(id)}`),
   quiz: (id: string) => request<QuizPublic>("GET", `/quizzes/${id}`),
-  submitQuiz: (id: string, answers: (number | number[] | string)[]) => request<QuizResult>("POST", `/quizzes/${id}/submit`, { answers }),
+  quizDraft: (id: string, signal?: AbortSignal) => request<QuizAnswerDraft>("GET", "/quizzes/" + encodeURIComponent(id) + "/draft", undefined, signal),
+  storeQuizDraft: (id: string, body: QuizAnswerDraft) => request<QuizAnswerDraft>("PUT", "/quizzes/" + encodeURIComponent(id) + "/draft", body, undefined, true),
+  submitQuiz: (id: string, answers: QuizAnswer[], draft?: DraftSubmitStamp) =>
+    request<QuizResult>("POST", `/quizzes/${id}/submit`, { answers, ...draft }),
 
   notes: (type?: Note["type"]) => request<NoteSummary[]>("GET", `/notes${type ? `?type=${type}` : ""}`),
   deleteNote: (id: string) => request<void>("DELETE", `/notes/${encodeURIComponent(id)}`),

@@ -8,6 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { parseArgs } from "node:util";
+import { driveBuildDefines } from "../../app/scripts/drive-build.ts";
 const opts = parseArgs({ options: { archive:{type:"string"}, launcher:{type:"string"}, "launcher-only":{type:"boolean"}, "resources-only":{type:"boolean"}, "candidate-import-only":{type:"boolean"} } }).values;
 const root = import.meta.dirname, app = resolve(root,"../../app"), tauri = join(root,"src-tauri");
 const win=process.platform==="win32", version="24.22.3", triple=win?"x86_64-pc-windows-msvc":"x86_64-unknown-linux-gnu";
@@ -28,6 +29,10 @@ if(opts["candidate-import-only"]){
  console.log("Staged Candidate-only desktop import helper");process.exit(0);
 }
 if(opts["resources-only"]&&opts["launcher-only"]) throw Error("Choose only one staging mode");
+const driveDefines=driveBuildDefines();
+if(process.env.TESSERACT_REQUIRE_BUNDLED_DRIVE==="1" && driveDefines.__TESSERACT_BUILTIN_DRIVE_CONFIG__==="null") {
+ throw Error("Bundled Drive setup is required for this release build.");
+}
 const sha=async(path)=>{const h=createHash("sha256");for await(const s of createReadStream(path))h.update(s);return h.digest("hex");};
 if(!opts["launcher-only"]){
  const require=createRequire(join(app,"package.json")), esbuild=require("esbuild");
@@ -50,7 +55,7 @@ if(!opts["launcher-only"]){
  const web=join(app,"apps/web");
  run(node,[join(web,"scripts/vendor.mjs")],web);
  const viteRoot=dirname(require.resolve("vite/package.json"));run(node,[join(viteRoot,"bin/vite.js"),"build","--outDir",join(work,"web")],web);
- await esbuild.build({absWorkingDir:app,entryPoints:{server:"apps/server/src/main.ts","mcp-stdio":"apps/mcp/src/main.ts"},bundle:true,platform:"node",format:"esm",target:"node24",splitting:true,chunkNames:"chunk-[hash]",outdir:join(work,"backend"),outExtension:{".js":".mjs"},banner:{js:"import { createRequire as __tRequire } from 'node:module'; const require = __tRequire(import.meta.url);"},logLevel:"warning"});
+ await esbuild.build({absWorkingDir:app,entryPoints:{server:"apps/server/src/main.ts","mcp-stdio":"apps/mcp/src/main.ts"},bundle:true,platform:"node",format:"esm",target:"node24",splitting:true,chunkNames:"chunk-[hash]",outdir:join(work,"backend"),outExtension:{".js":".mjs"},banner:{js:"import { createRequire as __tRequire } from 'node:module'; const require = __tRequire(import.meta.url);"},define:driveDefines,logLevel:"warning"});
  await stat(join(work,"web/index.html"));
  await writeFile(join(work,"node","provenance.json"),JSON.stringify({version,archive,archiveSha256:expected,binarySha256:await sha(node)},null,2)+"\n");
  const removeStage = path => rm(path,{recursive:true,force:true,maxRetries:6,retryDelay:200});

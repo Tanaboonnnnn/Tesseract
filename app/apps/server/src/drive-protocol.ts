@@ -12,6 +12,7 @@ const BLOB = /^tesseract-blob-([a-f0-9]{64})$/;
 const HASH = /^[a-f0-9]{64}$/;
 export const sha256 = (b: Buffer|string) => createHash("sha256").update(b).digest("hex");
 
+type Transport = Pick<DriveProvider,"get"|"put">;
 type Listed = Awaited<ReturnType<DriveProvider["list"]>>[number];
 type Part = { key:string; size:number; chunks:string[] };
 type Index = {
@@ -95,12 +96,12 @@ export function assertAvailable(index:Index,parts:Part[]) {
     part.chunks.forEach((id,i)=>valid(index.blobs.get(id)?.size===Math.min(CHUNK,part.size-i*CHUNK)));
   }
 }
-async function readFile(client:DriveProvider,file:Listed) {
+async function readFile(client:Transport,file:Listed) {
   const bytes=await client.get(file.id,file.size);
   valid(bytes.byteLength===file.size && sha256(bytes)===file.sha256Checksum);
   return bytes;
 }
-export async function inspectRevision(client:DriveProvider,index:Index,id:string):Promise<Revision> {
+export async function inspectRevision(client:Transport,index:Index,id:string):Promise<Revision> {
   const entry=index.manifests.get(id); valid(entry);
   const bytes=await readFile(client,entry.file); valid(isUtf8(bytes));
   let raw;
@@ -112,7 +113,7 @@ export async function inspectRevision(client:DriveProvider,index:Index,id:string
   assertAvailable(index,parts);
   return {id,parent:entry.parent,createdAt,summary,parts,digest:sha256(JSON.stringify(parts))};
 }
-export async function readSnapshot(client:DriveProvider,index:Index,revision:Revision,local?:Description):Promise<DriveSnapshot> {
+export async function readSnapshot(client:Transport,index:Index,revision:Revision,local?:Description):Promise<DriveSnapshot> {
   assertAvailable(index,revision.parts);
   const parts:DriveSnapshot["parts"]=[];
   for(const part of revision.parts) {
@@ -122,7 +123,7 @@ export async function readSnapshot(client:DriveProvider,index:Index,revision:Rev
   }
   return {parts,summary:revision.summary};
 }
-export async function writeSnapshot(client:DriveProvider,folder:string,index:Index,parent:string|null,local:Description,
+export async function writeSnapshot(client:Transport,folder:string,index:Index,parent:string|null,local:Description,
     beforePublish?:()=>Promise<void>):Promise<Revision> {
   valid(parent===null ? index.heads.length===0 : index.heads.length===1 && index.heads[0]===parent);
   const createdAt=new Date().toISOString(), {parts,summary,digest}=local;

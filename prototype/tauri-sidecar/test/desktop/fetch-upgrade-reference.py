@@ -6,7 +6,10 @@ REFERENCE = {
     "windows": ("Tesseract-1.0.1-Windows-x64-Setup.exe", 27851474, "424767b2a2d920651855a378fd6eb9398721f2cfa330fcc7092c98805e4c8eee"),
     "ubuntu": ("Tesseract-1.0.1-Ubuntu-24.04-amd64.deb", 52030394, "7343b9b7e1ac9add1c8b0e67031c184b26a40a22c3cde8bb0581e247bf1d86b9"),
 }
-RC1_UBUNTU = ("Tesseract-1.0.2-rc.1-Ubuntu-24.04-amd64.deb", 52051176, "402efe9bca3e459dcea04d87a22a65fcb7ce02ad639158888b1bfadc391cb741")
+RC2 = {
+    "windows": ("Tesseract-1.0.2-rc.2-Windows-x64-Setup.exe", 27855174, "461a81569d1b1033016172d2c83f2d15a0c23051da0a656b7f22d73dd99f2a09"),
+    "ubuntu": ("Tesseract-1.0.2-rc.2-Ubuntu-24.04-amd64.deb", 52083558, "eed6d50e6dad585dba18e7288d2cf7030a267c1aaefb7a962561ac445de5a092"),
+}
 
 
 def fetch(dest, platform, version, reference):
@@ -26,16 +29,16 @@ def fetch(dest, platform, version, reference):
 
 
 if __name__ == "__main__":
-    assert sys.argv[1:] in (["windows"], ["ubuntu"], ["ubuntu", "--with-rc1"])
+    assert sys.argv[1:] in (["windows"], ["ubuntu"])
     assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-    assert os.environ.get("GITHUB_REF_NAME") == "feature/drive-sync-rc2"
+    assert os.environ.get("GITHUB_REF_NAME") == "fix/drive-stable"
     platform=sys.argv[1]
     assert (platform == "windows" and os.name == "nt") or (platform == "ubuntu" and sys.platform == "linux")
     dest=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)/"qa-release-reference"
     dest.mkdir(exist_ok=False)
     ref = fetch(dest, platform, "1.0.1", REFERENCE[platform])
-    if len(sys.argv) == 3:
-        fetch(dest, platform, "1.0.2-rc.1", RC1_UBUNTU)
+    rc2 = fetch(dest, platform, "1.0.2-rc.2", RC2[platform])
     with Path(os.environ["GITHUB_ENV"]).open("a",encoding="utf-8") as env:
         env.write("TESSERACT_UPGRADE_FROM="+str(ref)+"\n")
+        env.write("TESSERACT_UPGRADE_FROM_RC2="+str(rc2)+"\n")
         env.write("TESSERACT_UPGRADE_RECEIPT="+str(dest/(platform+"-upgrade.json"))+"\n")

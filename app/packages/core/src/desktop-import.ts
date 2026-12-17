@@ -8,6 +8,7 @@ import { DATA_FOLDERS, PENDING_LOG } from "./config.ts";
 import { parseFrontmatter, parseYaml, toYaml } from "./files.ts";
 import { inspectClassroom, ImportFailure, refuse, requireImport as check } from "./desktop-import-db.ts";
 import { ManagedLinks } from "./desktop-import-records.ts";
+import { STUDY_DRAFT_BYTES, studyDraftPattern } from "./study-draft-format.ts";
 export { ImportFailure };
 const MiB=1024*1024, maxEntries=20_000, perRecord=2*MiB, perAsset=32*MiB, perDB=256*MiB, totalLimit=512*MiB;
 const DB=".classroom/classroom.sqlite", PTR=".fieldbook-resume.json";
@@ -175,14 +176,19 @@ export function capture(root:string,spoolFile?:string,stage?:string,portable?:Po
     }
   };
   const parseRecord=(rel:string)=>{
-    const v=copy(rel,perRecord,true);let contents=v.buffer!;
+    const v=copy(rel,studyDraftPattern.test(rel)?STUDY_DRAFT_BYTES:perRecord,true);let contents=v.buffer!;
     try{
       const source=text(contents), markdown=rel.endsWith(".md")?parseFrontmatter(source):null;
-      const raw=markdown?markdown.data:parseYaml(source);
+      const raw=markdown?markdown.data:studyDraftPattern.test(rel)?JSON.parse(source):parseYaml(source);
       const parsed=workspaceRecordSchema(rel)!.parse(raw) as Record<string,unknown>;
       check(knownKeys(raw,parsed),"UNSUPPORTED_RECORD");links.add(rel,parsed);
       if(markdown)addReferences(markdown.body);
-      if(rel.startsWith("assessments/")&&parsed.raw!=null)assets.add(localAsset(String(parsed.raw)));
+      if(rel.startsWith("assessments/")&&parsed.raw!=null){
+        const ref=String(parsed.raw);
+        // A completed web quiz writes this exact managed reference. The quiz,
+        // if retained, is exported separately; never follow it as a path.
+        if(parsed.source!=="web-quiz"||ref!=="quizzes/"+parsed.id+".yaml")assets.add(localAsset(ref));
+      }
       if(rel.startsWith("schedule/")&&Array.isArray(parsed)&&(portable||parsed.some(e=>e.google_id!=null))){
         counts.clearedCalendarLinks=parsed.filter(e=>e.google_id!=null).length;
         contents=Buffer.from(toYaml(parsed.map(e=>({...e,google_id:null}))));

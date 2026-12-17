@@ -1,3 +1,5 @@
+import { assertDraftSubmission, type DraftSubmission } from "./study-draft-io.ts";
+import { quizDraftRevision } from "./study-draft-format.ts";
 import { ClassroomStore } from "./classroom.ts";
 /**
  * Store — the ONLY code that writes to the data folder (AGENTS.md rule 1).
@@ -923,10 +925,11 @@ export class Store {
    * Grade a quiz (one attempt only) and record it as a `web-quiz` assessment.
    * Assessment, topic updates and quiz status are written as one change.
    */
-  submitQuiz(id: string, answers: unknown): QuizResult {
+  submitQuiz(id: string, answers: unknown, draft?: DraftSubmission): QuizResult {
     return this.#writer.run(() => {
       const quiz = this.getQuiz(id);
       if (quiz.status === "done") throw new BrainError("CONFLICT", `Quiz "${id}" was already taken`);
+      if(draft)assertDraftSubmission(this.dataDir,{kind:"quiz",id,revision:quizDraftRevision(quiz)},draft);
       if (!Array.isArray(answers) || answers.length !== quiz.questions.length) {
         throw new BrainError("VALIDATION", `Expected ${quiz.questions.length} answers`);
       }

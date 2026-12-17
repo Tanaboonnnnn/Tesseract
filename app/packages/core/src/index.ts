@@ -10,6 +10,7 @@ export * from "./classroom.ts";
 
 export * from "./backup.ts";
 export { captureDriveSnapshot, captureDriveSnapshotSync, stageDriveSnapshot, type DriveSnapshot, type DriveSummary } from "./drive-snapshot.ts";
+export { ImportFailure as DriveWorkspaceError } from "./desktop-import-db.ts";
 export { applyDriveSnapshot, DriveChangeConflict, freshForDrive, resumeDriveApply } from "./drive-apply.ts";
 
 export * from "./course-package.ts";
@@ -21,3 +22,7 @@ export * from "./scene.ts";
 export { isoFormat } from "./iso.ts";
 
 export { StudioSchema, STUDIO_AUTHORING_EXAMPLE, type AuthoredStudio } from "./studio.ts";
+
+export { StudyDraftStore } from "./study-draft.ts";
+export { STUDY_DRAFT_BYTES, type ClassroomDraft, type QuizDraft } from "./study-draft-format.ts";
+export { type DraftSubmission } from "./study-draft-io.ts";

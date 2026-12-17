@@ -55,11 +55,23 @@ assert.match(path.basename(installer), /-setup\.exe$/i);
 const proof = JSON.parse(await fs.readFile(path.join(expectedOutput, isCandidate ? 'candidate-build.json' : 'preview-build.json'), 'utf8'));
 assert.deepEqual([proof.type, proof.product, proof.filename, proof.target, (isCandidate ? proof.defaultCandidatePort : proof.defaultPreviewPort)],
   [isCandidate ? 'unsigned-nsis-desktop-candidate' : 'unsigned-nsis-test-preview', product, path.basename(installer), 'x86_64-pc-windows-msvc', isCandidate ? 24320 : 14320]);
-if(isCandidate)assert.equal(proof.version,"1.0.2-rc.2");else assert.match(proof.version,/^0\.6\.8-desktop-preview\.\d+$/);
-const oldReleaseDigest="424767b2a2d920651855a378fd6eb9398721f2cfa330fcc7092c98805e4c8eee";
-const previous=isCandidate?await physicalPath(path.join(process.env.RUNNER_TEMP,"qa-release-reference","Tesseract-1.0.1-Windows-x64-Setup.exe")):null;
-if(isCandidate){assert.equal(process.env.GITHUB_REF_NAME,"feature/drive-sync-rc2");assert(equalPath(await physicalPath(process.env.TESSERACT_UPGRADE_FROM),previous));assert.equal((await fs.stat(previous)).size,27851474);assert.equal(createHash("sha256").update(await fs.readFile(previous)).digest("hex"),oldReleaseDigest);}
-let prereleaseRunning=false,releaseUpgrade;
+if(isCandidate)assert.equal(proof.version,"1.0.2");else assert.match(proof.version,/^0\.6\.8-desktop-preview\.\d+$/);
+const oldVersions = new Map();
+let previous, rc2, installedVersion, releaseUpgrade;
+if(isCandidate) {
+  assert.equal(process.env.GITHUB_REF_NAME, "fix/drive-stable");
+  for (const [version, bytes, digest, variable] of [
+    ["1.0.1", 27851474, "424767b2a2d920651855a378fd6eb9398721f2cfa330fcc7092c98805e4c8eee", "TESSERACT_UPGRADE_FROM"],
+    ["1.0.2-rc.2", 27855174, "461a81569d1b1033016172d2c83f2d15a0c23051da0a656b7f22d73dd99f2a09", "TESSERACT_UPGRADE_FROM_RC2"],
+  ]) {
+    const file = await physicalPath(path.join(process.env.RUNNER_TEMP,"qa-release-reference","Tesseract-"+version+"-Windows-x64-Setup.exe"));
+    assert(equalPath(await physicalPath(process.env[variable]), file));
+    assert.equal((await fs.stat(file)).size, bytes);
+    assert.equal(await hashes(file), digest);
+    oldVersions.set(file, {version, digest});
+    if(version==="1.0.1") previous=file; else rc2=file;
+  }
+}
 const shellName = isCandidate ? 'tesseract-desktop-candidate.exe' : 'tesseract-prototype.exe';
 const oldPort = 4320, previewPort = isCandidate ? 24320 : 14320, host = '127.0.0.1';
 const pwsh = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -336,8 +348,8 @@ async function verifyGuiBinary(file) {
   } finally { await fd.close(); }
 }
 
-async function install(binary=installer, upgrading=false) {
-  assert(binary===installer||(isCandidate&&binary===previous));
+async function install(binary=installer, transition=false) {
+  assert(binary===installer||(isCandidate&&oldVersions.has(binary)));
   await checkRoot();
   assert(!(await exists(app)) && !(await registry()).length && !(await exists(startLink)), 'Before install, expected absence');
   if (await exists(installation)) {
@@ -345,8 +357,9 @@ async function install(binary=installer, upgrading=false) {
     assert(!(await fs.readdir(installation)).length, 'Refusing a nonempty preview install target');
   }
   installAttempted = true;
+  assert.equal(await hashes(binary), binary===installer ? proof.setupSha256 : oldVersions.get(binary).digest);
   await runNSIS(binary, isCandidate ? ['/S'] : ['/S', '/D=' + installation], 'Silent per-user installer');
-  prereleaseRunning=isCandidate&&binary===installer;
+  installedVersion=binary===installer ? proof.version : oldVersions.get(binary).version;
   await checkRegistration();
   for (const file of [app, launcher, runtime, path.join(resources, 'node', 'provenance.json'),
     path.join(resources, 'backend', 'server.mjs'), path.join(resources, 'web', 'index.html')]) await ownedNative(file);
@@ -362,7 +375,7 @@ async function install(binary=installer, upgrading=false) {
     digest.update(bytes.length + ':').update(bytes);
   }
   const candidate = digest.digest('hex');
-  if(upgrading){assert(isCandidate&&binary===installer&&build&&build!==candidate,'Pinned old and new payload must actually differ');}else assert(!build || build === candidate, 'Reinstall used different app assets');
+  if(transition){assert(isCandidate&&build&&build!==candidate,'Pinned old and new payload must actually differ');}else assert(!build || build === candidate, 'Reinstall used different app assets');
   build = candidate;
   const menu = await readShortcut(startLink);
   await exactReference(menu.target, app, 'Unexpected Start shortcut target');
@@ -379,7 +392,7 @@ async function uninstall() {
   // private copy ourselves so the original installed executable can be deleted.
   const runner = path.join(root, 'owned uninstaller ' + randomUUID() + '.exe');
   await fs.copyFile(uninstaller, runner);
-  await runNSIS(runner, ['/S', ...(isCandidate ? ['/DELETEAPPDATA'] : []), '_?=' + installation], 'Silent isolated uninstall');
+  await runNSIS(runner, ['/S', '_?=' + installation], 'Silent isolated binary-only uninstall');
   await until('uninstaller removes registered preview and shortcuts', async () =>
     !(await registry()).length && !(await exists(startLink)) && !(await exists(desktopLink)) && !(await exists(app)));
   for (const file of [launcher, runtime, uninstaller]) assert(!(await exists(file)), 'Preview left installed package files');
@@ -484,7 +497,7 @@ async function start(menu, custom = false, setup = () => wizard('fresh')) {
     const result = await response.json();
     assert.deepEqual([result.app, result.ok, result.local], ['tesseract', true, true]);
     assert.equal(result.desktop.version, '0.6.8-rc.3', 'Unexpected backend compatibility version');
-    if(isCandidate) assert.equal(result.desktop.release,prereleaseRunning?'1.0.2-rc.2':'1.0.1','Wrong installed product, not just protocol');
+    if(isCandidate) assert.equal(result.desktop.release,installedVersion,'Wrong installed product, not just protocol');
     assert.equal(result.desktop.build, build, 'Installed web/backend identity mismatch');
     assert.match(result.desktop.workspace, /^[a-f0-9]{64}$/i);
     assert.match(result.desktop.launchId, /^[0-9a-f-]{36}$/i);
@@ -634,17 +647,49 @@ try {
     await quit();await assertInstalled(fx,data);
     await start(menu);await assertCandidateAPI(fx,data,build);await quit();
     await assertInstalled(fx,data);await reopenOriginal(fx,runtime,reference);
-    // Verified 1.0.1 binary-only uninstall, then prerelease install at the same identity. No migration, copy or profile deletion.
-    assert(!current && await closed(previewPort),'Old Candidate must be stopped before an upgrade');
-    const oldBuild=build,coldDB=path.join(data,'.classroom','classroom.sqlite'),oldDBHash=await hashes(coldDB);
+    // Use exact released binaries, no copying the workspace, no purge, no live account.
+    const coldDB=path.join(data,'.classroom','classroom.sqlite');
     const marker=path.join(profile,'test-only-retained-session-marker.txt'),markerBody='synthetic '+randomUUID();await fs.writeFile(marker,markerBody,{flag:'wx'});
-    const keep=async()=>{assert.equal(await hashes(coldDB),oldDBHash);assert.equal(await fs.readFile(marker,'utf8'),markerBody);};
-    await runNSIS(installer,['/S'],'Prerelease refuses direct replacement of exact stable 1.0.1',4);await keep();
-    await uninstall();await keep();menu=await install(installer,true);await keep();
-    await start(menu,false,()=>{throw Error('Old workspace was lost; setup must not run after binary replacement');});await assertCandidateAPI(fx,data,build);await installedStudio(build);await stdioStudio(launcher,resources,root);
-    await quit();await assertInstalled(fx,data);await assertSource(fx);
-    assert.equal(await fs.readFile(marker,'utf8'),markerBody);
-    releaseUpgrade={platform:'windows',from:'1.0.1',to:'1.0.2-rc.2',mode:'binary-only uninstall then same-state install',directOverwrite:'refused exit 4',installedNewModelPreview:true,installedStdioReopen:true,installedDriveDisconnected:true,retainedWorkspace:true,retainedProfile:true,oldSha256:oldReleaseDigest,oldBuild,newBuild:build,sha256,commit:process.env.GITHUB_SHA};
+    async function switchBuild(binary) {
+      assert(!current && await closed(previewPort),'Stop the old app before replacing binaries');
+      const disk = await hashes(coldDB);
+      const keep=async()=>{assert.equal(await hashes(coldDB),disk);assert.equal(await fs.readFile(marker,'utf8'),markerBody);};
+      await runNSIS(binary,['/S'],'Refuse direct replacement of installed Candidate',4);await keep();
+      await uninstall();await keep();menu=await install(binary,true);await keep();
+      await start(menu,false,()=>{throw Error('Retained workspace missing after binary replacement');});
+      await assertCandidateAPI(fx,data,build);
+    }
+    async function stopAndVerify() {
+      await quit();await assertInstalled(fx,data);await assertSource(fx);
+      assert.equal(await fs.readFile(marker,'utf8'),markerBody);
+    }
+    const baselines={};
+    const baseline1Build=build;
+    let qualifiedBuild;
+    for (const binary of [previous, rc2]) {
+      const {version,digest}=oldVersions.get(binary);
+      if(binary!==previous){await switchBuild(binary);await stopAndVerify();}
+      const oldBuild=build;
+      await switchBuild(installer);
+      if(!qualifiedBuild){
+        qualifiedBuild=build;
+        await installedStudio(build);await stdioStudio(launcher,resources,root);
+        await stopAndVerify();
+        const driveTest=fileURLToPath(new URL('./installed-drive-smoke.mjs', import.meta.url));
+        const {stdout}=await exec(runtime,[driveTest,resources,build],{windowsHide:true,timeout:240000,maxBuffer:64000});
+        console.log(stdout.trim());
+      } else {
+        await stopAndVerify();
+      }
+      assert.equal(build,qualifiedBuild);
+      await switchBuild(binary);
+      assert.equal(build,oldBuild,'Rollback must reopen the exact old binaries');
+      await stopAndVerify();
+      baselines[version]={sha256:digest,build:oldBuild,rollback:true};
+    }
+    assert.notEqual(baseline1Build,baselines['1.0.2-rc.2'].build);
+    await switchBuild(installer);assert.equal(build,qualifiedBuild);await stopAndVerify();
+    releaseUpgrade={platform:'windows',to:'1.0.2',mode:'binary-only uninstall then same-state install',directOverwrite:'refused exit 4',baselines,installedNewModelPreview:true,installedStdioReopen:true,installedDriveDisconnected:true,installedDrivePayloadSynthetic:true,retainedWorkspace:true,retainedProfile:true,newBuild:build,sha256,commit:process.env.GITHUB_SHA};
     // Preserve imported contents in this disposable hosted account while keeping
     // the original independent empty-workspace lifecycle test truly fresh.
     assert(equalPath(await physicalPath(candidateState),candidateState));
@@ -715,7 +760,7 @@ try {
     checks: ['Current-user and disposable install root', 'Exact Start Menu shortcut target launched without arguments', 'Empty PATH and verified bundled Node/assets',
       'Preview listener 14320 and independent legacy listener 4320 untouched', isCandidate ? 'No-args persistent Candidate workspace and runtime profile are separate from the installer' : 'No-args default workspace is isolated and empty', 'Native window quit and port release',
       'Synthetic legacy database and note untouched', 'Course draft survives uninstall and reinstall in separate workspace', 'Final uninstall removes preview binaries/links/registration'],
-    limits: 'Hosted Windows Server; unsigned preview; no existing legacy installer or live data; shortcut target executed directly to retain process ownership; rollback not tested; 1.0.1-to-prerelease replacement is proved only when an upgrade receipt exists.' }, null, 2));
+    limits: 'Hosted Windows Server; unsigned installer; only synthetic data. 1.0.1 and RC2 binary-only upgrade and rollback are proved only when an upgrade receipt exists.' }, null, 2));
 } catch (err) {
   primaryError = err;
   throw err;

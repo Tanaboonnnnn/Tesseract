@@ -1,28 +1,148 @@
-"""Pure receipt checks, not an installed-run substitute."""
-import runpy, unittest
+"""Fixture checks only. Passing this is not installed-package evidence."""
+import json
+import runpy
+import tempfile
+import unittest
 from pathlib import Path
-g = runpy.run_path(str(Path(__file__).with_name('verify-stable-gate.py')))
-check, locks = g['verify'], g['LOCKS']
-sha = 'a' * 40
-class StableGate(unittest.TestCase):
-    def receipt(self, platform):
-        old = next(p[3] for p in locks if p[0] == platform)
-        return dict(platform=platform, to='1.0.1', commit=sha, oldSha256=old, oldBuild='1'*64,
-                    newBuild='2'*64, sha256='3'*64, retainedWorkspace=True, retainedProfile=True,
-                    installedNewModelPreview=True, installedStdioReopen=True,
-                    mode='same-package apt upgrade no purge' if platform=='ubuntu' else 'binary-only uninstall then same-state install',
-                    directOverwrite='refused exit 4', **{'from':'0.6.8-desktop-candidate.1'})
-    def test_each_os(self):
-        for p in ('windows', 'ubuntu'):
-            j=self.receipt(p); check(j, p, j['oldSha256'], sha, j['sha256'])
-    def test_no_skips_substitutions_or_partial_runs(self):
-        for field,new in (('installedStdioReopen',False),('installedNewModelPreview',False),('retainedWorkspace',False),
-                          ('oldBuild','2'*64),('commit','0'*40),('oldSha256','0'*64),('sha256','0'*64),
-                          ('to','1.0.0'),('directOverwrite','allowed'),('mode','purged')):
-            with self.subTest(field=field):
-                j=self.receipt('windows'); old=j['oldSha256']; j[field]=new
-                with self.assertRaises(AssertionError): check(j,'windows',old,sha,'3'*64)
-    def test_missing_receipt_field(self):
-        j=self.receipt('ubuntu');del j['installedStdioReopen']
-        with self.assertRaises(KeyError): check(j,'ubuntu',j['oldSha256'],sha,j['sha256'])
-if __name__=='__main__': unittest.main()
+
+G = runpy.run_path(str(Path(__file__).with_name("verify-stable-gate.py")))
+SHA = "a" * 40
+
+
+class GateTest(unittest.TestCase):
+    def test_both_baselines_and_the_installed_drive_smoke_are_required(self):
+        self.assertEqual(G["BRANCH"], "fix/drive-stable")
+        self.assertEqual(G["VERSION"], "1.0.2")
+        self.assertEqual(G["OLD_VERSIONS"], ("1.0.1", "1.0.2-rc.2"))
+        self.assertIn("installedDrivePayloadSynthetic", G["PROOFS"])
+        self.assertIn("installedDriveDisconnected", G["PROOFS"])
+
+    def fixture(self, root):
+        tested = root / "tested"
+        for platform, (source, _release, sums, old) in G["FILES"].items():
+            folder = tested / platform
+            folder.mkdir(parents=True)
+            binary = folder / source
+            binary.write_bytes((platform + " installer test bytes\n").encode())
+            digest = G["sha256"](binary)
+            (folder / sums).write_text(digest + "  " + source + "\n", encoding="ascii")
+            receipt = {"platform": platform, "to": "1.0.2", "commit": SHA,
+                       "baselines": {version: {"sha256": sha, "build": str(i + 1)*64, "rollback": True}
+                                     for i, (version, sha) in enumerate(zip(G["OLD_VERSIONS"], old, strict=True))},
+                       "sha256": digest, "newBuild": "3"*64,
+                       **{key: True for key in G["PROOFS"]}}
+            if platform == "windows":
+                receipt.update(mode="binary-only uninstall then same-state install", directOverwrite="refused exit 4")
+            else:
+                receipt.update(mode="same-package apt upgrade no purge", debVersion="1.0.2")
+            (folder / (platform + "-upgrade.json")).write_text(json.dumps(receipt), encoding="utf8")
+        return tested
+
+    def test_artifact_jobs_cannot_drop_the_first_attempt_or_repository_guards(self):
+        workflow_path = Path(__file__).resolve().parents[4] / ".github/workflows/tesseract-prototype-ci.yml"
+        workflow = workflow_path.read_text(encoding="utf-8")
+        repo = "github.repository_id == '1471748703'"
+        attempt = "github.run_attempt == 1"
+        ref = "github.ref_name == 'fix/drive-stable'"
+        def extract(text):
+            lines = text.splitlines()
+            found = {}
+            job = None
+            for line in lines[lines.index("jobs:") + 1:]:
+                if len(line) > 2 and line.startswith("  ") and line[2] != " " and line.endswith(":"):
+                    job = line[2:-1]
+                if job and line.startswith("    if: "):
+                    found[job] = line.removeprefix("    if: ")
+            return found
+
+        guards = {
+            "verify": f"{repo} && {ref} && {attempt}",
+            "ubuntu-candidate-runtime": f"!cancelled() && {repo} && {ref} && {attempt} && (needs.verify.result == 'success' || needs.verify.result == 'failure')",
+            "studio-portability": f"{repo} && {ref} && {attempt}",
+            "stable-native-gate": f"always() && {repo} && {ref} && {attempt}",
+        }
+
+        def guarded(text):
+            return extract(text) == {job: chr(36) + "{{ " + condition + " }}" for job, condition in guards.items()}
+
+        self.assertTrue(guarded(workflow), "Every artifact job must deny forks and reruns")
+        self.assertIn("permissions:\n  contents: read\n", workflow)
+        self.assertNotRegex(workflow, r"\bsecrets\.|contents: write|pull_request_target|gh release")
+        self.assertIn("TESSERACT_PUBLIC_DRIVE_CONFIG: ''", workflow)
+        ubuntu = guards["ubuntu-candidate-runtime"]
+        for drop in (repo, attempt, ref):
+            bad = workflow.replace(ubuntu, ubuntu.replace(drop + " && ", "", 1), 1)
+            self.assertFalse(guarded(bad), "The Ubuntu installer must not run outside the exact first attempt")
+
+    def test_exact_asset_triplet_and_two_non_release_receipts(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            tested = self.fixture(root)
+            out = root / "out"
+            G["assemble"](tested, out, SHA)
+            deploy = [parts[1] for parts in G["FILES"].values()]
+            self.assertEqual(set(p.name for p in out.iterdir()),
+                             set(deploy + ["SHA256SUMS.txt", "windows-upgrade.json", "ubuntu-upgrade.json"]))
+            sums = (out / "SHA256SUMS.txt").read_text(encoding="ascii")
+            self.assertEqual(sums, "".join(G["sha256"](out/name) + "  " + name + "\n" for name in deploy))
+
+    def test_wrong_or_missing_receipts_cannot_produce_output(self):
+        cases = [("windows", "directOverwrite", "allowed"),
+                 ("windows", "commit", "b"*40), ("windows", "to", "1.0.2-rc.2"),
+                 ("windows", "baselines", {}), ("ubuntu", "debVersion", "1.0.2~rc.2"),
+                 ("ubuntu", "sha256", "0"*64), ("ubuntu", "newBuild", "1"*64),
+                 ("ubuntu", "retainedProfile", 1), ("ubuntu", "liveProvider", True),
+                 ("windows", "installedDrivePayloadSynthetic", False),
+                 ("ubuntu", "installedStdioReopen", None),
+                 ("windows", "installedDriveDisconnected", False),
+                 ("ubuntu", "installedDriveDisconnected", None)]
+        for platform, key, modified in cases:
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                tested = self.fixture(root)
+                receipt = tested / platform / (platform + "-upgrade.json")
+                parsed = json.loads(receipt.read_text(encoding="utf8"))
+                if modified is None: del parsed[key]
+                else: parsed[key] = modified
+                receipt.write_text(json.dumps(parsed), encoding="utf8")
+                out = root / "out"
+                with self.assertRaises((AssertionError, KeyError)):
+                    G["assemble"](tested, out, SHA)
+                self.assertFalse(out.exists())
+
+    def test_missing_rollback_or_duplicate_payload_cannot_pass(self):
+        for update in ({"rollback": False}, {"rollback": 1}, {"build": "1"*64}, {"sha256": "0"*64}):
+            with self.subTest(update=update), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                tested = self.fixture(root)
+                receipt = tested / "windows/windows-upgrade.json"
+                parsed = json.loads(receipt.read_text(encoding="utf8"))
+                parsed["baselines"]["1.0.2-rc.2"].update(update)
+                receipt.write_text(json.dumps(parsed), encoding="utf8")
+                with self.assertRaises(AssertionError):
+                    G["assemble"](tested, root / "out", SHA)
+                self.assertFalse((root / "out").exists())
+
+    def test_tampered_package_and_untracked_files_are_not_accepted(self):
+        for tamper in ("binary", "extra", "symlink", "manifest"):
+            with self.subTest(tamper=tamper), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                tested = self.fixture(root)
+                ubuntu = tested / "ubuntu"
+                name, _, sums, _ = G["FILES"]["ubuntu"]
+                if tamper == "binary":
+                    (ubuntu / name).write_bytes(b"wrong installer")
+                elif tamper == "extra":
+                    (ubuntu / "untracked.deb").touch()
+                elif tamper == "manifest":
+                    (ubuntu / sums).write_text("0"*64 + "  " + name + "\n")
+                else:
+                    original = ubuntu / name
+                    original.rename(root / name)
+                    original.symlink_to(root / name)
+                with self.assertRaises(AssertionError):
+                    G["assemble"](tested, root / "out", SHA)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,6 +8,8 @@ import { BrainError } from "./errors.ts";
 import { VisualSchema } from "./visuals.ts";
 import { validateIso } from "./iso.ts";
 import { hasExplainerMotion } from "./scene-model.ts";
+import { assertDraftSubmission, type DraftSubmission } from "./study-draft-io.ts";
+import { WorkspaceWriter } from "./workspace-write.ts";
 
 const id = z.string().max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
 const text = (max = 500) => z.string().trim().min(1).max(max);
@@ -259,7 +261,8 @@ export type ClassroomTrashItem = { kind: "course" | "draft"; id: string; title: 
 
 export class ClassroomStore {
   private readonly path: string;
-  constructor(dataDir: string) { this.path = join(dataDir, ".classroom", "classroom.sqlite"); }
+  private readonly dataDir: string;
+  constructor(dataDir: string) { this.dataDir=dataDir;this.path = join(dataDir, ".classroom", "classroom.sqlite"); }
 
   private use<T>(write: boolean, empty: T, fn: (db: DatabaseSync) => T): T {
     if (!write && !existsSync(this.path)) return empty;
@@ -459,7 +462,11 @@ export class ClassroomStore {
   publish(revisionId: string) { return this.makeCurrent(revisionId, false); }
   restore(revisionId: string) { return this.makeCurrent(revisionId, true); }
 
-  recordAttempt(input: { attempt_id: string; revision_id: string; lesson_id: string; question_id: string; answer: string | number[] }) {
+  recordAttempt(input: { attempt_id: string; revision_id: string; lesson_id: string; question_id: string; answer: string | number[] }, draft?:DraftSubmission):{score:number|null} {
+    const commit=()=>this.#recordAttempt(input,draft);
+    return draft?new WorkspaceWriter(this.dataDir).run(commit):commit();
+  }
+  #recordAttempt(input: { attempt_id: string; revision_id: string; lesson_id: string; question_id: string; answer: string | number[] }, draft?:DraftSubmission) {
     const rev = this.getRevision(input.revision_id);
     const q = rev?.bundle.lessons.find((l) => l.id === input.lesson_id)?.questions.find((x) => x.id === input.question_id);
     if (!q) throw new BrainError("NOT_FOUND", "Unknown question");
@@ -477,6 +484,26 @@ export class ClassroomStore {
       score = Number(picked.length === q.correct.length && q.correct.every((x) => picked.includes(x)));
     }
     return this.use(true, { score }, (db) => {
+      if(draft){
+        const live=db.prepare(`SELECT r.course_id,r.sequence FROM published p JOIN revisions r USING(revision_id)
+          WHERE r.revision_id=? AND ${liveCourse("r.course_id")}`).get(input.revision_id);
+        if(!live||draft.draftRevision!==input.revision_id)throw new BrainError("CONFLICT","This lesson version is no longer current. Reopen it first.");
+        // If a network retry uses the same receipt for exactly the same answer,
+        // return the original grade; do not require a still-current draft token.
+        const receipt=db.prepare("SELECT revision_id,lesson_id,question_id,answer,score FROM attempts WHERE attempt_id=?").get(input.attempt_id);
+        if(receipt){
+          if(receipt.revision_id!==input.revision_id||receipt.lesson_id!==input.lesson_id||
+              receipt.question_id!==input.question_id||receipt.answer!==answer)
+            throw new BrainError("CONFLICT","Attempt ID belongs to another answer");
+          return {score:receipt.score===null?null:Number(receipt.score)};
+        }
+        assertDraftSubmission(this.dataDir,{kind:"classroom",id:String(live.course_id),revision:input.revision_id,lesson:input.lesson_id},draft);
+        const answered=db.prepare(`SELECT 1 FROM attempts a JOIN revisions r USING(revision_id)
+          JOIN history h USING(revision_id) WHERE r.course_id=? AND r.sequence<=?
+          AND a.lesson_id=? AND a.question_id=? AND a.question_hash=? LIMIT 1`)
+          .get(String(live.course_id),live.sequence!,input.lesson_id,input.question_id,classroomQuestionHash(q));
+        if(answered)throw new BrainError("CONFLICT","This question has already been submitted. Refresh to see your result.");
+      }
       if (!db.prepare(`SELECT 1 FROM history h JOIN revisions r ON r.revision_id = h.revision_id WHERE h.revision_id = ? AND ${liveCourse("r.course_id")}`).get(input.revision_id))
         throw new BrainError("RULE", "Only published revisions accept attempts");
       const existing = db.prepare("SELECT revision_id, lesson_id, question_id, answer FROM attempts WHERE attempt_id = ?").get(input.attempt_id);

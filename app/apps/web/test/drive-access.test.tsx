@@ -33,6 +33,8 @@ describe("Google Drive in Settings", () => {
     const setup = render({ ...inactive, configured: false, clientFile: "/profile/google-drive-client.json" });
     expect(setup).toContain("/profile/google-drive-client.json");
     expect(setup).not.toContain("Connect Google Drive");
+    expect(setup).toContain("work locally");
+    expect(setup).not.toContain("This preview needs");
     expect(render(inactive)).toContain("Connect Google Drive");
     expect(setup).not.toContain("Reset device link");
     expect(render({ ...inactive, configured: false, phase: "error", error: { code: "setup", message: "" } })).toContain("Reset device link");
@@ -41,14 +43,17 @@ describe("Google Drive in Settings", () => {
     expect(auth).toContain("Cancel sign-in");
     expect(auth).not.toContain("Connect Google Drive");
   });
-  it("offers authorized, pasted and new folders without silently syncing on selection", () => {
+  it("makes Google and create choices visible and explains access without encouraging public sharing", () => {
     const html = render({ phase: "choose-folder", folder: null, lastSync: null });
     expect(html).toContain("Study &amp; write");
-    expect(html).toContain("Paste a folder link or ID");
+    expect(html).toContain("Use an authorized folder link");
+    expect(html).toContain("A link does not give Tesseract access");
+    expect(html).toContain("General access: Restricted");
     expect(html).toContain("Create a new folder");
     expect(html).toContain("Choose folder");
     expect(html).toContain("Choose from Google Drive");
-    expect(html).toContain("next launch");
+    expect(html).toContain("checks an existing folder without uploading");
+    expect(html).toContain("one verified copy automatically");
   });
   it("names the account, folder, launch behavior, previous success, and manual action", () => {
     const html = render();
@@ -69,6 +74,57 @@ describe("Google Drive in Settings", () => {
     expect(html).toContain(base.lastSync);
     expect(html).not.toContain("Change folder");
     expect(render()).not.toContain("Reconnect Google Drive");
+  });
+  it("distinguishes a linked folder, a background check, and a completed sync", () => {
+    const linked = render({ phase: "idle", lastSync: null, initialUploadPending: true });
+    expect(linked).toContain("No study data has been uploaded");
+    expect(linked).toContain("Select Sync now to make the first copy");
+    expect(linked).not.toContain("Last sync:");
+    const checking = render({ phase: "syncing", lastSync: null, checkingFolder: true, busy: true });
+    expect(checking).toContain("Checking the selected folder without uploading");
+    expect(checking).not.toContain("Syncing…");
+    expect(checking).not.toContain("Last sync:");
+    const failed = render({ phase: "error", error: { code: "local", message: "" } });
+    expect(failed).toContain("Last successful sync:");
+    expect(render()).toContain("Last sync:");
+  });
+  it("allows another folder choice when Picker fails without treating it as an expired account", () => {
+    const html = render({ phase: "error", folder: null, error: { code: "picker", message: "provider string" } });
+    expect(html).toContain("Choose from Google Drive");
+    expect(html).toContain("Create a new folder");
+    expect(html).not.toContain("Reconnect Google Drive");
+    expect(html).not.toContain("provider string");
+  });
+  it("does not infer a bad disk or permissions from the generic local error", () => {
+    const html = render({ phase: "error", error: { code: "local", message: "provider string" } });
+    expect(html).toContain("The local sync step did not finish");
+    expect(html).toContain("local");
+    expect(html).not.toContain("workspace permissions and free space");
+    expect(html).not.toContain("provider string");
+  });
+  it.each([
+    ["local-permission", "access to the workspace"],
+    ["local-space", "space on this computer"],
+    ["local-busy", "close the other program"],
+    ["local-invalid", "workspace data format"],
+    ["local-limit", "sync limit"],
+    ["local-asset", "local attachment"],
+    ["local-reference", "broken reference"],
+    ["local-visual", "lesson visuals"],
+    ["local-classroom", "keep the original workspace and its database"],
+    ["local-path", "workspace path is unsupported"],
+    ["internal", "app error"],
+  ])("shows a specific safe hint and a support code for %s", (code, hint) => {
+    const html = render({ phase: "error", error: { code, message: "provider string" } });
+    expect(html.toLowerCase()).toContain(hint);
+    expect(html).toContain("<code>" + code + "</code>");
+    expect(html).not.toContain("provider string");
+  });
+  it("does not render unrecognized provider codes as support metadata", () => {
+    const html = render({ phase: "error", error: { code: "sensitive-provider-id", message: "provider string" } });
+    expect(html).toContain("<code>unavailable</code>");
+    expect(html).not.toContain("sensitive-provider-id");
+    expect(html).not.toContain("provider string");
   });
   it("keeps recovery and disconnect available but prevents switching destinations on an interrupted restore", () => {
     const interrupted = { restorePending: true, incoming: [incoming], recovery: "/backups/study" };
@@ -140,6 +196,24 @@ describe("Drive browser boundary", () => {
     for (const value of [picker.href + "&allow_multiple=true", picker.href + "&access_token=unsafe", picker.href.replace("apps.folder", "apps.document")]) {
       expect(driveAuthUrl(value, "pick")).toBeNull();
     }
+  });
+  it("only opens the exact one-time browser chooser URL in picker mode", () => {
+    const capability = "Q".repeat(43);
+    const chooser = "http://127.0.0.1:52143/drive-picker#" + capability;
+    expect(driveAuthUrl(chooser, "pick")).toBe(chooser);
+    expect(driveAuthUrl(chooser, "connect")).toBeNull();
+    expect(driveAuthUrl(chooser, "pick", new URL(chooser).origin)).toBeNull();
+    expect(driveAuthUrl(chooser, "pick", "http://127.0.0.1:4320")).toBe(chooser);
+    for (const bad of [
+      chooser.replace("127.0.0.1", "localhost"), chooser.replace("127.0.0.1", "[::1]"),
+      chooser.replace("http:", "https:"), chooser.replace("52143", "0"),
+      chooser.replace("52143", "80"), chooser.replace(":52143", ""),
+      chooser.replace("52143", "1023"), chooser.replace("52143", "65536"),
+      chooser.replace("127.0.0.1", "user@127.0.0.1"), chooser.replace(/\/drive-picker#/, "/drive-picker?#"),
+      chooser.replace(/\/drive-picker#/, "/drive-picker?token=leak#"),
+      chooser.replace("drive-picker", "drive-picker/"),
+      chooser + "Q", chooser + "%20", chooser.slice(0, -1),
+    ]) expect(driveAuthUrl(bad, "pick")).toBeNull();
   });
   it("sends only folder IDs, not arbitrary URL contents", () => {
     expect(driveFolderId("  abc-12_3  ")).toBe("abc-12_3");

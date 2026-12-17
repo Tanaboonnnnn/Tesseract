@@ -6,13 +6,15 @@ export async function assertDriveDisconnected(origin) {
   assert.equal(response.status, 200, "Installed Drive status API missing");
   const status = await response.json();
   // Fail closed: raw credentials, tokens and arbitrary nested diagnostics must not be returned or logged.
-  const expected = {available: true, configured: false, account: null, folder: null, busy: false,
-    phase: "disconnected", lastSync: null, error: null, incoming: [], recovery: null, canUse: false};
-  const fields = new Set([...Object.keys(expected), "pendingAuth", "clientFile", "restorePending"]);
+  const expected = {available: true, account: null, folder: null, busy: false,
+    phase: "disconnected", lastSync: null, error: null, incoming: [], recovery: null, canUse: false, transfers: null};
+  const fields = new Set([...Object.keys(expected), "configured", "pendingAuth", "clientFile", "restorePending", "pickerMode"]);
   assert(Object.keys(status).every(k => fields.has(k)), "Unexpected disconnected Drive status field");
   for (const [key, value] of Object.entries(expected)) {
     assert(JSON.stringify(status[key]) === JSON.stringify(value), "Unexpected disconnected Drive status: " + key);
   }
+  assert.equal(typeof status.configured, "boolean", "Missing Drive setup status");
+  assert.equal(status.configured, process.env.TESSERACT_EXPECT_BUNDLED_DRIVE === "1", "Unexpected OAuth-client source in test build");
   if ("pendingAuth" in status) assert(status.pendingAuth === false, "Unexpected Drive sign-in");
   if ("restorePending" in status) assert(status.restorePending === false, "Fresh desktop must not have an interrupted restore");
   if ("clientFile" in status) assert(typeof status.clientFile === "string" && status.clientFile.endsWith("google-drive-client.json"));

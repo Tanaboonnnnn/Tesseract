@@ -15,7 +15,7 @@ assert(/(?:^|\n)ID="?ubuntu"?(?:\n|$)/.test(osRelease) && /(?:^|\n)VERSION_ID="?
 const root = fileURLToPath(new URL('.', import.meta.url));
 const app = path.join(root, 'src-tauri');
 const configName = 'tauri.candidate-linux.conf.json';
-const debVersion = '1.0.2~rc.2';
+const debVersion = '1.0.2';
 const config = JSON.parse(await fs.readFile(path.join(app, configName), 'utf8'));
 const cli = '@tauri-apps/cli@2.13.0';
 const triple = 'x86_64-unknown-linux-gnu';
@@ -25,7 +25,7 @@ const releaseTarget = path.join(app, 'target', 'candidate-linux');
 const bundle = path.join(releaseTarget, triple, 'release', 'bundle', 'deb');
 assert.equal(config.identifier, 'dev.tesseract.desktop-candidate');
 assert.equal(config.mainBinaryName, debName);
-assert.equal(config.version, "1.0.2-rc.2", "Tauri package version does not match the prerelease");
+assert.equal(config.version, debVersion, "Unexpected Tauri package version");
 assert.deepEqual(config.bundle.targets, ['deb']);
 assert.equal(config.bundle.createUpdaterArtifacts, false);
 assert.deepEqual(config.bundle.externalBin, [], 'Do not install a generic global sidecar');
@@ -80,8 +80,10 @@ const built = (await fs.readdir(bundle)).filter(f => f.endsWith('.deb'));
 assert.deepEqual(built, [config.productName + '_' + config.version + '_amd64.deb'], 'Unexpected Debian build output');
 const raw = path.join(bundle, built[0]);
 const artifact = path.join(bundle, fileName);
-// Keep Tauri/app SemVer but order the Debian package below eventual 1.0.2.
-run('python3', ['-I', path.join(root, 'normalize-prerelease-deb.py'), raw, artifact]);
+// Stable uses the native Debian version. Preserve Tauri's exact package bytes.
+await fs.copyFile(raw, artifact, fs.constants.COPYFILE_EXCL);
+assert.equal(await sha256(raw), await sha256(artifact), "Staged Debian package differs from raw output");
+for (const old of ['1.0.1', '1.0.2~rc.2']) run('dpkg', ['--compare-versions', old, 'lt', debVersion]);
 const controlField = field => run('dpkg-deb', ['--field', artifact, field], { encoding: 'utf8' }).trim();
 assert.deepEqual([controlField('Package'), controlField('Architecture'), controlField('Version')],
   [debName, 'amd64', debVersion], 'Wrong Debian package identity');

@@ -7,6 +7,7 @@ import { DATA_FOLDERS, PENDING_LOG } from "./config.ts";
 import { parseFrontmatter, parseYaml } from "./files.ts";
 import { AdjustmentListSchema, AssessmentSchema, EventListSchema, GoalSchema, LearningSchema, NoteSchema, ProjectMapSchema, ProjectSchema, QuizSchema, TaskListSchema, TaxonomySchema, TopicListSchema } from "./schemas.ts";
 import { VisualSchema } from "./visuals.ts";
+import { StudyDraftSchema, studyDraftPath, studyDraftPattern } from "./study-draft-format.ts";
 
 const LIMIT = 32 * 1024 * 1024;
 const FILE_LIMIT = 10_000;
@@ -14,6 +15,7 @@ const WORKSPACE_FOLDERS = [...DATA_FOLDERS.filter((f) => !f.startsWith(".") && f
 const PORTABLE = /^(?!.*(?:^|\/)(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|\/|$))[a-z0-9.-]+(?:\/[a-z0-9.-]+)*$/;
 const slug = "[a-z0-9]+(?:-[a-z0-9]+)*";
 const MANAGED: [RegExp, z.ZodType][] = [
+  [studyDraftPattern, StudyDraftSchema],
   [new RegExp(`^goals/${slug}\\.md$`), GoalSchema],
   [new RegExp(`^projects/${slug}/project\\.md$`), ProjectSchema],
   [new RegExp(`^projects/${slug}/tasks\\.yaml$`), TaskListSchema],
@@ -48,7 +50,9 @@ function validate(files: Entry[]) {
     if (!schema || seen.has(path)) throw new Error("Backup contains a duplicate or unsupported workspace path");
     seen.add(path);
     try {
-      schema.parse(path.endsWith(".md") ? parseFrontmatter(content).data : parseYaml(content));
+      if(studyDraftPattern.test(path)){
+        if(studyDraftPath(StudyDraftSchema.parse(JSON.parse(content)))!==path)throw new Error("Invalid study draft key");
+      }else schema.parse(path.endsWith(".md") ? parseFrontmatter(content).data : parseYaml(content));
     } catch {
       throw new Error(`Backup contains an invalid workspace record: ${path}`);
     }

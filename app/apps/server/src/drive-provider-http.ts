@@ -1,9 +1,11 @@
 /** Host-only transport. Never surface remote response text, URLs, request bodies or native errors. */
-export type DriveErrorCode = "setup" | "auth" | "offline" | "folder" | "quota" | "corrupt" | "unavailable";
+export type DriveErrorCode = "setup" | "auth" | "auth-cancelled" | "picker" | "offline" | "folder" | "quota" | "corrupt" | "unavailable";
 
 const guidance: Record<DriveErrorCode, string> = {
   setup: "Check the dedicated Google Drive desktop client file and enable the Drive API for its project.",
   auth: "Reconnect the same Google account in Settings, then try again.",
+  "auth-cancelled": "Google sign-in was cancelled or timed out. Use Connect again when ready.",
+  picker: "Google Drive folder selection did not finish. Try again, create a private folder, or reuse one Tesseract can access.",
   offline: "Google Drive could not be reached. Check the connection and try Sync now.",
   folder: "Select a private writable My Drive folder already authorized for this app, or create one.",
   quota: "Check available Google Drive storage and try again later.",

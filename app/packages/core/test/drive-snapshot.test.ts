@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { CLASSROOM_SQL_SCHEMA, captureDriveSnapshot, stageDriveSnapshot, type DriveSnapshot } from "../src/index.ts";
+import { ClassroomStore, CLASSROOM_SQL_SCHEMA, Store, captureDriveSnapshot, stageDriveSnapshot, type DriveSnapshot } from "../src/index.ts";
 
 const golden = fs.readFileSync(new URL("../../../../prototype/tauri-sidecar/test/migration/rc3-classroom.sql", import.meta.url), "utf8");
 const demo = new URL("../../../fixtures/sample-data/", import.meta.url);
@@ -88,6 +88,77 @@ describe("portable Drive workspace", () => {
     expect(one.summary.notes).toBe(1);
     expect(await captureDriveSnapshot((await stageDriveSnapshot(empty, one)).path)).toEqual(one);
   });
+  const quizId = "2026-11-23-kubernetes-deployments";
+  const quizPath = "quizzes/" + quizId + ".yaml";
+  const quizAssessment = "assessments/" + quizId + ".md";
+
+  it("round-trips a locally graded quiz without interpreting its managed raw pointer as an attachment", async () => {
+    const store = new Store({dataDir:root,agent:"test"});
+    const result = store.submitQuiz(quizId, [1, 1, 0, 0]);
+    expect(result.assessment.raw).toBe(quizPath);
+    const snapshot = await captureDriveSnapshot(root);
+    expect(snapshot.summary.attachments).toBe(0);
+    const copy = await stageDriveSnapshot(root,snapshot);
+    expect(read(quizPath,copy.path)).toEqual(read(quizPath));
+    expect(read(quizAssessment,copy.path)).toEqual(read(quizAssessment));
+    expect(new Store({dataDir:copy.path,agent:"test"}).getAssessment(quizId).score).toBe(result.score);
+  });
+
+  it("preserves assessment evidence when the user deletes the quiz itself", async () => {
+    const store = new Store({dataDir:root,agent:"test"});
+    const result = store.submitQuiz(quizId, [1, 1, 0, 0]);
+    store.deleteQuiz(quizId);
+    const snapshot = await captureDriveSnapshot(root);
+    expect(part(snapshot,quizPath)).toBeUndefined();
+    const copy = await stageDriveSnapshot(root,snapshot);
+    expect(read(quizAssessment,copy.path)).toEqual(read(quizAssessment));
+    expect(new Store({dataDir:copy.path,agent:"test"}).getAssessment(quizId)).toEqual(result.assessment);
+  });
+
+  it("preserves finished quizzes and their assessment after deleting a legacy course", async () => {
+    const store = new Store({dataDir:root,agent:"test"});
+    store.submitQuiz(quizId, [1, 1, 0, 0]);
+    store.deleteEntity("learning","kubernetes");
+    const snapshot = await captureDriveSnapshot(root);
+    const copy = await stageDriveSnapshot(root,snapshot);
+    expect(read(quizPath,copy.path)).toEqual(read(quizPath));
+    expect(read(quizAssessment,copy.path)).toEqual(read(quizAssessment));
+    expect(read(assessment,copy.path)).toEqual(read(assessment));
+    expect(fs.existsSync(path.join(copy.path,"learning/kubernetes"))).toBe(false);
+  });
+
+  it("preserves historical skill evidence without requiring the deleted note to exist", async () => {
+    const store = new Store({dataDir:root,agent:"test"});
+    store.adjustSkill({skill:"kubernetes-ops",delta:1,evidence:["notes/why-typescript-monorepo"],reason:"Synthetic supported note"});
+    store.deleteNote("why-typescript-monorepo");
+    const snapshot = await captureDriveSnapshot(root);
+    const copy = await stageDriveSnapshot(root,snapshot);
+    expect(read("skills/adjustments.yaml",copy.path)).toEqual(read("skills/adjustments.yaml"));
+    expect(fs.existsSync(path.join(copy.path,note))).toBe(false);
+  });
+
+  it.each([false,true])("keeps a project task linked to a Classroom lesson (trashed=%s)", async (trashed) => {
+    withClassroom();
+    const store = new Store({dataDir:root,agent:"test"});
+    const topic_refs = ["learning/net-demo#routing"];
+    store.addTask("weather-app",{title:"Study routing",topic_refs});
+    if(trashed) new ClassroomStore(root).setCourseTrashed("net-demo",true);
+    const snapshot = await captureDriveSnapshot(root);
+    const copy = await stageDriveSnapshot(root,snapshot);
+    const copied = new Store({dataDir:copy.path,agent:"test"});
+    expect(copied.getProject("weather-app").tasks.some(t=>t.topic_refs.includes(topic_refs[0]!))).toBe(true);
+  });
+
+  it("does not treat a different quiz path or unrelated raw path as the canonical quiz reference", async () => {
+    const store = new Store({dataDir:root,agent:"test"});
+    store.submitQuiz(quizId, [1, 1, 0, 0]);
+    const valid = read(quizAssessment).toString();
+    for(const unsafe of ["quizzes/some-other-quiz.yaml","quizzes/../private.txt","C:/Users/synthetic/credentials.json"]) {
+      put(quizAssessment,valid.replace(quizPath,unsafe));
+      await expect(captureDriveSnapshot(root)).rejects.toThrow(/^UNSUPPORTED_ASSET$/);
+    }
+  });
+
   it("treats only a validated empty Classroom database as absent", async () => {
     const blank = await captureDriveSnapshot(root);
     fs.mkdirSync(path.join(root, ".classroom"));

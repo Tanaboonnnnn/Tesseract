@@ -4,7 +4,7 @@
 
 Tesseract is a **local-first workspace for learning and project work**. Keep courses, practice, projects, notes, and your schedule together on your computer. AI clients can help prepare materials through MCP; you review course drafts in the app and decide what goes into your Learning library.
 
-This branch covers **Desktop 1.0.2-rc.2**, a prerelease. [Releases](https://github.com/Tanaboonnnnn/Tesseract/releases) · [Stable](https://github.com/Tanaboonnnnn/Tesseract/releases/latest) · [Google Drive setup](docs/DRIVE.md) · [Installation](#install-and-update) · [Classroom](#classroom-learn--lab--check) · [MCP and phone access](#connect-ai-clients-and-phones) · [Backups](#workspace-data-and-backups)
+This branch is for **Desktop 1.0.2 qualification**. A version in source is not a published or verified installer. [Releases](https://github.com/Tanaboonnnnn/Tesseract/releases) · [Stable](https://github.com/Tanaboonnnnn/Tesseract/releases/latest) · [Google Drive setup](docs/DRIVE.md) · [Installation](#install-and-update) · [Classroom](#classroom-learn--lab--check) · [MCP and phone access](#connect-ai-clients-and-phones) · [Backups](#workspace-data-and-backups)
 
 ## What you can do
 
@@ -14,8 +14,8 @@ This branch covers **Desktop 1.0.2-rc.2**, a prerelease. [Releases](https://gith
 | **Projects and Goals** | Organize work by phase with tasks, checklists, and project maps. Link tasks to lessons without changing learning progress. |
 | **Learning** | Keep roadmaps and topic reviews alongside reviewed Classroom courses. Resume a published Classroom lesson in supported layouts. |
 | **Skills** | Review skill areas and assessment history. Scores reflect recorded assessments, not how many pages you opened. |
-| **Quizzes and Notes** | Take quizzes in the app, write Markdown with wiki links and backlinks, and delete standalone quiz/note records with undo from Activity. |
-| **Google Drive (desktop preview)** | Choose a private folder, select **Sync now** or let the app check for changes at launch. A dedicated Google desktop OAuth client is required; [setup and limits](docs/DRIVE.md). |
+| **Quizzes and Notes** | Take quizzes, resume saved unfinished answers, write Markdown with wiki links and backlinks, and delete standalone quiz/note records with undo from Activity. |
+| **Google Drive (installed desktop)** | Choose a private folder, select **Sync now** or let the app check for changes at launch. A dedicated Google desktop OAuth client is required. See [setup and limits](docs/DRIVE.md). |
 | **Activity and Guide** | Inspect recent workspace changes, undo supported actions, and see how MCP tools interact with workspace data. |
 | **Appearance** | Choose Study Instrument, Fieldbook, or another [workspace layout](docs/DESIGN_LAYOUTS.md). Study Instrument groups navigation into Desk, Study, and System. Layout, colour, and Light/Dark/System settings are separate controls. |
 
@@ -57,7 +57,7 @@ Use the existing course ID and the correct base revision when updating. Use a ne
 
 Use the matching package from [GitHub Releases](https://github.com/Tanaboonnnnn/Tesseract/releases) and compare it to the release's `SHA256SUMS.txt`. The native app keeps the **Tesseract Desktop Candidate** identity and includes its own runtime. Before upgrading, close the app and its MCP clients and back up its full state offline. Windows requires a binary-only uninstall before replacement; keep the state directory. On Ubuntu, install the newer package with apt without a purge. Read the selected release's instructions and [first-run workspace import guide](docs/CANDIDATE-WORKSPACE-IMPORT.md) before moving old data.
 
-For **Settings → Google Drive** on RC2, use the installed app on each computer. The first setup requires your own Google desktop OAuth client. Connect, choose the same private folder and select **Sync now** before switching computers. See [Drive setup, recovery and limits](docs/DRIVE.md). This is not a standalone phone app or a background sync service.
+For **Settings → Google Drive**, use the installed app on each computer. Select **Connect Google Drive** if available. Source-only qualification builds and RC2 may require **Advanced setup** with a dedicated desktop OAuth client. Keep the same client, account and private folder on both computers. Select **Sync now** and check the success time before switching. See [Drive setup, recovery and limits](docs/DRIVE.md). This is not a standalone phone app or a background sync service.
 
 ### Windows desktop from source
 

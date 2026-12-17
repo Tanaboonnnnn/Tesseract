@@ -11,6 +11,7 @@ import { normSchema, projection } from "./desktop-import-db.ts";
 import { captureDriveSnapshotSync, driveTableBytes, stageDriveSnapshot, type DriveSnapshot } from "./drive-snapshot.ts";
 import { parseYaml, readText, writeAtomic } from "./files.ts";
 import { EventListSchema } from "./schemas.ts";
+import { studyDraftPattern } from "./study-draft-format.ts";
 import type { ActivityEntry, FileChange } from "./store.ts";
 import { WorkspaceWriter } from "./workspace-write.ts";
 
@@ -72,6 +73,9 @@ function filesToApply(root:string, before:PartMap, after:PartMap, calendarLinked
     const a=before.get(key), b=after.get(key);
     if (a?.equals(b??Buffer.alloc(0)) && b) continue;
     if (isManagedRecord(key)) {
+      // Draft clearing always leaves a tombstone. A remote revision that drops
+      // the record entirely (e.g. an older client) cannot silently undo it.
+      if(studyDraftPattern.test(key)&&a&&!b)guard(false);
       if (calendarLinked && /^(?:schedule|projects|learning)\//.test(key)) guard(false);
       const actual=readText(join(root,key),true);
       if(key==="schedule/events.yaml" && actual) {
