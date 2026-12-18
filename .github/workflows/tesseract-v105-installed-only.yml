@@ -50,17 +50,18 @@ jobs:
           parent=json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['before']
           g=lambda *args:subprocess.check_output(['git',*args],text=True).strip()
           assert g('show','-s','--format=%P','HEAD') == parent
-          assert g('diff','--name-status',parent,'HEAD') == 'A\t'+marker
+          assert g('diff','--name-status',parent,'HEAD') == 'M\t'+marker
           expected={marker,'.github/workflows/tesseract-v105-installed-only.yml',
                     *('prototype/tauri-sidecar/test/desktop/v105-install/'+n for n in ('install-lifecycle.mjs','exact-sequence.mjs','calendar-fake.mjs'))}
           assert set(g('diff','--name-only','7ee8c003a2fed300671a82ccc2f8b616062006b8','HEAD').splitlines()) == expected
           path=pathlib.Path(marker)
           assert path.is_file() and not path.is_symlink() and path.stat().st_size <= 512
-          assert json.loads(path.read_bytes()) == {'version':'1.0.5','reviewed_parent':parent,'original_run':50220524840,'purpose':'installed-synthetic-no-publish'}
+          assert json.loads(path.read_bytes()) == {'version':'1.0.5','reviewed_parent':parent,'original_run':50220524840,'purpose':'installed-synthetic-no-publish','prior_failed_run':50222021443}
           PY_VERIFY
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ matrix.artifact-id }}
+          merge-multiple: true
           repository: Tanaboonnnnn/Tesseract
           run-id: '50220524840'
           github-token: ${{ github.token }}
