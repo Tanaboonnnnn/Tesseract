@@ -1,0 +1,179 @@
+name: Tesseract 1.0.5 build only (NOT QUALIFIED)
+on:
+  push:
+    branches: ['qa/tesseract-reliability-1.0.5-build']
+    paths: ['.github/tesseract-v105-build-request.json']
+permissions:
+  contents: read
+concurrency:
+  group: tesseract-v105-isolated-build-only
+  cancel-in-progress: false
+
+jobs:
+  build-only:
+    name: ${{ matrix.os }} build only (NOT QUALIFIED)
+    if: >-
+      github.repository == 'Tanaboonnnnn/Tesseract' &&
+      github.repository_id == '1471748703' &&
+      github.event_name == 'push' && github.run_attempt == '1' &&
+      github.ref == 'refs/heads/qa/tesseract-reliability-1.0.5-build' &&
+      github.event.after == github.sha &&
+      github.event.created == false && github.event.deleted == false &&
+      github.event.forced == false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    env:
+      TESSERACT_PUBLIC_DRIVE_CONFIG: ''
+      CARGO_TERM_COLOR: never
+      VITEST_MAX_WORKERS: 1
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify reviewed source and single build request
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_ARCH" = X64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor 98eef0cf351739cf464445e953e0c9bbdbfe24dd HEAD
+          python -I - <<'PY_GATE'
+          import json, os, pathlib, re, subprocess
+          req = '.github/tesseract-v105-build-request.json'
+          g = lambda *args: subprocess.check_output(['git', *args], text=True).strip()
+          marker = pathlib.Path(req)
+          assert marker.is_file() and not marker.is_symlink() and marker.stat().st_size <= 512
+          change = json.loads(marker.read_bytes())
+          event = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
+          before = event['before']
+          assert re.fullmatch('[0-9a-f]{40}', before)
+          assert change == {'version':'1.0.5','reviewed_parent':before,'purpose':'build-only-not-qualified'}
+          assert g('show', '-s', '--format=%P', 'HEAD') == before
+          assert g('diff', '--name-status', before, 'HEAD') == 'A\t' + req
+          PY_GATE
+      - name: Verify official baseline asset pins (download and hash only; never install)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I - <<'PY_REFERENCE'
+          import hashlib, os, pathlib, ssl, urllib.request
+          win = os.environ['RUNNER_OS'] == 'Windows'
+          assert win or os.environ['RUNNER_OS'] == 'Linux'
+          checks = [
+              ('v1.0.4','Tesseract-1.0.4-Windows-x64-Setup.exe',27888010,'2f3769cae94302a5ffeb1b08957c3a6caec1bbe2fe854ebc31beada080a0c059'),
+              ('v1.0.2-rc.2','Tesseract-1.0.2-rc.2-Windows-x64-Setup.exe',27855174,'461a81569d1b1033016172d2c83f2d15a0c23051da0a656b7f22d73dd99f2a09')
+          ] if win else [
+              ('v1.0.4','Tesseract-1.0.4-Ubuntu-24.04-amd64.deb',52100320,'994de7dfa048c341d079da4441c498a239f670b3293f265ce25c0bb4aa150c71'),
+              ('v1.0.2-rc.2','Tesseract-1.0.2-rc.2-Ubuntu-24.04-amd64.deb',52083558,'eed6d50e6dad585dba18e7288d2cf7030a267c1aaefb7a962561ac445de5a092')
+          ]
+          import urllib.parse
+          class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  url = urllib.parse.urlsplit(newurl)
+                  if url.scheme != 'https' or url.hostname != 'release-assets.githubusercontent.com' or url.username or url.password or url.port not in (None,443):
+                      raise ValueError('Unexpected release download redirect')
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+          opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()), ReleaseRedirect())
+          for tag, name, size, digest in checks:
+              url = f'https://github.com/Tanaboonnnnn/Tesseract/releases/download/{tag}/{name}'
+              with opener.open(url, timeout=90) as response:
+                  assert response.status == 200 and response.headers.get('Content-Encoding', 'identity') == 'identity'
+                  h = hashlib.sha256()
+                  count = 0
+                  while block := response.read(1024*1024):
+                      count += len(block)
+                      assert count <= size, 'Reference exceeded pinned size'
+                      h.update(block)
+                  assert count == size and h.hexdigest() == digest, 'Reference binary does not match pinned SHA-256'
+              print(f'Baseline {tag}: {name}: SHA-256 {digest}')
+          PY_REFERENCE
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Install Ubuntu build-only libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Prepare pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+          rustc --version
+      - name: Locked dependencies, source tests and typecheck (not native acceptance)
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+      - name: Stage bundled app and Node runtime
+        run: node prototype/tauri-sidecar/stage.mjs
+      - name: Build Windows x64 NSIS candidate (do not install)
+        if: runner.os == 'Windows'
+        run: node prototype/tauri-sidecar/build-candidate.mjs
+      - name: Build Ubuntu 24.04 amd64 DEB candidate (do not install)
+        if: runner.os == 'Linux'
+        run: node prototype/tauri-sidecar/build-candidate-linux.mjs
+      - name: Retain exact unqualified bundle and build receipt
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I - <<'PY_BUILD'
+          import hashlib, json, os, pathlib, re, shutil, subprocess
+          target = pathlib.Path('prototype/tauri-sidecar/src-tauri/target')
+          win = os.environ['RUNNER_OS'] == 'Windows'
+          if win:
+              bundle = target/'candidate/x86_64-pc-windows-msvc/release/bundle/nsis'
+              report = bundle/'candidate-build.json'
+              product_type, triple = 'unsigned-nsis-desktop-candidate','x86_64-pc-windows-msvc'
+              staged_name = 'Tesseract-1.0.5-Windows-x64-BUILD-ONLY-Setup.exe'
+          else:
+              assert os.environ['RUNNER_OS'] == 'Linux'
+              bundle = target/'candidate-linux/x86_64-unknown-linux-gnu/release/bundle/deb'
+              report = bundle/'candidate-linux-build.json'
+              product_type, triple = 'ubuntu-24.04-amd64-deb-candidate','x86_64-unknown-linux-gnu'
+              staged_name = 'Tesseract-1.0.5-Ubuntu-24.04-amd64-BUILD-ONLY.deb'
+          assert report.is_file() and not report.is_symlink()
+          meta = json.loads(report.read_bytes())
+          ext = 'exe' if win else 'deb'
+          assert re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._-]*\.' + ext,meta['filename'])
+          assert meta['version'] == '1.0.5' and meta['type'] == product_type and meta['target'] == triple
+          path = bundle / meta['filename']
+          assert path.is_file() and not path.is_symlink() and path.resolve().parent == bundle.resolve()
+          assert path.stat().st_size == meta['setupBytes']
+          def sha(p):
+              with p.open('rb') as source:
+                  return hashlib.file_digest(source, 'sha256').hexdigest()
+          assert sha(path) == meta['setupSha256']
+          out = pathlib.Path(os.environ['RUNNER_TEMP'])/'tesseract-v105-build-only'
+          out.mkdir()
+          staged = out/staged_name
+          shutil.copyfile(path, staged)
+          assert sha(staged) == meta['setupSha256']
+          (out/'build-only.json').write_text(json.dumps({
+              'qualification':'BUILD ONLY / NOT QUALIFIED','native_install_tested':False,'live_provider_tested':False,
+              'version':'1.0.5','run_id':os.environ['GITHUB_RUN_ID'],
+              'build_sha':os.environ['GITHUB_SHA'],
+              'tree':subprocess.check_output(['git','rev-parse','HEAD^{tree}'], text=True).strip(),
+              'reviewed_parent':subprocess.check_output(['git','rev-parse','HEAD^'], text=True).strip(),
+              'asset':staged_name,'bytes':staged.stat().st_size,'sha256':meta['setupSha256'],'producer':meta,
+          }, indent=2)+'\n', encoding='utf-8')
+          PY_BUILD
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Tesseract-1.0.5-${{ matrix.os }}-BUILD-ONLY-NOT-QUALIFIED
+          path: ${{ runner.temp }}/tesseract-v105-build-only/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
