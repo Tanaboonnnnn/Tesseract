@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -40,6 +41,33 @@ const body = JSON.stringify({
 });
 
 describe("local Streamable HTTP MCP", () => {
+  it.each([true, false])("handles an in-flight request correctly when closing with drain=%s", async (drain) => {
+    const { url, close } = await launch();
+    const req = request(url, {
+      method: "POST",
+      headers: { ...headers, Expect: "100-continue", "Content-Length": Buffer.byteLength(body) },
+    });
+    try {
+      const result = new Promise<number | string>((resolve) => {
+        req.once("response", (res) => {
+          res.resume();
+          res.once("end", () => resolve(res.statusCode!));
+        });
+        req.once("error", (error: NodeJS.ErrnoException) => resolve(error.code!));
+      });
+      const accepted = once(req, "continue");
+      req.flushHeaders();
+      await accepted;
+      const stopping = close({ drain });
+      stop.splice(stop.indexOf(close), 1);
+      if (drain) req.end(body);
+      expect(await result).toBe(drain ? 200 : "ECONNRESET");
+      await stopping;
+    } finally {
+      req.destroy();
+    }
+  });
+
   it("exposes a distinct loopback URL per listener and works with the SDK's MCP client", async () => {
     const a = await launch();
     const b = await launch();

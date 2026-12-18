@@ -19,6 +19,7 @@ export interface GEvent {
 }
 
 export type GEventBody = Omit<GEvent, "id" | "status" | "updated">;
+export type GEventInsert = GEventBody & { id: string };
 
 export class GoogleApiError extends Error {
   readonly status: number;
@@ -35,7 +36,8 @@ export interface CalendarApi {
   listChanges(calendarId: string, syncToken: string | null): Promise<{ items: GEvent[]; nextSyncToken: string }>;
   /** Expanded instances in a time window (read-only overlay). */
   listRange(calendarId: string, timeMin: string, timeMax: string): Promise<GEvent[]>;
-  insert(calendarId: string, body: GEventBody): Promise<GEvent>;
+  get(calendarId: string, eventId: string): Promise<GEvent>;
+  insert(calendarId: string, body: GEventInsert): Promise<GEvent>;
   patch(calendarId: string, eventId: string, body: GEventBody): Promise<GEvent>;
   remove(calendarId: string, eventId: string): Promise<void>;
 }
@@ -96,6 +98,7 @@ export function calendarApi(getToken: () => Promise<string>, fetchFn: Fetch = fe
         pageToken = r.nextPageToken;
       }
     },
+    get: (calendarId, eventId) => call("GET", `${cal(calendarId)}/events/${encodeURIComponent(eventId)}`),
     insert: (calendarId, body) => call("POST", `${cal(calendarId)}/events`, {}, body),
     patch: (calendarId, eventId, body) => call("PATCH", `${cal(calendarId)}/events/${encodeURIComponent(eventId)}`, {}, body),
     async remove(calendarId, eventId) {

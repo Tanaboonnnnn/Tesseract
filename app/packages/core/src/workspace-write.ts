@@ -49,15 +49,18 @@ export class WorkspaceWriter {
   readonly #log: string;
   readonly #pending: string;
   readonly #readOnly: boolean;
+  readonly #failFastWhenBusy: boolean = false;
   #locked = false;
   #noWaitUntil = 0;
 
-  constructor(dataDir: string, readOnly = false) {
+  constructor(dataDir: string, readOnly = false, failFastWhenBusy = false) {
     this.#root = dataDir;
     this.#log = join(dataDir, ACTIVITY_LOG);
     this.#pending = join(dataDir, PENDING_LOG);
     this.#readOnly = readOnly;
+    // Keep the bounded recovery wait before a service starts accepting requests.
     if (this.#hasPending()) this.run(() => {});
+    this.#failFastWhenBusy = failFastWhenBusy;
   }
 
   #hasPending(): boolean {
@@ -87,9 +90,9 @@ export class WorkspaceWriter {
     if (regularFile(lock)?.size) conflict();
     const db = new DatabaseSync(lock);
     try {
-      // One synchronous wait per burst. Queued requests must not each block
-      // the server's event loop while the launcher is trying to shut down.
-      const wait = performance.now() < this.#noWaitUntil ? 0 : 750;
+      // Services cannot block their event loop on another process. One-off
+      // callers still get one bounded synchronous wait per burst.
+      const wait = this.#failFastWhenBusy || performance.now() < this.#noWaitUntil ? 0 : 750;
       try {
         // Only the empty lock database uses an in-memory journal.
         db.exec("PRAGMA busy_timeout = " + wait + "; PRAGMA journal_mode = MEMORY; BEGIN IMMEDIATE");

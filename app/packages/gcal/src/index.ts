@@ -28,6 +28,8 @@ export interface GoogleService {
   disconnect(): Promise<void>;
   /** Sync now and then every `minutes` while the process runs (timer does not keep it alive). */
   startAutoSync(minutes?: number): void;
+  /** Stop starting syncs and wait for any in-flight sync; the caller sets its shutdown deadline. */
+  stopSync(): Promise<void>;
 }
 
 export function googleService(store: Store, options: { dir?: string; fetchFn?: Fetch; api?: CalendarApi } = {}): GoogleService {
@@ -38,20 +40,24 @@ export function googleService(store: Store, options: { dir?: string; fetchFn?: F
   const syncStore = new Store({ dataDir: store.dataDir, agent: "google-sync" });
   let lastError: string | null = null;
   let pending: PendingAuth | null = null;
+  let autoSync: ReturnType<typeof setInterval> | undefined;
+  let syncing: Promise<SyncResult> | undefined;
+  let stopping = false;
   const cache = new Map<string, { at: number; items: ScheduleItem[] }>();
 
   const connected = () => loadToken(paths) !== null;
 
-  async function sync(): Promise<SyncResult> {
-    try {
-      const r = await syncGoogle(syncStore, api, { statePath: paths.state });
+  function sync(): Promise<SyncResult> {
+    if (stopping) return Promise.reject(new Error("Google Calendar sync is stopping."));
+    syncing ??= syncGoogle(syncStore, api, { statePath: paths.state }).then((r) => {
       lastError = null;
       cache.clear();
       return r;
-    } catch (e) {
+    }, (e) => {
       lastError = (e as Error).message;
       throw e;
-    }
+    }).finally(() => { syncing = undefined; });
+    return syncing;
   }
 
   return {
@@ -65,7 +71,7 @@ export function googleService(store: Store, options: { dir?: string; fetchFn?: F
     async connect() {
       pending?.cancel();
       pending = await startAuth(paths, fetchFn);
-      pending.done.then(() => sync()).catch((e: Error) => (lastError = e.message));
+      pending.done.then(() => { if (!stopping) return sync(); }).catch((e: Error) => (lastError = e.message));
       return { url: pending.url };
     },
     sync,
@@ -89,11 +95,19 @@ export function googleService(store: Store, options: { dir?: string; fetchFn?: F
       lastError = null;
     },
     startAutoSync(minutes = 15) {
+      if (stopping || autoSync) return;
       const tick = () => {
         if (connected()) sync().catch(() => {});
       };
       tick();
-      setInterval(tick, minutes * 60_000).unref();
+      autoSync = setInterval(tick, minutes * 60_000).unref();
+    },
+    async stopSync() {
+      stopping = true;
+      clearInterval(autoSync);
+      // A settled provider error is already exposed as lastError. An unfinished
+      // sync remains pending here and will count against the sidecar's deadline.
+      await syncing?.catch(() => {});
     },
   };
 }

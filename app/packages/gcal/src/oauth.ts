@@ -29,6 +29,29 @@ export interface Token {
   expires_at: number;
 }
 
+function tokenText(value: unknown): value is string {
+  // Keep tokens opaque. Reject empty/whitespace and the sentinel values that
+  // earlier builds could write by coercing missing OAuth response fields.
+  return typeof value === "string" && !!value && !/\s/.test(value) && value !== "undefined" && value !== "null";
+}
+
+function isToken(value: unknown): value is Token {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const token = value as Record<string, unknown>;
+  return tokenText(token.access_token) && tokenText(token.refresh_token)
+    && typeof token.expires_at === "number" && Number.isFinite(token.expires_at);
+}
+
+function responseAccessToken(response: Record<string, unknown>): Pick<Token, "access_token" | "expires_at"> {
+  const value = response?.access_token;
+  if (!tokenText(value)) throw new Error("Google did not return a valid access token");
+  const seconds = response.expires_in ?? 3600;
+  const duration = typeof seconds === "number" || (typeof seconds === "string" && seconds.trim().length > 0) ? Number(seconds) : NaN;
+  const expires_at = Date.now() + duration * 1000;
+  if (duration < 0 || !Number.isFinite(expires_at)) throw new Error("Google returned an invalid token expiry");
+  return { access_token: value, expires_at };
+}
+
 export type Fetch = typeof fetch;
 
 /** Reads the JSON downloaded from Google Cloud (`{"installed": {...}}`). */
@@ -92,11 +115,10 @@ export async function startAuth(paths: GooglePaths, fetchFn: Fetch = fetch): Pro
         grant_type: "authorization_code",
         redirect_uri: redirect,
       });
-      if (typeof t.refresh_token !== "string") throw new Error("Google did not return a refresh token");
+      if (!tokenText(t?.refresh_token)) throw new Error("Google did not return a valid refresh token");
       saveToken(paths, {
-        access_token: String(t.access_token),
+        ...responseAccessToken(t),
         refresh_token: t.refresh_token,
-        expires_at: Date.now() + Number(t.expires_in ?? 3600) * 1000,
       });
       reply(true, "Google Calendar connected");
       finish();
@@ -135,10 +157,12 @@ export async function startAuth(paths: GooglePaths, fetchFn: Fetch = fetch): Pro
 }
 
 export function loadToken(paths: GooglePaths): Token | null {
-  return readJson<Token>(paths.token);
+  const token = readJson<unknown>(paths.token);
+  return isToken(token) ? token : null;
 }
 
 export function saveToken(paths: GooglePaths, token: Token): void {
+  if (!isToken(token)) throw new Error("Google Calendar token is invalid");
   writeJson(paths.token, token);
 }
 
@@ -155,7 +179,7 @@ export async function accessToken(paths: GooglePaths, fetchFn: Fetch = fetch): P
     refresh_token: token.refresh_token,
     grant_type: "refresh_token",
   });
-  const next = { ...token, access_token: String(t.access_token), expires_at: Date.now() + Number(t.expires_in ?? 3600) * 1000 };
+  const next = { ...token, ...responseAccessToken(t) };
   saveToken(paths, next);
   return next.access_token;
 }

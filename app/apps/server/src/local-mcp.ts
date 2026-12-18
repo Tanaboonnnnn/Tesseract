@@ -69,8 +69,8 @@ export function localMcpControl(store:Store,persistence?:Persistence) {
         : "Could not restore the saved Local MCP link. Retry or forget it.";
     }
   }
-  async function closeActive(){
-    if(active){await active.close();active=undefined;}
+  async function closeActive(options?: { drain?: boolean }){
+    if(active){await active.close(options);active=undefined;}
   }
   const start=(mode:Mode="header")=>run(async()=>{
     if(restoreError||active&&active.mode!==mode)return null;
@@ -101,6 +101,6 @@ export function localMcpControl(store:Store,persistence?:Persistence) {
     await closeActive();
     return {on:false as const,...settings()};
   });
-  return {state,start,remember,stop,restore:()=>run(restoreSaved),close:()=>run(closeActive)};
+  return {state,start,remember,stop,restore:()=>run(restoreSaved),close:(options?: { drain?: boolean })=>run(()=>closeActive(options))};
 }
 export type LocalMcpControl = ReturnType<typeof localMcpControl>;

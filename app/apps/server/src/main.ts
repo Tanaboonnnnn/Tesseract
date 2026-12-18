@@ -68,7 +68,7 @@ if (webOverride !== undefined && (!isAbsolute(webOverride) || !existsSync(join(w
   throw new Error("TESSERACT_WEB_DIR must be an absolute built web directory containing index.html");
 }
 const webDir = webOverride ?? resolve(import.meta.dirname, "../../web/dist");
-const store = new Store({ agent: "web-ui", dataDir, readOnly: preview, gitCommit: !preview && process.env.BRAIN_GIT_COMMIT === "1" });
+const store = new Store({ agent: "web-ui", dataDir, readOnly: preview, gitCommit: !preview && process.env.BRAIN_GIT_COMMIT === "1", failFastWhenBusy: true });
 
 // Google Calendar: syncs at start and every 15 min while running (once connected).
 const google = preview ? undefined : googleService(store);
@@ -77,8 +77,8 @@ google?.startAutoSync(15);
 const extraHosts = (arg("--allow-host") ?? "").split(",").map((h) => h.trim()).filter(Boolean);
 // Remote access (off by default): tunnel-client child process, stopped with the server.
 const remote = preview ? undefined : remoteControl({ dataDir: store.dataDir });
-const localMcp = preview ? undefined : localMcpControl(new Store({dataDir:store.dataDir,agent:"mcp-local-http",gitCommit:process.env.BRAIN_GIT_COMMIT==="1"}), flag("--desktop")?windowsLocalMcpPersistence(store.dataDir):undefined);
-const gemini = preview ? undefined : geminiControl(new Store({dataDir:store.dataDir,agent:"remote-gemini",gitCommit:process.env.BRAIN_GIT_COMMIT==="1"}));
+const localMcp = preview ? undefined : localMcpControl(new Store({dataDir:store.dataDir,agent:"mcp-local-http",gitCommit:process.env.BRAIN_GIT_COMMIT==="1",failFastWhenBusy:true}), flag("--desktop")?windowsLocalMcpPersistence(store.dataDir):undefined);
+const gemini = preview ? undefined : geminiControl(new Store({dataDir:store.dataDir,agent:"remote-gemini",gitCommit:process.env.BRAIN_GIT_COMMIT==="1",failFastWhenBusy:true}));
 const windowCtl = preview ? undefined : windowControl();
 
 /** LAN mode (phone & tablet). Starts from --lan; the desktop switch changes it in-process. */
@@ -143,14 +143,17 @@ async function shutdown() {
   if (closing) return;
   closing = true;
   // A remote client may keep a connection open. Never wait forever to release our own ports.
-  const deadline = setTimeout(() => process.exit(1), 2500);
+  const deadline = setTimeout(() => {
+    console.error("Sidecar shutdown deadline expired with work still in progress.");
+    process.exit(1);
+  }, 2500);
   // A request waiting for the workspace lock can finish after close() checks idle sockets.
   // Drain newly idle keep-alive connections without cutting off the in-flight response.
   const drain = setInterval(() => server.closeIdleConnections?.(), 50);
   try {
     const drained = new Promise<void>((done) => server.close(() => done()));
     // close() preserves remembered links; stop() and Gemini disconnect() change saved settings.
-    await Promise.all([drained, localMcp?.close()]);
+    await Promise.all([drained, localMcp?.close({ drain: true }), google?.stopSync()]);
     process.exit(0);
   } catch (error) {
     console.error("Sidecar shutdown failed:", error);
@@ -176,6 +179,7 @@ if (idleMinutes > 0) {
   }, 30_000).unref();
 }
 const fetch: typeof app.fetch = (req, ...rest) => {
+  if (closing) return new Response("Tesseract is shutting down.", { status: 503, headers: { Connection: "close" } });
   lastRequest = Date.now();
   return app.fetch(req, ...rest);
 };

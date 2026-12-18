@@ -1,4 +1,4 @@
-import { cpSync, mkdtempSync } from "node:fs";
+import { cpSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -13,8 +13,9 @@ function setup() {
   cpSync(resolveDataDir(), join(dir, "data"), { recursive: true });
   const store = new Store({ dataDir: join(dir, "data"), agent: "google-sync", now: NOW });
   const google = fakeGoogle();
-  const run = () => syncGoogle(store, google.api, { statePath: join(dir, "state.json"), timeZone: TZ, now: NOW });
-  return { store, google, run, statePath: join(dir, "state.json") };
+  const statePath = join(dir, "state.json");
+  const run = (activeStore = store) => syncGoogle(activeStore, google.api, { statePath, timeZone: TZ, now: NOW });
+  return { store, google, run, statePath };
 }
 
 /** In-memory Google Calendar with sync tokens (sequence numbers). */
@@ -52,9 +53,15 @@ function fakeGoogle() {
       return { items, nextSyncToken: String(seq) };
     },
     listRange: async () => [],
+    async get(cal, id) {
+      const event = events.get(id);
+      if (event?.cal !== cal) throw new GoogleApiError(404, "not found");
+      return event;
+    },
     async insert(cal, body) {
       calls.push(`insert ${body.summary}`);
-      return put(cal, { ...body, id: `g${nextId++}`, status: "confirmed" });
+      if (events.has(body.id)) throw new GoogleApiError(409, "already exists");
+      return put(cal, { ...body, status: "confirmed" });
     },
     async patch(cal, id, body) {
       const cur = events.get(id);
@@ -265,3 +272,139 @@ it("recovers a replacement Google ID after a later insert fails", async () => {
   expect(google.calls.filter(call => call === "insert Replacement")).toHaveLength(1);
   expect(store.getEvent(first.id).google_id).toBe(google.byKey(`event:${first.id}`)!.id);
 });
+
+it("ignores retired IDs after replacement but accepts changes and cancellation of the current ID", async () => {
+  const { store, google, run } = setup();
+  const event = store.addEvent({ title: "Original", date: "2026-11-25" });
+  const key = `event:${event.id}`;
+  await run();
+  await run();
+  const oldId = store.getEvent(event.id).google_id!;
+  const old = { ...google.events.get(oldId)! };
+  google.events.delete(oldId); // PATCH will report the old instance as gone.
+  store.updateEvent(event.id, { title: "Replacement" });
+  await run();
+  const current = store.getEvent(event.id).google_id!;
+  expect(current).not.toBe(oldId);
+  const list = google.api.listChanges;
+  for (const stale of [{ ...old, summary: "Stale" }, { ...old, status: "cancelled" as const }, { ...old, extendedProperties: undefined }]) {
+    google.api.listChanges = async (...args) => {
+      const result = await list(...args);
+      return { ...result, items: [...result.items, { ...stale, updated: "2026-11-30T00:00:00.000Z" }] };
+    };
+    expect((await run()).pulled).toBe(0);
+    expect(store.listEvents()).toMatchObject([{ title: "Replacement", google_id: current }]);
+    expect(google.byKey(key)?.id).toBe(current);
+  }
+  google.api.listChanges = list;
+  google.userEdit(current, { summary: "Legitimate edit" });
+  expect((await run()).pulled).toBe(1);
+  expect(store.getEvent(event.id).title).toBe("Legitimate edit");
+  google.api.listChanges = async () => ({ items: [{ id: current, status: "cancelled" }], nextSyncToken: "100" });
+  expect((await run()).pulled).toBe(1);
+  expect(store.listEvents()).toHaveLength(0);
+});
+
+it("retries one opaque ID when the original write is hidden, and preserves edits between attempts", async () => {
+  const { store, google, run, statePath } = setup();
+  store.updateGoogleSettings({ push: { task_dues: false, course_slots: false, exams: false } });
+  const event = store.addEvent({ title: "Original", date: "2026-11-25" });
+  const key = `event:${event.id}`;
+  const insert = google.api.insert;
+  google.api.insert = async () => { throw new Error("transport interrupted"); };
+  await expect(run()).rejects.toThrow("transport interrupted");
+  const id = readState(statePath).pending_inserts![key]!.google_id;
+  expect(id).toMatch(/^[0-9a-v]{5,1024}$/);
+  store.updateEvent(event.id, { title: "Second revision" });
+  google.api.insert = async (...args) => {
+    expect(args[1].id).toBe(id);
+    await insert(...args);
+    throw new Error("acknowledgement lost");
+  };
+  await expect(run()).rejects.toThrow("acknowledgement lost");
+  store.updateEvent(event.id, { title: "Latest revision" });
+  const list = google.api.listChanges;
+  const get = google.api.get;
+  google.api.listChanges = async () => ({ items: [], nextSyncToken: "0" });
+  google.api.get = async () => { throw new GoogleApiError(404, "temporarily not visible"); };
+  google.api.insert = async (...args) => {
+    expect(args[1].id).toBe(id);
+    google.api.get = get; // now the exact-ID lookup can establish ownership after HTTP 409
+    return insert(...args);
+  };
+  await run(new Store({ dataDir: store.dataDir, agent: "google-sync", now: NOW }));
+  google.api.listChanges = list;
+  await run();
+  expect(google.events.size).toBe(1);
+  expect(google.byKey(key)).toMatchObject({ id, summary: "Latest revision" });
+  expect(store.getEvent(event.id)).toMatchObject({ title: "Latest revision", google_id: id });
+  expect(readState(statePath).pending_inserts).toEqual({});
+});
+
+it("retains a newer local edit after a PATCH was accepted but its receipt was lost", async () => {
+  const { store, google, run, statePath } = setup();
+  store.updateGoogleSettings({ push: { task_dues: false, course_slots: false, exams: false } });
+  const event = store.addEvent({ title: "First", date: "2026-11-25" });
+  const key = `event:${event.id}`;
+  await run();
+  const id = store.getEvent(event.id).google_id;
+  store.updateEvent(event.id, { title: "In flight" });
+  const patch = google.api.patch;
+  google.api.patch = async (...args) => {
+    await patch(...args);
+    throw new Error("acknowledgement lost");
+  };
+  await expect(run()).rejects.toThrow("acknowledgement lost");
+  expect(readState(statePath).pending_patches![key]!.google_id).toBe(id);
+  store.updateEvent(event.id, { title: "Latest" });
+  google.api.patch = patch;
+  await run(new Store({ dataDir: store.dataDir, agent: "google-sync", now: NOW }));
+  expect(google.events.size).toBe(1);
+  expect(google.byKey(key)).toMatchObject({ id, summary: "Latest" });
+  expect(store.getEvent(event.id)).toMatchObject({ title: "Latest", google_id: id });
+});
+
+it("does not resurrect a locally deleted import when its first tagging PATCH was interrupted", async () => {
+  const { store, google, run, statePath } = setup();
+  store.updateGoogleSettings({ push: { task_dues: false, course_slots: false, exams: false } });
+  const { calendar_id: calendar } = await run();
+  const remote = google.userCreate(calendar, { summary: "Imported", start: { date: "2026-11-28" }, end: { date: "2026-11-29" } });
+  const patch = google.api.patch;
+  google.api.patch = async () => { throw new Error("interrupted before tagging"); };
+  await expect(run()).rejects.toThrow("interrupted before tagging");
+  const [event] = store.listEvents();
+  expect(readState(statePath).pending_patches![`event:${event!.id}`]!.google_id).toBe(remote.id);
+  store.deleteEvent(event!.id);
+  google.api.patch = patch;
+  await run();
+  expect(store.listEvents()).toEqual([]);
+  expect(google.events.get(remote.id)?.status).toBe("cancelled");
+});
+
+it("keeps an unsettled journal if the workspace calendar changes or the provider cannot find it", async () => {
+  const { store, google, run, statePath } = setup();
+  store.updateGoogleSettings({ push: { task_dues: false, course_slots: false, exams: false } });
+  store.addEvent({ title: "Unsettled", date: "2026-11-25" });
+  google.api.insert = async () => { throw new Error("write outcome unknown"); };
+  await expect(run()).rejects.toThrow("write outcome unknown");
+  const before = readState(statePath);
+  expect(Object.keys(before.pending_inserts ?? {})).toHaveLength(1);
+  const calls = [...google.calls];
+  store.updateGoogleSettings({ calendar_id: "different-calendar" });
+  await expect(run()).rejects.toThrow("pending writes for the previous calendar");
+  store.updateGoogleSettings({ calendar_id: before.calendar_id! });
+  google.api.calendarExists = async () => false;
+  await expect(run()).rejects.toThrow("pending writes for the previous calendar");
+  expect(google.calls).toEqual(calls);
+  expect(readState(statePath)).toEqual(before);
+});
+
+it.each(["{", "null", "[]", "{}", JSON.stringify({ sync_token: "1", last_sync: null, pushed: {}, pending_inserts: { "event:mock": { google_id: "invalid" } } })])(
+  "fails before contacting Google when a committed sync journal is malformed (%s)",
+  async raw => {
+    const { google, run, statePath } = setup();
+    writeFileSync(statePath, raw);
+    await expect(run()).rejects.toThrow("No Calendar changes were made");
+    expect(google.calls).toEqual([]);
+  }
+);

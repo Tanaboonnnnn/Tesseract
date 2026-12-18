@@ -116,6 +116,8 @@ export interface StoreOptions {
   gitCommit?: boolean;
   /** Reject mutations, including recovery of an interrupted write, in read-only previews. */
   readOnly?: boolean;
+  /** Return CONFLICT without waiting for another writer once startup recovery is complete. */
+  failFastWhenBusy?: boolean;
 }
 
 export type GoalView = WithBody<Goal> & { progress: number };
@@ -350,7 +352,7 @@ export class Store {
     this.#now = options.now ?? (() => new Date());
     this.#activityLimit = options.activityLimit ?? 20;
     this.#gitCommit = options.gitCommit ?? false;
-    this.#writer = new WorkspaceWriter(this.dataDir, options.readOnly);
+    this.#writer = new WorkspaceWriter(this.dataDir, options.readOnly, options.failFastWhenBusy);
   }
 
   today(): string {

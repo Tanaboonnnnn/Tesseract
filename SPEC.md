@@ -223,7 +223,7 @@ Study-draft records are bounded, revision-scoped `quizzes/study-<sha256>.json` d
 Each change records `{ id, ts, agent, action, entity, summary, files: [{ path, before, after }] }`.
 - The web server and MCP processes serialize each Store mutation from its initial read through the activity update.
   They use the empty `.activity/writer.sqlite` for a local file lock. A busy writer can return `CONFLICT`.
-  Retry after a short delay. Use the same application version for all writers on one local filesystem.
+  Retry after a short delay. The desktop HTTP service returns this conflict without waiting for the other writer, so its event loop can keep serving requests and shut down. Use the same application version for all writers on one local filesystem.
 - Core prepares `.activity/log.jsonl.pending` before changing any records. Renaming it to `log.jsonl` commits the change.
   After an interruption, the next writable Store rolls back unfinished changes using the saved file contents.
   Recovery stops on conflicting edits. Read-only preview, backup and desktop import leave pending changes untouched.
@@ -295,6 +295,8 @@ push: { events: true, task_dues: true, course_slots: true, exams: true }   # exa
   in the Tesseract calendar are imported); dues, exams, assignments and classes (weekly `RRULE`) one-way.
   Writes only the Tesseract calendar. Scopes `calendar.app.created` + `calendar.events.readonly`.
   OAuth: Desktop client, loopback + PKCE. Secrets, token and sync cursor live in `~/.tesseract/`, never in data/.
+  Pending writes record provider IDs and request fingerprints in the machine-local sync journal before sending.
+  A retry reuses the pending ID; a retired provider ID cannot edit or delete its replacement.
   Sync writes are logged as agent `google-sync`. Setup: docs/GOOGLE_CALENDAR.md.
 
 ### 4.14 System map — `projects/<id>/map.yaml` (optional, Phase 6c)

@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { copyFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { exportWorkspace } from "../src/backup.ts";
 import { Store } from "../src/store.ts";
 import { makeStore } from "./helpers.ts";
@@ -168,6 +168,26 @@ it("bounds the wait for a burst of writers, leaves other workspaces writable and
   }
   expect(store.addTask("weather-app", { title: "Retry" }).id).toBe("t-005");
 }, 10_000);
+
+it("returns an unchanged workspace on a busy HTTP service lock and allows retry", () => {
+  const service = new Store({ dataDir: store.dataDir, agent: "web-ui", failFastWhenBusy: true });
+  const db = new DatabaseSync(join(store.dataDir, ".activity/writer.sqlite"));
+  const exec = vi.spyOn(DatabaseSync.prototype, "exec");
+  try {
+    db.exec("PRAGMA journal_mode = MEMORY; BEGIN IMMEDIATE");
+    const request = { title: "Service retry" };
+    expect(() => service.addTask("weather-app", request)).toThrow(expect.objectContaining({ code: "CONFLICT" }));
+    expect(exec).toHaveBeenLastCalledWith("PRAGMA busy_timeout = 0; PRAGMA journal_mode = MEMORY; BEGIN IMMEDIATE");
+    expect(service.listActivity()).toEqual([]);
+    expect(service.getProject("weather-app").tasks.some(t => t.title === request.title)).toBe(false);
+  } finally {
+    exec.mockRestore();
+    db.close();
+  }
+  const task = service.addTask("weather-app", { title: "Service retry" });
+  expect(task.id).toBe("t-005");
+  expect(service.listActivity()).toHaveLength(1);
+});
 
 it("rejects a deletion if its before-image cannot be represented losslessly in the log", () => {
   const file = join(store.dataDir, "projects/weather-app/extra.bin");

@@ -72,6 +72,7 @@ export async function startLocalHttp(store: Store, options: { token: string; por
   const linkMode = options.authMode === "link";
   const linkPrefix = "/mcp/tesseract/link/";
   let expectedHost = "";
+  let closing = false;
   const google = googleService(store);
   const http = createHttpServer({
     maxHeaderSize: 8 * 1024,
@@ -98,6 +99,7 @@ export async function startLocalHttp(store: Store, options: { token: string; por
           return reject(res, 401, "Missing or invalid bearer credential");
         }
       }
+      if (closing) return reject(res, 503, "Local MCP is shutting down");
       // This endpoint has no long-lived server stream or resumable sessions.
       if (req.method !== "POST") return reject(res, 405, "Use POST for stateless MCP");
       if (req.headersDistinct["mcp-session-id"]) return reject(res, 400, "This endpoint does not use MCP sessions");
@@ -131,10 +133,21 @@ export async function startLocalHttp(store: Store, options: { token: string; por
   return {
     instance,
     url: "http://" + expectedHost + (linkMode ? linkPrefix + options.token : endpoint),
-    close: () => new Promise<void>((resolve, reject) => {
-      http.close((error) => error ? reject(error) : resolve());
-      http.closeAllConnections();
-    }),
+    async close({ drain = false }: { drain?: boolean } = {}) {
+      closing = true;
+      // App shutdown has an outer deadline. Explicit Stop/revocation still
+      // cuts connections immediately, rather than keeping a revoked link alive.
+      const idle = drain ? setInterval(() => http.closeIdleConnections(), 50).unref() : undefined;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          http.close((error) => error ? reject(error) : resolve());
+          if (!drain) http.closeAllConnections();
+        });
+        if (drain) await google.stopSync();
+      } finally {
+        clearInterval(idle);
+      }
+    },
   };
 }
 
