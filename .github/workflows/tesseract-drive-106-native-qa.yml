@@ -1,0 +1,122 @@
+name: Tesseract 1.0.6 candidate build and native installer QA
+on:
+  push:
+    branches: [qa/tesseract-drive-1.0.6-native]
+permissions:
+  contents: read
+concurrency:
+  group: tesseract-v106-native-qa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository_id == '1471748703' && github.ref_name == 'qa/tesseract-drive-1.0.6-native' && github.event.created == false && github.event.forced == false && github.event.before == '420fa2bc6ac95a3a4319284ccc22243307281adf' && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    env:
+      TESSERACT_PUBLIC_DRIVE_CONFIG: ''
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+      VITEST_MAX_WORKERS: '1'
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Verify frozen source and read its canonical release policy
+        shell: bash
+        env:
+          REVIEWED_HARNESS: 420fa2bc6ac95a3a4319284ccc22243307281adf
+          REVIEWED_PRODUCT: dfdd9c953c64541d1bafef82db6f1a5b5eded414
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$REVIEWED_HARNESS"
+          test "$(git rev-parse "$REVIEWED_HARNESS^")" = "$REVIEWED_PRODUCT"
+          test "$(git rev-parse "$REVIEWED_PRODUCT^")" = 39031b38983f6a1892c64116c72186505a45f58c
+          test "$(git diff --name-only "$REVIEWED_PRODUCT" "$REVIEWED_HARNESS")" = "$(printf '%s\n' \
+            prototype/tauri-sidecar/test/backend-smoke.mjs \
+            prototype/tauri-sidecar/test/desktop/v106-native-qa.mjs)"
+          test "$(git diff --name-only "$REVIEWED_HARNESS" HEAD)" = .github/workflows/tesseract-drive-106-native-qa.yml
+          echo "QA only: $(git rev-parse HEAD) / product: $REVIEWED_PRODUCT" >> "$GITHUB_STEP_SUMMARY"
+          echo "Release policy from this source: $(git rev-parse HEAD:docs/RELEASING.md)" >> "$GITHUB_STEP_SUMMARY"
+          cat docs/RELEASING.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Install build SDK on Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Use pinned Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+          rustc --version
+      - name: Test and build the exact candidate source
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run build:desktop
+      - name: Stage host-native bundled application
+        run: node prototype/tauri-sidecar/stage.mjs
+      - name: Build exact Windows NSIS
+        if: runner.os == 'Windows'
+        run: node prototype/tauri-sidecar/build-candidate.mjs
+      - name: Build exact Ubuntu DEB
+        if: runner.os == 'Linux'
+        run: node prototype/tauri-sidecar/build-candidate-linux.mjs
+      - name: Hash exact package before transferring to fresh inspector
+        run: node prototype/tauri-sidecar/test/desktop/v106-native-qa.mjs collect
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tesseract-v106-untested-${{ matrix.os }}
+          path: ${{ runner.temp }}/tesseract-v106-native-inputs/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tesseract-v106-untested-${{ matrix.os }}
+          path: ${{ runner.temp }}/tesseract-v106-native-inputs/
+      - name: Install runner package index (not the build SDK)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update
+      - name: Verify exact bytes and perform supported upgrade and rollback with disposable data
+        run: node prototype/tauri-sidecar/test/desktop/v106-native-qa.mjs install
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tesseract-v106-native-proof-${{ matrix.os }}
+          path: ${{ runner.temp }}/tesseract-v106-native-proof/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
