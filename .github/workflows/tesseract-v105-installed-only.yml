@@ -1,0 +1,127 @@
+name: Tesseract 1.0.5 documented Windows replacement (synthetic, no publication)
+on:
+  push:
+    branches: ['qa/tesseract-reliability-1.0.5-windows-reinstall']
+    paths: ['.github/tesseract-v105-installed-request.json']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: tesseract-v105-exact-installed-one-shot
+  cancel-in-progress: false
+
+jobs:
+  installed-only:
+    name: ${{ matrix.os }} exact installers and isolated backend (no live Google/GUI)
+    if: >-
+      github.repository == 'Tanaboonnnnn/Tesseract' &&
+      github.repository_id == '1471748703' &&
+      github.event_name == 'push' && github.run_attempt == '1' &&
+      github.ref == 'refs/heads/qa/tesseract-reliability-1.0.5-windows-reinstall' &&
+      github.event.after == github.sha &&
+      github.event.created == false && github.event.deleted == false &&
+      github.event.forced == false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            artifact-id: '17193480885'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify reviewed source and one install-only request
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_ARCH" = X64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor 7ee8c003a2fed300671a82ccc2f8b616062006b8 HEAD
+          python -I - <<'PY_VERIFY'
+          import json, os, pathlib, subprocess
+          marker='.github/tesseract-v105-installed-request.json'
+          parent=json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['before']
+          g=lambda *args:subprocess.check_output(['git',*args],text=True).strip()
+          assert g('show','-s','--format=%P','HEAD') == parent
+          assert g('diff','--name-status',parent,'HEAD') == 'A\t'+marker
+          expected={marker,'.github/workflows/tesseract-v105-installed-only.yml',
+                    *('prototype/tauri-sidecar/test/desktop/v105-install/'+n for n in ('install-lifecycle.mjs','exact-sequence.mjs','calendar-fake.mjs'))}
+          assert set(g('diff','--name-only','7ee8c003a2fed300671a82ccc2f8b616062006b8','HEAD').splitlines()) == expected
+          path=pathlib.Path(marker)
+          assert path.is_file() and not path.is_symlink() and path.stat().st_size <= 512
+          assert json.loads(path.read_bytes()) == {'version':'1.0.5','reviewed_parent':parent,'original_run':50220524840,'purpose':'installed-synthetic-no-publish'}
+          PY_VERIFY
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ matrix.artifact-id }}
+          repository: Tanaboonnnnn/Tesseract
+          run-id: '50220524840'
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/tess-built-bytes
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Rehash exact built installer and fetch pinned v1.0.4 reference anonymously
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I - <<'PY_CHECK'
+          import hashlib,json,os,pathlib,shutil,urllib.request,urllib.parse
+          win=os.environ['RUNNER_OS']=='Windows'
+          assert win or os.environ['RUNNER_OS']=='Linux'
+          size,sha=(27896071,'f3549961eaf57e95f4d9c3ea8662889eba9ebd20912ae8b469a5a38c8eb8ee1f') if win else (52104066,'52f52e12e580597fcd476918d94b6a2cc7d39ac1a03e691a91b864d2292e7e52')
+          old_size,old_sha=(27888010,'2f3769cae94302a5ffeb1b08957c3a6caec1bbe2fe854ebc31beada080a0c059') if win else (52100320,'994de7dfa048c341d079da4441c498a239f670b3293f265ce25c0bb4aa150c71')
+          tail='Windows-x64-Setup.exe' if win else 'Ubuntu-24.04-amd64.deb'
+          built='Tesseract-1.0.5-'+('Windows-x64-BUILD-ONLY-Setup.exe' if win else 'Ubuntu-24.04-amd64-BUILD-ONLY.deb')
+          old='Tesseract-1.0.4-'+tail
+          runner=pathlib.Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
+          data=runner/'tess-built-bytes'
+          assert {e.name for e in data.iterdir()}=={built,'build-only.json'}
+          assert all(e.is_file() and not e.is_symlink() for e in data.iterdir())
+          p=json.loads((data/'build-only.json').read_bytes())
+          assert p['qualification']=='BUILD ONLY / NOT QUALIFIED' and p['asset']==built and p['version']=='1.0.5'
+          assert p['run_id']=='50220524840' and p['build_sha']=='7ee8c003a2fed300671a82ccc2f8b616062006b8'
+          assert p['reviewed_parent']=='b2ddfaf6c0b4022a6b9c916d831bcf063131d759'
+          assert p['tree']=='fa9ba2d5ea707c715e9b01f7df030672750c0a3a' and (p['sha256'],p['bytes'])==(sha,size)
+          def verify(file,digest,length):
+              assert file.is_file() and not file.is_symlink() and file.stat().st_size==length
+              with file.open('rb') as contents: assert hashlib.file_digest(contents,'sha256').hexdigest()==digest
+          verify(data/built,sha,size)
+          scratch=runner/'tesseract-installed-exact'
+          scratch.mkdir()
+          shutil.copyfile(data/built,scratch/built)
+          verify(scratch/built,sha,size)
+          class ReferenceRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  url=urllib.parse.urlsplit(newurl)
+                  assert url.scheme=='https' and url.hostname=='release-assets.githubusercontent.com'
+                  assert not (url.username or url.password) and url.port in (None,443)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          opener=urllib.request.build_opener(ReferenceRedirect())
+          with opener.open('https://github.com/Tanaboonnnnn/Tesseract/releases/download/v1.0.4/'+old,timeout=90) as res,(scratch/old).open('xb') as out:
+              assert res.status==200
+              written=0
+              while block:=res.read(2**20):
+                  written+=len(block)
+                  assert written<=old_size
+                  out.write(block)
+          verify(scratch/old,old_sha,old_size)
+          with open(os.environ['GITHUB_ENV'],'a',encoding='utf-8') as f:
+              for k,v in {'TESSERACT_INSTALL_SCRATCH':scratch,'TESSERACT_PRIOR_INSTALLER':scratch/old,'TESSERACT_CURRENT_INSTALLER':scratch/built}.items():
+                  f.write(f'{k}={v}\n')
+          PY_CHECK
+      - name: Native package install, upgrade, reopen and rollback with fake Calendar only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $fixture=Join-Path $env:GITHUB_WORKSPACE 'app/fixtures/sample-data'
+          $script=Join-Path $env:GITHUB_WORKSPACE 'prototype/tauri-sidecar/test/desktop/v105-install/exact-sequence.mjs'
+          & node $script $env:TESSERACT_PRIOR_INSTALLER $env:TESSERACT_CURRENT_INSTALLER $fixture $env:TESSERACT_INSTALL_SCRATCH --installed --mock-calendar
+          if ($LASTEXITCODE -ne 0) { throw 'Exact installed smoke failed' }
