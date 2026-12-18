@@ -35,6 +35,8 @@ AI-native, local-first personal workspace: Projects, Learning, Skills, Goals, No
 
 ## Release notes
 
+For release decisions, follow the [owner-approved release policy](docs/RELEASING.md) at the source revision being assessed. Do not keep a separate gate list or add criteria without the project owner's approval.
+
 Every GitHub Release (stable and prerelease) must include the Windows install and restart block from [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Current phase
