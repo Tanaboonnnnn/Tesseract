@@ -14,6 +14,8 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 assert(process.argv[2], 'Pass the staged resources directory');
+const productRelease = process.argv[3] ?? '1.0.2';
+assert.match(productRelease, /^\d+\.\d+\.\d+$/);
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'tesseract smoke ไทย '));
 const root = path.join(tmp,'resources ทดสอบ'), data=path.join(tmp,'workspace ห้องเรียน'), home=path.join(tmp,'home'), empty=path.join(tmp,'empty');
 const win=process.platform==='win32';
@@ -53,7 +55,7 @@ try{
     }));
   }
   // The product version is additive; retain the pinned launcher protocol and independently calculated identity.
-  const expected={version:'0.6.8-rc.3',release:'1.0.2',build:hash.digest('hex'),workspace:createHash('sha256').update(win?real.toLowerCase():real).digest('hex')};
+  const expected={version:'0.6.8-rc.3',release:productRelease,build:hash.digest('hex'),workspace:createHash('sha256').update(win?real.toLowerCase():real).digest('hex')};
   const boot=async()=>{const start=performance.now(),s=launch([srv,'--desktop','--data',data,'--port',String(port)]);s.stdout.resume();
     let response;for(let t=0;t<200;t++){if(s.exitCode!==null)throw Error('server exited '+s.exitCode+' '+s.diag);try{response=await req(base+'/api/session');break;}catch{}await sleep(40);}
     assert(response?.ok);assert.deepEqual(await response.json(),{app:'tesseract',ok:true,local:true,desktop:expected});await assertDriveDisconnected(base);return [s,Math.round(performance.now()-start)];};
