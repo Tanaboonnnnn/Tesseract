@@ -1084,13 +1084,37 @@ export class Store {
     });
   }
 
+  /** Attach remote IDs to current rows without replaying snapshots taken before network I/O. */
+  linkGoogleEvents(links: ReadonlyMap<string, { previous: string | null; next: string | null }>, summary: string): void {
+    if (!links.size) return;
+    this.#writer.run(() => {
+      const events = this.#loadEvents();
+      let changed = false;
+      for (const event of events) {
+        const link = links.get(event.id);
+        if (!link || event.google_id !== link.previous || event.google_id === link.next) continue;
+        event.google_id = link.next;
+        changed = true;
+      }
+      if (changed) this.#saveEvents(events, "update", summary);
+    });
+  }
+
   /**
    * Batch write from a calendar sync: one change, one undo.
    * `upsert` replaces events by id (new ids are added); `remove` deletes ids. Returns how many events changed.
    */
-  applyEventSync(changes: { upsert: ScheduleEvent[]; remove: string[] }, summary: string): number {
+  applyEventSync(changes: { upsert: ScheduleEvent[]; remove: string[] }, summary: string, expected?: ReadonlyMap<string, ScheduleEvent>): number {
     return this.#writer.run(() => {
       const events = new Map(this.#loadEvents().map((e) => [e.id, e]));
+      // A different process can commit between planning the pull and acquiring the lock.
+      if (expected) {
+        for (const id of [...changes.upsert.map(e => e.id), ...changes.remove]) {
+          if (JSON.stringify(events.get(id)) !== JSON.stringify(expected.get(id))) {
+            throw new BrainError("CONFLICT", "Schedule changed during sync. Try again.");
+          }
+        }
+      }
       let changed = 0;
       for (const raw of changes.upsert) {
         const e = validate(EventSchema, raw, "synced event");

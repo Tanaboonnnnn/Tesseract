@@ -194,3 +194,74 @@ describe("two-way sync", () => {
     expect(google.calls.filter((c) => c.startsWith("insert"))).toEqual(["insert Gym"]);
   });
 });
+
+describe("edits while Google is responding", () => {
+  it.each(["edit", "delete", "patch", "retry"] as const)("preserves a concurrent %s across restart", async (scenario) => {
+    const { store, google, run, statePath } = setup();
+    const other = new Store({ dataDir: store.dataDir, agent: "web-ui", now: NOW });
+    const event = store.addEvent({ title: "Original", date: "2026-11-25" });
+    const key = `event:${event.id}`;
+    const edit = () => other.updateEvent(event.id, { title: "Latest", notes: "keep me" });
+    if (scenario === "patch") {
+      await run();
+      await run(); // Consume the insert echo before exercising a real PATCH.
+      store.updateEvent(event.id, { title: "Intermediate" });
+      const patch = google.api.patch;
+      google.api.patch = async (...args) => {
+        edit();
+        return patch(...args);
+      };
+      await run();
+    } else {
+      const insert = google.api.insert;
+      google.api.insert = async (cal, body) => {
+        if (body.summary === "Original") {
+          if (scenario === "delete") other.deleteEvent(event.id);
+          else edit();
+        } else if (scenario === "retry") {
+          throw new Error("offline");
+        }
+        return insert(cal, body);
+      };
+      if (scenario === "retry") {
+        await expect(run()).rejects.toThrow("offline");
+        expect(readState(statePath).last_sync).toBeNull();
+      } else await run();
+      google.api.insert = insert;
+    }
+
+    const reopened = new Store({ dataDir: store.dataDir, agent: "google-sync", now: NOW });
+    const expected = scenario === "delete" ? [] : ["Latest"];
+    expect.soft(reopened.listEvents().map(e => e.title)).toEqual(expected);
+    const restart = () => syncGoogle(reopened, google.api, { statePath, timeZone: TZ, now: NOW });
+    await restart();
+    expect(reopened.listEvents().map(e => e.title)).toEqual(expected);
+    if (scenario === "delete") expect(google.byKey(key)).toBeUndefined();
+    else {
+      expect(google.byKey(key)).toMatchObject({ summary: "Latest", description: "keep me" });
+      expect(reopened.getEvent(event.id).google_id).toBe(google.byKey(key)!.id);
+    }
+    expect(google.calls.filter(c => c === "insert Original")).toHaveLength(1);
+    await expect(restart()).resolves.toMatchObject({ pushed: 0, pulled: 0, removed: 0 });
+  });
+});
+
+it("recovers a replacement Google ID after a later insert fails", async () => {
+  const { store, google, run } = setup();
+  const first = store.addEvent({ title: "First", date: "2026-11-25" });
+  await run();
+  await run();
+  google.events.delete(store.getEvent(first.id).google_id!);
+  store.updateEvent(first.id, { title: "Replacement" });
+  store.addEvent({ title: "Second", date: "2026-11-26" });
+  const insert = google.api.insert;
+  google.api.insert = async (cal, body) => {
+    if (body.summary === "Second") throw new Error("offline");
+    return insert(cal, body);
+  };
+  await expect(run()).rejects.toThrow("offline");
+  google.api.insert = insert;
+  await run();
+  expect(google.calls.filter(call => call === "insert Replacement")).toHaveLength(1);
+  expect(store.getEvent(first.id).google_id).toBe(google.byKey(`event:${first.id}`)!.id);
+});

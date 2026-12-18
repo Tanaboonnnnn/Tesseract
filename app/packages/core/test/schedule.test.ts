@@ -107,3 +107,27 @@ describe("schedule view", () => {
     expect(codeOf(() => scheduleItems(store, "2026-01-01", "2026-12-31"))).toBe("VALIDATION");
   });
 });
+
+describe("calendar writer conflicts", () => {
+  it("rejects the entire stale pull even when edit timestamps match", () => {
+    const store = makeStore();
+    const first = store.addEvent({ title: "First", date: "2026-11-25" });
+    const second = store.addEvent({ title: "Second", date: "2026-11-25" });
+    const snapshot = new Map(store.listEvents().map(event => [event.id, event]));
+    store.updateEvent(second.id, { notes: "concurrent edit" });
+    const changes = { upsert: [{ ...first, title: "Remote" }], remove: [second.id] };
+    expect(codeOf(() => store.applyEventSync(changes, "pull", snapshot))).toBe("CONFLICT");
+    expect(store.getEvent(first.id)).toEqual(first);
+    expect(store.getEvent(second.id).notes).toBe("concurrent edit");
+  });
+
+  it("does not overwrite a newer link or log a skipped change", () => {
+    const store = makeStore();
+    const event = store.addEvent({ title: "First", date: "2026-11-25" });
+    store.linkGoogleEvents(new Map([[event.id, { previous: null, next: "new" }]]), "link");
+    const activity = store.listActivity();
+    store.linkGoogleEvents(new Map([[event.id, { previous: null, next: "stale" }]]), "late");
+    expect(store.getEvent(event.id).google_id).toBe("new");
+    expect(store.listActivity()).toEqual(activity);
+  });
+});

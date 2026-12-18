@@ -18,8 +18,8 @@ const KEY = "sb_key";
 export interface SyncState {
   sync_token: string | null;
   last_sync: string | null;
-  /** What was pushed, by key: Google id + content hash (skip unchanged). */
-  pushed: Record<string, { google_id: string; hash: string }>;
+  /** Last acknowledged write per key. Older caches omit the server timestamp and replaced ID. */
+  pushed: Record<string, { google_id: string; hash: string; updated?: string; replaces?: string }>;
 }
 
 export interface SyncResult {
@@ -193,7 +193,7 @@ async function doSync(store: Store, api: CalendarApi, options: SyncOptions): Pro
     store.updateGoogleSettings({ calendar_id: calendarId });
     state = emptyState();
     const stale = store.listEvents().filter((e) => e.google_id);
-    if (stale.length) store.applyEventSync({ upsert: stale.map((e) => ({ ...e, google_id: null })), remove: [] }, "reset Google ids (new calendar)");
+    store.linkGoogleEvents(new Map(stale.map(e => [e.id, { previous: e.google_id, next: null }])), "reset Google ids (new calendar)");
   }
 
   /* 2. pull changes made in Google */
@@ -225,6 +225,13 @@ async function doSync(store: Store, api: CalendarApi, options: SyncOptions): Pro
     }
     const fields = fromGoogle(g, timeZone);
     if (!fields) continue;
+    // The next incremental pull includes our own writes. Their server timestamp can
+    // postdate a local edit made while the request was outstanding.
+    if (mine) {
+      const receipt = state.pushed[`event:${mine.id}`];
+      if (receipt?.google_id === g.id && g.updated && receipt.updated === g.updated &&
+          receipt.hash === hashOf(toGoogle({ ...mine, ...fields }, timeZone))) continue;
+    }
     if (!mine) {
       if (key) continue; // deleted here; the push step removes it from Google
       const id = store.newEventId(fields.date, fields.title, taken);
@@ -234,41 +241,51 @@ async function doSync(store: Store, api: CalendarApi, options: SyncOptions): Pro
       upsert.set(mine.id, { ...mine, ...fields, google_id: g.id, updated: g.updated! });
     }
   }
-  const pulled = upsert.size || remove.size ? store.applyEventSync({ upsert: [...upsert.values()], remove: [...remove] }, "sync from Google Calendar") : 0;
+  const pulled = upsert.size || remove.size ? store.applyEventSync({ upsert: [...upsert.values()], remove: [...remove] }, "sync from Google Calendar", byId) : 0;
   state.sync_token = changes.nextSyncToken || null;
 
   /* 3. push the app's view */
   const want = desired(store, timeZone, store.today());
-  const idUpdates: ScheduleEvent[] = [];
+  const idUpdates = new Map<string, { previous: string | null; next: string }>();
   let pushed = 0;
   let removed = 0;
 
-  for (const [key, { body, event }] of want) {
-    const hash = hashOf(body);
-    const prev = state.pushed[key];
-    const gid = event?.google_id ?? prev?.google_id ?? null;
-    if (gid && prev?.hash === hash && prev.google_id === gid) continue;
-    let saved: GEvent;
-    try {
-      saved = gid ? await api.patch(calendarId, gid, body) : await api.insert(calendarId, body);
-    } catch (e) {
-      if (!(gid && e instanceof GoogleApiError && (e.status === 404 || e.status === 410))) throw e;
-      saved = await api.insert(calendarId, body); // gone in Google → create again
+  try {
+    for (const [key, { body, event }] of want) {
+      const hash = hashOf(body);
+      const prev = state.pushed[key];
+      // A fallback insert can succeed before the local batch commits.
+      const localId = event?.google_id;
+      const gid = localId && localId !== prev?.replaces ? localId : prev?.google_id;
+      if (gid && prev?.hash === hash && prev.google_id === gid) {
+        if (event && event.google_id !== gid) idUpdates.set(event.id, { previous: event.google_id, next: gid });
+        continue;
+      }
+      let saved: GEvent;
+      try {
+        saved = gid ? await api.patch(calendarId, gid, body) : await api.insert(calendarId, body);
+      } catch (e) {
+        if (!(gid && e instanceof GoogleApiError && (e.status === 404 || e.status === 410))) throw e;
+        saved = await api.insert(calendarId, body); // gone in Google → create again
+      }
+      const replaces = localId && localId !== saved.id ? localId : undefined;
+      state.pushed[key] = { google_id: saved.id, hash, updated: saved.updated, replaces };
+      if (event && event.google_id !== saved.id) idUpdates.set(event.id, { previous: event.google_id, next: saved.id });
+      pushed++;
     }
-    state.pushed[key] = { google_id: saved.id, hash };
-    if (event && event.google_id !== saved.id) idUpdates.push({ ...event, google_id: saved.id });
-    pushed++;
+    for (const [key, prev] of Object.entries(state.pushed)) {
+      if (want.has(key)) continue;
+      await api.remove(calendarId, prev.google_id);
+      delete state.pushed[key];
+      removed++;
+    }
+    store.linkGoogleEvents(idUpdates, "link events to Google Calendar");
+    state.last_sync = now().toISOString();
+  } finally {
+    // Retain acknowledged writes even if a later request or the local link fails.
+    // The cursor describes the pull already applied above. Only success advances last_sync.
+    writeJson(options.statePath, state);
   }
-  for (const [key, prev] of Object.entries(state.pushed)) {
-    if (want.has(key)) continue;
-    await api.remove(calendarId, prev.google_id);
-    delete state.pushed[key];
-    removed++;
-  }
-  if (idUpdates.length) store.applyEventSync({ upsert: idUpdates, remove: [] }, "link events to Google Calendar");
-
-  state.last_sync = now().toISOString();
-  writeJson(options.statePath, state);
   return { calendar_id: calendarId, pulled, pushed, removed, last_sync: state.last_sync };
 }
 
