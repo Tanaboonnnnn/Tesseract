@@ -1105,6 +1105,20 @@ export class Store {
     });
   }
 
+  /** Link metadata in the writer transaction. A reply must not recreate an item or replace its data. */
+  linkCalendarEvents(links: ReadonlyMap<string, { previous: string | null; next: string | null }>): void {
+    this.#writer.run(() => {
+      let changed = false;
+      const events = this.#loadEvents().map((event) => {
+        const link = links.get(event.id);
+        if (!link || event.google_id !== link.previous || link.next === link.previous) return event;
+        changed = true;
+        return validate(EventSchema, { ...event, google_id: link.next }, "linked calendar event");
+      });
+      if (changed) this.#saveEvents(events, "update", "link events to Google Calendar");
+    });
+  }
+
   /** New id for an event, unique among `taken`. Exposed for sync code creating events. */
   newEventId(date: string, title: string, taken: Set<string> = new Set(this.#loadEvents().map((e) => e.id))): string {
     return uniqueId(`${date}-${slugify(title)}`, taken);

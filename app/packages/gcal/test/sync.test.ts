@@ -1,6 +1,7 @@
 import { cpSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { resolveDataDir, Store } from "@tesseract/core";
 import { fromGoogle, GoogleApiError, readState, syncGoogle, type CalendarApi, type GEvent, type GEventBody } from "../src/index.ts";
@@ -94,6 +95,21 @@ describe("fromGoogle", () => {
 });
 
 describe("two-way sync", () => {
+  it("defers a contended Calendar profile without blocking a separate profile", async () => {
+    const a = setup();
+    const b = setup();
+    const lock = new DatabaseSync(a.statePath + ".lock.sqlite");
+    lock.exec("BEGIN IMMEDIATE");
+    try {
+      await expect(a.run()).rejects.toThrow("Another process is syncing this Google Calendar profile");
+      expect(a.google.calls).toEqual([]);
+      await expect(b.run()).resolves.toMatchObject({ calendar_id: "cal-1" });
+    } finally {
+      lock.close();
+    }
+    await expect(a.run()).resolves.toMatchObject({ calendar_id: "cal-1" });
+  });
+
   it("creates the Tesseract calendar and pushes events, dues, exams and classes", async () => {
     const { store, google, run } = setup();
     store.addEvent({ title: "Study pods", date: "2026-11-25", start: "14:00", end: "16:00" });
@@ -132,6 +148,94 @@ describe("two-way sync", () => {
     google.userEdit(gid, { status: "cancelled" });
     await run();
     expect(store.listEvents()).toEqual([]);
+  });
+
+  it.each(["cancelled", "confirmed"] as const)("preserves the currently linked item when cached provider data is %s", async (status) => {
+    const { store, google, run } = setup();
+    const e = store.addEvent({ title: "Current study event", date: "2026-11-25" });
+    await run();
+    const linked = store.getEvent(e.id);
+    const archived = google.userCreate("cal-1", {
+      summary: "Archived study event",
+      start: { date: "2026-11-25" },
+      end: { date: "2026-11-26" },
+      extendedProperties: { private: { sb_key: "event:" + e.id } },
+    });
+    google.userEdit(archived.id, { status });
+    google.calls.length = 0;
+    expect(await run()).toMatchObject({ pulled: 0, pushed: 0, removed: 0 });
+    expect(store.getEvent(e.id)).toEqual(linked);
+    expect(google.events.get(linked.google_id!)).toMatchObject({ status: "confirmed", summary: e.title });
+    expect(google.calls).toEqual([]);
+  });
+
+  it("preserves a local edit made while linking a Calendar event", async () => {
+    const { store, google, run } = setup();
+    const e = store.addEvent({ title: "Original study event", date: "2026-11-25" });
+    const insert = google.api.insert;
+    google.api.insert = async (calendarId, body) => {
+      const saved = await insert(calendarId, body);
+      if (body.summary === e.title) store.updateEvent(e.id, { title: "Latest local title", notes: "Latest local notes" });
+      return saved;
+    };
+    await run();
+    const linked = store.getEvent(e.id);
+    expect(linked).toMatchObject({ title: "Latest local title", notes: "Latest local notes", google_id: expect.any(String) });
+    await run();
+    expect(store.getEvent(e.id)).toMatchObject({ title: "Latest local title", notes: "Latest local notes", google_id: linked.google_id });
+    expect(google.events.get(linked.google_id!)).toMatchObject({ summary: "Latest local title", description: "Latest local notes" });
+  });
+
+  it("does not recreate a local event removed while linking it to Calendar", async () => {
+    const { store, google, run } = setup();
+    const e = store.addEvent({ title: "Discarded study event", date: "2026-11-25" });
+    const insert = google.api.insert;
+    google.api.insert = async (calendarId, body) => {
+      const saved = await insert(calendarId, body);
+      if (body.summary === e.title) store.deleteEvent(e.id);
+      return saved;
+    };
+    await run();
+    expect(store.listEvents()).not.toContainEqual(expect.objectContaining({ id: e.id }));
+    await run();
+    expect(store.listEvents()).not.toContainEqual(expect.objectContaining({ id: e.id }));
+    expect(google.byKey("event:" + e.id)).toBeUndefined();
+  });
+
+  it("preserves a newer local intent when a previously sent Calendar change returns after an unconfirmed write", async () => {
+    const { store, google, run } = setup();
+    const e = store.addEvent({ title: "Original study event", date: "2026-11-25" });
+    await run();
+    const id = store.getEvent(e.id).google_id!;
+    const patch = google.api.patch;
+    let uncertain = true;
+    google.api.patch = async (calendarId, eventId, body) => {
+      const saved = await patch(calendarId, eventId, body);
+      if (uncertain && eventId === id) {
+        uncertain = false;
+        throw new Error("Temporary fixture response failure");
+      }
+      return saved;
+    };
+    store.updateEvent(e.id, { title: "Earlier local change" });
+    await expect(run()).rejects.toThrow("Temporary fixture response failure");
+    store.updateEvent(e.id, { title: "Latest local change" });
+    await run();
+    expect(store.getEvent(e.id)).toMatchObject({ title: "Latest local change", google_id: id });
+    expect(google.events.get(id)?.summary).toBe("Latest local change");
+  });
+
+  it("accepts a genuine newer Calendar edit even when it repeats acknowledged content", async () => {
+    const { store, google, run } = setup();
+    const e = store.addEvent({ title: "Original study event", date: "2026-11-25" });
+    await run();
+    const id = store.getEvent(e.id).google_id!;
+    store.updateEvent(e.id, { title: "Acknowledged title" });
+    await run();
+    store.updateEvent(e.id, { title: "Local draft title" });
+    google.userEdit(id, { summary: "Acknowledged title" });
+    await run();
+    expect(store.getEvent(e.id)).toMatchObject({ title: "Acknowledged title", google_id: id });
   });
 
   it("imports events created in the Tesseract calendar and tags them", async () => {

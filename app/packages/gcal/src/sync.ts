@@ -7,19 +7,25 @@
  * - Other calendars (`pull_calendars`) are read-only and never written to data/.
  * All data writes go through Store (logged as the store's agent, e.g. "google-sync").
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { courseSlots, type ScheduleEvent, type ScheduleItem, type Store } from "@tesseract/core";
 import { GoogleApiError, type CalendarApi, type GEvent, type GEventBody } from "./api.ts";
 import { readJson, writeJson } from "./files.ts";
 
 export const CALENDAR_NAME = "Tesseract";
 const KEY = "sb_key";
+const WRITE = "tesseract_write";
+type PendingWrite = { keyHash: string; googleId: string; hash: string; marker: string; superseded?: true };
+type PendingWrites = { calendarId: string; writes: PendingWrite[] };
 
 export interface SyncState {
   sync_token: string | null;
   last_sync: string | null;
   /** What was pushed, by key: Google id + content hash (skip unchanged). */
-  pushed: Record<string, { google_id: string; hash: string }>;
+  pushed: Record<string, { google_id: string; hash: string; providerUpdated?: string }>;
 }
 
 export interface SyncResult {
@@ -43,6 +49,32 @@ const emptyState = (): SyncState => ({ sync_token: null, last_sync: null, pushed
 
 export function readState(path: string): SyncState {
   return { ...emptyState(), ...readJson<SyncState>(path) };
+}
+
+// Do not treat a missing acknowledgement as proof a PATCH was not applied.
+// Store only the identity, app fingerprint and opaque marker, never event contents.
+function readPendingWrites(path: string, calendarId: string): PendingWrites {
+  let raw: string;
+  try { raw = readFileSync(path, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { calendarId, writes: [] };
+    throw new Error("Calendar could not read pending sync state");
+  }
+  try {
+    const pending = JSON.parse(raw) as PendingWrites;
+    if (!pending || pending.calendarId !== calendarId || !Array.isArray(pending.writes) ||
+        pending.writes.some((w) => !w || !/^[a-f0-9]{64}$/.test(w.keyHash) ||
+          typeof w.googleId !== "string" || !w.googleId || !/^[a-f0-9]{40}$/.test(w.hash) ||
+          (!/^[a-f0-9-]{36}$/.test(w.marker) || (w.superseded !== undefined && w.superseded !== true)))) throw new Error();
+    return pending;
+  } catch {
+    throw new Error("Calendar has invalid pending sync state");
+  }
+}
+
+function writePendingWrites(path: string, pending: PendingWrites): void {
+  try { writeJson(path, pending); }
+  catch { throw new Error("Calendar could not save pending sync state"); }
 }
 
 export const localTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -113,6 +145,7 @@ export function toGoogle(e: ScheduleEvent, timeZone: string): GEventBody {
 }
 
 const hashOf = (body: GEventBody) => createHash("sha1").update(JSON.stringify(body)).digest("hex");
+const fingerprint = (id: string) => createHash("sha256").update(id).digest("hex");
 
 const sameFields = (a: EventFields, b: EventFields) =>
   a.title === b.title && a.date === b.date && a.start === b.start && a.end === b.end && a.notes === b.notes;
@@ -173,12 +206,38 @@ function desired(store: Store, timeZone: string, today: string): Map<string, { b
 
 /* ---------- sync ---------- */
 
-let running: Promise<SyncResult> | null = null;
+const running = new Map<string, Promise<SyncResult>>();
 
-/** One sync at a time per process; a second call joins the running one. */
+/** One sync per profile. Independent processes share the same OS-backed lease
+ * as the workspace writer uses, on a separate empty database for Calendar.
+ * The lease never holds the study workspace lock over provider I/O. */
 export function syncGoogle(store: Store, api: CalendarApi, options: SyncOptions): Promise<SyncResult> {
-  running ??= doSync(store, api, options).finally(() => (running = null));
-  return running;
+  const statePath = resolve(options.statePath);
+  const key = process.platform === "win32" ? statePath.toLowerCase() : statePath;
+  const active = running.get(key);
+  if (active) return active;
+  const next = syncUnderLease(store, api, { ...options, statePath }).finally(() => { running.delete(key); });
+  running.set(key, next);
+  return next;
+}
+
+async function syncUnderLease(store: Store, api: CalendarApi, options: SyncOptions): Promise<SyncResult> {
+  let lease: DatabaseSync | undefined;
+  const dir = dirname(options.statePath);
+  const file = options.statePath + ".lock.sqlite";
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.nlink !== 1 || stat.size !== 0)) throw new Error();
+    lease = new DatabaseSync(file);
+    lease.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE");
+  } catch (error) {
+    lease?.close();
+    if ((error as { errcode?: number }).errcode === 5) throw new Error("Another process is syncing this Google Calendar profile");
+    throw new Error("Calendar could not claim its local sync profile");
+  }
+  try { return await doSync(store, api, options); }
+  finally { lease.close(); }
 }
 
 async function doSync(store: Store, api: CalendarApi, options: SyncOptions): Promise<SyncResult> {
@@ -192,9 +251,17 @@ async function doSync(store: Store, api: CalendarApi, options: SyncOptions): Pro
     calendarId = (await api.createCalendar(CALENDAR_NAME, timeZone)).id;
     store.updateGoogleSettings({ calendar_id: calendarId });
     state = emptyState();
-    const stale = store.listEvents().filter((e) => e.google_id);
-    if (stale.length) store.applyEventSync({ upsert: stale.map((e) => ({ ...e, google_id: null })), remove: [] }, "reset Google ids (new calendar)");
+    const stale = new Map(store.listEvents().filter((e) => e.google_id).map((e) => [e.id, { previous: e.google_id, next: null }]));
+    if (stale.size) store.linkCalendarEvents(stale);
   }
+
+  const pendingPath = options.statePath + ".pending-writes-" + fingerprint(calendarId);
+  const pending = readPendingWrites(pendingPath, calendarId);
+  const confirmedMarkers = new Set<string>();
+  const retiredWrites = new Set<string>();
+  const latestAcknowledged = new Set<string>();
+  const repair = new Set<string>();
+  const pair = (keyHash: string, googleId: string) => JSON.stringify([keyHash, googleId]);
 
   /* 2. pull changes made in Google */
   let changes;
@@ -214,10 +281,15 @@ async function doSync(store: Store, api: CalendarApi, options: SyncOptions): Pro
   for (const g of changes.items) {
     const key = g.extendedProperties?.private?.[KEY];
     if (key && !key.startsWith("event:")) {
-      if (g.status === "cancelled") delete state.pushed[key]; // deleted in Google → pushed again
+      if (g.status === "cancelled" && state.pushed[key]?.google_id === g.id) {
+        delete state.pushed[key]; // only the current one-way record can be retired
+      }
       continue;
     }
-    const mine = (key ? byId.get(key.slice("event:".length)) : undefined) ?? byGoogle.get(g.id);
+    // An app key describes the intended local item, not a provider record's
+    // current identity. A retired provider ID must not edit or delete its replacement.
+    const mine = byGoogle.get(g.id);
+    if (key && (!mine || key !== "event:" + mine.id)) continue;
     const googleNewer = (ev: ScheduleEvent) => (g.updated ?? "") > ev.updated;
     if (g.status === "cancelled") {
       if (mine && googleNewer(mine)) remove.add(mine.id);
@@ -226,12 +298,26 @@ async function doSync(store: Store, api: CalendarApi, options: SyncOptions): Pro
     const fields = fromGoogle(g, timeZone);
     if (!fields) continue;
     if (!mine) {
-      if (key) continue; // deleted here; the push step removes it from Google
       const id = store.newEventId(fields.date, fields.title, taken);
       taken.add(id);
       upsert.set(id, { id, ...fields, links: [], google_id: g.id, updated: g.updated ?? now().toISOString() });
-    } else if (!sameFields(mine, fields) && googleNewer(mine)) {
-      upsert.set(mine.id, { ...mine, ...fields, google_id: g.id, updated: g.updated! });
+    } else {
+      const synced = { ...mine, ...fields, google_id: g.id, updated: g.updated ?? mine.updated };
+      const appKey = "event:" + mine.id;
+      const prior = state.pushed[appKey];
+      const hash = hashOf(toGoogle(synced, timeZone));
+      const writer = g.extendedProperties?.private?.[WRITE];
+      // Only suppress an echo of a recorded app write or the exact acknowledged
+      // provider revision. Other changes still follow normal conflict rules.
+      const keyHash = fingerprint(appKey);
+      const ownWrite = pending.writes.find((w) => w.keyHash === keyHash && w.googleId === g.id && w.marker === writer && w.hash === hash);
+      if (ownWrite) {
+        confirmedMarkers.add(ownWrite.marker);
+        if (!sameFields(mine, fields)) repair.add(appKey);
+        continue;
+      }
+      if (prior?.google_id === g.id && !!g.updated && g.updated === prior.providerUpdated && prior.hash === hash) continue;
+      if (!sameFields(mine, fields) && googleNewer(mine)) upsert.set(mine.id, synced);
     }
   }
   const pulled = upsert.size || remove.size ? store.applyEventSync({ upsert: [...upsert.values()], remove: [...remove] }, "sync from Google Calendar") : 0;
@@ -239,36 +325,69 @@ async function doSync(store: Store, api: CalendarApi, options: SyncOptions): Pro
 
   /* 3. push the app's view */
   const want = desired(store, timeZone, store.today());
-  const idUpdates: ScheduleEvent[] = [];
+  const links = new Map<string, { previous: string | null; next: string }>();
   let pushed = 0;
   let removed = 0;
 
   for (const [key, { body, event }] of want) {
     const hash = hashOf(body);
     const prev = state.pushed[key];
-    const gid = event?.google_id ?? prev?.google_id ?? null;
-    if (gid && prev?.hash === hash && prev.google_id === gid) continue;
+    const gid = event ? event.google_id : prev?.google_id ?? null;
+    const keyHash = fingerprint(key);
+    const scoped = event && gid ? pending.writes.filter((w) => w.keyHash === keyHash && w.googleId === gid) : [];
+    if (gid && prev?.hash === hash && prev.google_id === gid && !repair.has(key) && !scoped.some((w) => !w.superseded)) continue;
+    let update = body;
+    let marker: string | undefined;
+    if (event && gid) {
+      const existing = scoped.find((w) => w.hash === hash);
+      if (!existing && scoped.length >= 8) throw new Error("Calendar could not reconcile pending changes for an event");
+      marker = existing?.marker ?? randomUUID();
+      if (!existing) {
+        pending.writes.push({ keyHash, googleId: gid, hash, marker });
+        writePendingWrites(pendingPath, pending);
+      }
+      update = { ...body, extendedProperties: { private: { ...body.extendedProperties?.private, [WRITE]: marker } } };
+    }
     let saved: GEvent;
+    let replacing = false;
     try {
-      saved = gid ? await api.patch(calendarId, gid, body) : await api.insert(calendarId, body);
+      saved = gid ? await api.patch(calendarId, gid, update) : await api.insert(calendarId, body);
     } catch (e) {
       if (!(gid && e instanceof GoogleApiError && (e.status === 404 || e.status === 410))) throw e;
+      replacing = true;
       saved = await api.insert(calendarId, body); // gone in Google → create again
     }
-    state.pushed[key] = { google_id: saved.id, hash };
-    if (event && event.google_id !== saved.id) idUpdates.push({ ...event, google_id: saved.id });
+    if (!saved?.id || typeof saved.id !== "string" || (gid && !replacing && saved.id !== gid)) {
+      throw new Error("Calendar did not confirm the written event identity");
+    }
+    state.pushed[key] = { google_id: saved.id, hash, ...(saved.updated ? { providerUpdated: saved.updated } : {}) };
+    if (event && gid && replacing) retiredWrites.add(pair(keyHash, gid));
+    else if (marker && gid && saved.updated) {
+      confirmedMarkers.add(marker);
+      latestAcknowledged.add(pair(keyHash, gid));
+    }
+    if (event && event.google_id !== saved.id) links.set(event.id, { previous: event.google_id, next: saved.id });
     pushed++;
   }
   for (const [key, prev] of Object.entries(state.pushed)) {
     if (want.has(key)) continue;
     await api.remove(calendarId, prev.google_id);
     delete state.pushed[key];
+    retiredWrites.add(pair(fingerprint(key), prev.google_id));
     removed++;
   }
-  if (idUpdates.length) store.applyEventSync({ upsert: idUpdates, remove: [] }, "link events to Google Calendar");
+  if (links.size) store.linkCalendarEvents(links);
 
   state.last_sync = now().toISOString();
   writeJson(options.statePath, state);
+  // An acknowledgement settles its own marker, not earlier uncertain
+  // requests for this same object. Retire all only when that ID was removed.
+  const unsettled = pending.writes.filter((w) => !confirmedMarkers.has(w.marker) && !retiredWrites.has(pair(w.keyHash, w.googleId)));
+  const writes = unsettled.map((w) => !w.superseded && latestAcknowledged.has(pair(w.keyHash, w.googleId))
+    ? { ...w, superseded: true as const } : w);
+  if (unsettled.length !== pending.writes.length || writes.some((w, i) => w !== unsettled[i])) {
+    writePendingWrites(pendingPath, { calendarId, writes });
+  }
   return { calendar_id: calendarId, pulled, pushed, removed, last_sync: state.last_sync };
 }
 
