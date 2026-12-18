@@ -58,7 +58,7 @@ try{
   const expected={version:'0.6.8-rc.3',release:productRelease,build:hash.digest('hex'),workspace:createHash('sha256').update(win?real.toLowerCase():real).digest('hex')};
   const boot=async()=>{const start=performance.now(),s=launch([srv,'--desktop','--data',data,'--port',String(port)]);s.stdout.resume();
     let response;for(let t=0;t<200;t++){if(s.exitCode!==null)throw Error('server exited '+s.exitCode+' '+s.diag);try{response=await req(base+'/api/session');break;}catch{}await sleep(40);}
-    assert(response?.ok);assert.deepEqual(await response.json(),{app:'tesseract',ok:true,local:true,desktop:expected});await assertDriveDisconnected(base);return [s,Math.round(performance.now()-start)];};
+    assert(response?.ok);assert.deepEqual(await response.json(),{app:'tesseract',ok:true,local:true,desktop:expected});await assertDriveDisconnected(base, { requirePublicationPending: productRelease === '1.0.6' });return [s,Math.round(performance.now()-start)];};
   let [s,cold]=await boot();metrics.firstSpawnToExactSessionMs=cold;metrics.serverResidentAtReadyKiB=await rss(s.pid);
   const page=await (await req(base)).text();assert.equal(page,await fs.readFile(path.join(web,'index.html'),'utf8'));
   const asset=page.match(/src="([^"]+\.js)"/)?.[1];assert(asset);const u=new URL(asset,base);assert.equal(u.origin,base);

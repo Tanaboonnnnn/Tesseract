@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const candidate = '1.0.6';
 const previous = '1.0.4';
-const scope = 'qa/tesseract-drive-1.0.6-native';
+const scope = 'qa/tesseract-drive-1.0.6-retest';
 const product = 'Tesseract Desktop Candidate';
 const packageName = 'tesseract-desktop-candidate';
 const win = process.platform === 'win32';
@@ -24,7 +24,7 @@ assert.equal(process.arch, 'x64');
 assert(win || (process.platform === 'linux' && /(?:^|\n)VERSION_ID="24\.04"(?:\n|$)/.test(readFileSync('/etc/os-release', 'utf8'))));
 assert(temp && isAbsolute(temp));
 const args = process.argv.slice(2);
-assert(args.length === 1 && ['collect', 'install'].includes(args[0]));
+assert(args.length === 1 && args[0] === 'install');
 const root = fileURLToPath(new URL('../../../../', import.meta.url));
 const git = (...argv) => cmd('git', argv, { cwd: root }).trim();
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -52,26 +52,14 @@ function fields(file) {
 
 assert.equal(git('rev-parse', 'HEAD'), sha);
 const policy = git('rev-parse', 'HEAD:docs/RELEASING.md');
-const run = process.env.GITHUB_RUN_ID + '/' + process.env.GITHUB_RUN_ATTEMPT;
+const verifier = process.env.GITHUB_RUN_ID + '/' + process.env.GITHUB_RUN_ATTEMPT;
+const source = '704e84df7ac128c2e055d1a632041e36e7647dc8';
+const producer = '50230863275/1';
 
-if (args[0] === 'collect') {
-  const bundle = join(root, 'prototype/tauri-sidecar/src-tauri/target', win ? 'candidate' : 'candidate-linux', target,
-    'release', 'bundle', win ? 'nsis' : 'deb');
-  const proof = fields(join(bundle, win ? 'candidate-build.json' : 'candidate-linux-build.json'));
-  assert.equal(proof.version, candidate);
-  assert.equal(proof.target, target);
-  assert.match(proof.filename, win ? /^[A-Za-z0-9_. -]+_x64-setup\.exe$/i : /^Tesseract-Desktop-Candidate-ubuntu-24\.04-amd64\.deb$/);
-  const pkg = join(bundle, proof.filename);
-  const bytes = inspected(pkg);
-  assert.deepEqual(bytes, { bytes: proof.setupBytes, sha256: proof.setupSha256 });
-  mkdirSync(input);
-  copyFileSync(pkg, actual, constants.COPYFILE_EXCL);
-  assert.deepEqual(inspected(actual), bytes);
-  writeFileSync(join(input, 'input.json'), JSON.stringify({ source: sha, policy, run, target, candidate, ...bytes }) + '\n');
-} else {
+{
   assert.deepEqual(readdirSync(input).sort(), [fileName(candidate), 'input.json'].sort());
   const receipt = fields(join(input, 'input.json'));
-  assert.deepEqual(receipt, { source: sha, policy, run, target, candidate, ...inspected(actual) });
+  assert.deepEqual(receipt, { source, policy, run: producer, target, candidate, ...inspected(actual) });
 
   // Published older package is only the previous-install comparator; never an output.
   const oldPin = win ? { bytes: 27888010, sha256: '2f3769cae94302a5ffeb1b08957c3a6caec1bbe2fe854ebc31beada080a0c059' }
@@ -145,7 +133,7 @@ if (args[0] === 'collect') {
   retained();
 
   mkdirSync(out);
-  writeFileSync(join(out, 'installer-proof.json'), JSON.stringify({ ...receipt, scope: 'native installer and installed local backend',
+  writeFileSync(join(out, 'installer-proof.json'), JSON.stringify({ ...receipt, verifier, verifierSource: sha, scope: 'native installer and installed local backend',
     upgradeFrom: previous, rollbackTo: previous, retainedSyntheticWorkspace: true, liveGoogleDrive: 'NOT_RUN',
     liveGoogleOAuth: 'NOT_RUN', releasePublished: false }) + '\n');
   const proofPackage = join(out, fileName(candidate));
