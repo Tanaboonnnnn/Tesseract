@@ -34,16 +34,26 @@ const driveIssues = {
   internal: "An unexpected app error stopped sync. Keep your workspace and report the code below if it happens again.",
   unavailable: "Could not reach Google Drive. Check the connection and try again.",
 } as const;
-function issueDetails(code: string) {
+const workspacePathHints = {
+  PATH_COLLISION: "Some names in this computer’s workspace would be treated as the same name. Keep both files and a backup; review their names before trying again.",
+  UNSAFE_PATH: "Sync could not verify a path in the local workspace. Check whether it is on a redirected or linked folder, or includes an unsupported name. Keep your data unchanged.",
+  UNSUPPORTED_FILESYSTEM: "Sync could not verify this computer’s workspace filesystem. Keep the original workspace and its backup.",
+  INVALID_PATH: "Open the intended local Tesseract workspace on this computer and check that its folder and names are valid. The Google Drive folder is not the cause reported here.",
+  WRONG_FOLDER: "Open the intended local Tesseract workspace, not a general folder such as your home folder. Keep the existing files; changing the Google Drive folder won’t fix this.",
+  OVERLAP: "The local workspace and sync’s temporary location overlap. Keep the existing workspace and backup; check that temporary locations are outside the workspace.",
+} as const;
+function issueDetails(code: string, detail?: string) {
   const safe = Object.hasOwn(driveIssues, code) ? code as keyof typeof driveIssues : "unavailable";
-  return { code: safe, text: driveIssues[safe] };
+  const reason = safe === "local-path" && detail && Object.hasOwn(workspacePathHints, detail)
+    ? detail as keyof typeof workspacePathHints : undefined;
+  return { code: safe, text: reason ? workspacePathHints[reason] : driveIssues[safe], reason };
 }
-function DriveIssueNote({ code }: { code: string }) {
-  const issue = issueDetails(code);
+function DriveIssueNote({ code, reason }: { code: string; reason?: string }) {
+  const issue = issueDetails(code, reason);
   return (
     <div role="alert" className="space-y-1 border-l-2 border-amber-500 pl-3">
       <p>{issue.text}</p>
-      <p className="text-xs muted">Error code: <code>{issue.code}</code></p>
+      <p className="text-xs muted">Error code: <code>{issue.code}</code>{issue.reason && <> · <code>{issue.reason}</code></>}</p>
     </div>
   );
 }
@@ -124,7 +134,7 @@ function DriveControls({ state, checking, check }: { state: DriveState; checking
   return (
     <div className="space-y-3">
       <p>When connected, Tesseract checks for changes each time it opens. Sync manually before switching computers. You can keep working offline.</p>
-      {failed && <DriveIssueNote code={failed} />}
+      {failed && <DriveIssueNote code={failed} reason={change.error || state.restorePending ? undefined : state.error?.reason} />}
       {state.publicationPending && !busy && (
         <p role="status" className="text-xs muted">
           Drive has not confirmed the earlier attempt. Checking again only verifies that attempt. You can keep studying offline in this workspace.

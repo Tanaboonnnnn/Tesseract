@@ -138,6 +138,28 @@ describe("Google Drive in Settings", () => {
     expect(html).toContain("<code>" + code + "</code>");
     expect(html).not.toContain("provider string");
   });
+  it.each([
+    ["PATH_COLLISION","would be treated as the same name"],
+    ["UNSAFE_PATH","redirected or linked folder"],
+    ["UNSUPPORTED_FILESYSTEM","workspace filesystem"],
+    ["INVALID_PATH","folder and names are valid"],
+    ["WRONG_FOLDER","not a general folder"],
+    ["OVERLAP","temporary location overlap"],
+  ])("renders the safe local workspace hint for %s", (reason, text) => {
+    const html = render({ phase:"error", error:{ code:"local-path", reason, message:"private/local/path" } });
+    expect(html).toContain(text);
+    expect(html).toContain("<code>local-path</code>");
+    expect(html).toContain("<code>" + reason + "</code>");
+    expect(html).not.toContain("private/local/path");
+  });
+  it("never renders unknown, unrelated or restore-pending workspace reasons", () => {
+    const status = render({ phase:"error", error:{code:"local-path",reason:"private@example.invalid",message:"sensitive"} });
+    expect(status).toContain("workspace path is unsupported");
+    expect(status).not.toContain("private@example.invalid");
+    expect(status).not.toContain("sensitive");
+    expect(render({phase:"error",error:{code:"folder",reason:"WRONG_FOLDER",message:""}})).not.toContain("WRONG_FOLDER");
+    expect(render({phase:"error",restorePending:true,error:{code:"local-path",reason:"WRONG_FOLDER",message:""}})).not.toContain("WRONG_FOLDER");
+  });
   it("does not render unrecognized provider codes as support metadata", () => {
     const html = render({ phase: "error", error: { code: "sensitive-provider-id", message: "provider string" } });
     expect(html).toContain("<code>unavailable</code>");

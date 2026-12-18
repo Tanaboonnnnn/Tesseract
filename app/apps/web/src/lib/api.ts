@@ -92,7 +92,7 @@ export type DriveState = {
   publicationPending?: boolean;
   phase: "disconnected" | "choose-folder" | "idle" | "syncing" | "current" | "review" | "conflict" | "error";
   lastSync: string | null;
-  error: { code: string; message: string } | null;
+  error: { code: string; message: string; reason?: string } | null;
   incoming: {
     id: string;
     createdAt: string;

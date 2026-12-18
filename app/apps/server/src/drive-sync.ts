@@ -24,7 +24,8 @@ type Saved = {
   lastSync:string|null; applying:null|{before:string;target:Anchor;backup:string};
 };
 type Index = ReturnType<typeof indexDrive>;
-type Issue = {code:string;message:string};
+type WorkspacePathReason = "PATH_COLLISION"|"UNSAFE_PATH"|"UNSUPPORTED_FILESYSTEM"|"INVALID_PATH"|"WRONG_FOLDER"|"OVERLAP";
+type Issue = {code:string;message:string;reason?:WorkspacePathReason};
 type Incoming = {id:string;createdAt:string;summary:DriveSummary};
 type Phase = "disconnected"|"choose-folder"|"idle"|"syncing"|"current"|"review"|"conflict"|"error";
 type Options = {dir?:string; provider?:DriveProvider; calendarLinked?:()=>boolean};
@@ -70,7 +71,8 @@ export function driveIssue(e:unknown):Issue {
       return {code:"local-classroom",message:"Could not verify Classroom data. Do not remove database files or journals."};
     case "PATH_COLLISION": case "UNSAFE_PATH": case "UNSUPPORTED_FILESYSTEM": case "INVALID_PATH":
     case "WRONG_FOLDER": case "OVERLAP":
-      return {code:"local-path",message:"A workspace path, filename or filesystem is not safe to sync."};
+      return {code:"local-path",message:"A workspace path, filename or filesystem is not safe to sync.",
+        ...(workspace ? {reason:code} : {})};
     case "INVALID_DRIVE_SNAPSHOT": case "INVALID_RECORD": case "INVALID_RECORD_ID": case "UNSUPPORTED_RECORD":
     case "INVALID_RESUME": case "OUTPUT_MISMATCH":
       return {code:"local-invalid",message:"Could not safely validate workspace data. Keep the original files."};

@@ -9,7 +9,7 @@
   }]}},
   "productName": "Tesseract Desktop Candidate",
   "mainBinaryName": "tesseract-desktop-candidate",
-  "version": "1.0.4",
+  "version": "1.0.6",
   "identifier": "dev.tesseract.desktop-candidate",
   "bundle": {
     "targets": [

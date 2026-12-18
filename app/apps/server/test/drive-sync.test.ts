@@ -24,6 +24,14 @@ describe("safe Drive diagnostics",()=>{
       expect(JSON.stringify(issue)).not.toContain("DO-NOT-EXPOSE");
     }
   });
+  it.each(["PATH_COLLISION","UNSAFE_PATH","UNSUPPORTED_FILESYSTEM","INVALID_PATH","WRONG_FOLDER","OVERLAP"])(
+    "returns only the safe typed local-workspace reason %s",(reason)=>{
+      expect(driveIssue(new DriveWorkspaceError(reason))).toEqual({
+        code:"local-path",reason,message:"A workspace path, filename or filesystem is not safe to sync.",
+      });
+      expect(driveIssue(Object.assign(new Error("private/local/path"),{code:reason}))).not.toHaveProperty("reason");
+    },
+  );
   it("does not blame disk for an unrelated failure or disclose native error content",()=>{
     const raw=new Error("DONOTPRINT secret/path");
     expect(driveIssue(raw).code).toBe("internal");
@@ -70,6 +78,41 @@ function cloud() {
   return {files,provider,io,faults,device,changeAccount:(id:string)=>{account={...owner,id};}};
 }
 describe("desktop Drive synchronization",()=>{
+  it("reports the local workspace check without uploading, then clears the reason on success",async()=>{
+    const {device,io}=cloud(), a=device("private-local-workspace");
+    a.store.createNote({id:"local-note",title:"Local note",body:"Test data"});
+    await a.service.choose({id:folder.id});
+    const profile=join(a.profile,"drive-sync.json");
+    const before=readFileSync(profile,"utf8");
+    const host="127.0.0.1:4320";
+    const app=createApp(a.store,{drive:a.service,allowedHosts:[host],token:"fixture",remoteAddress:()=>"127.0.0.1"});
+    const run=()=>app.request("http://"+host+"/api/drive/sync",{
+      method:"POST",headers:{host,origin:"http://"+host,"content-type":"application/json"},body:"{}",
+    });
+    const read=()=>app.request("http://"+host+"/api/drive",{headers:{host}});
+    const tempName=process.platform==="win32" ? "TEMP" : "TMPDIR";
+    const originalTemp=process.env[tempName];
+    try {
+      // Intentionally overlap only this fixture workspace with the temp root.
+      process.env[tempName]=a.dataDir;
+      expect((await run()).status).toBe(200);
+      await a.service.settled();
+      const failed=await (await read()).json();
+      expect(failed).toMatchObject({phase:"error",error:{code:"local-path",reason:"OVERLAP"}});
+      expect(JSON.stringify(failed.error)).not.toContain("private-local-workspace");
+      expect(io.sent).toBe(0);
+      expect(readFileSync(profile,"utf8")).toBe(before);
+    } finally {
+      if(originalTemp===undefined)delete process.env[tempName];
+      else process.env[tempName]=originalTemp;
+    }
+
+    expect((await run()).status).toBe(200);
+    await a.service.settled();
+    expect(await (await read()).json()).toMatchObject({phase:"current",error:null});
+    expect(io.sent).toBeGreaterThan(0);
+  });
+
 
   it.each(["block","manifest","block after visible manifest"] as const)("confirms an acknowledged %s after one incomplete list without writing it again",async(kind)=>{
     const {device,files,provider,io}=cloud(),a=device("sender");

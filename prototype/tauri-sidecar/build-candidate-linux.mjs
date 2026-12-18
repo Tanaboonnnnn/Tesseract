@@ -15,7 +15,7 @@ assert(/(?:^|\n)ID="?ubuntu"?(?:\n|$)/.test(osRelease) && /(?:^|\n)VERSION_ID="?
 const root = fileURLToPath(new URL('.', import.meta.url));
 const app = path.join(root, 'src-tauri');
 const configName = 'tauri.candidate-linux.conf.json';
-const debVersion = '1.0.4';
+const debVersion = '1.0.6';
 const config = JSON.parse(await fs.readFile(path.join(app, configName), 'utf8'));
 const cli = '@tauri-apps/cli@2.13.0';
 const triple = 'x86_64-unknown-linux-gnu';
