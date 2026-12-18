@@ -19,7 +19,7 @@ const expected = win
   : {"1.0.4":[52100320,"994de7dfa048c341d079da4441c498a239f670b3293f265ce25c0bb4aa150c71"],"1.0.5":[52104066,"52f52e12e580597fcd476918d94b6a2cc7d39ac1a03e691a91b864d2292e7e52"]};
 assert(Number.isSafeInteger(expected["1.0.5"][0])&&expected["1.0.5"][0]>0&&expected["1.0.5"][0]<128*2**20);
 assert.match(expected["1.0.5"][1],/^[a-f0-9]{64}$/);
-const [base, candidate, scratch] = process.argv.slice(2);
+const [base, candidate, , scratch] = process.argv.slice(2); // The caller's third argument is the sample workspace fixture.
 assert([base,candidate,scratch].every(x=>x&&isAbsolute(x)));
 const runner = await realpath(process.env.RUNNER_TEMP);
 assert.equal(await realpath(scratch),scratch);
